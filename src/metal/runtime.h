@@ -22,8 +22,14 @@ template <class T> void hipMalloc(T** out, size_t bytes) { *out = static_cast<T*
 // Metal calls either succeed or report the failed operation and terminate.
 #define HIP_CHECK(expr) (expr)
 
+enum class MetalDiTProfile { Off, Operators, Batches };
+void metal_begin_dit_profile(MetalDiTProfile mode);
+void metal_end_dit_profile();
+void metal_label_projection(const char* name);
 const char* metal_device_name();
 bool metal_has_int8_matmul();
+bool metal_enable_wide_down();
+bool metal_uses_wide_down();
 bool metal_has_vae_convolution();
 class MetalVAEConvolutions {
 public:
@@ -60,7 +66,7 @@ struct GpuTimer {
 namespace metal {
 id<MTLComputeCommandEncoder> encoder(const char* name);
 void bind(id<MTLComputeCommandEncoder> enc, unsigned index, const void* ptr);
-void end_encoding(id<MTLComputeCommandEncoder> enc);
+void end_encoding(id<MTLComputeCommandEncoder> enc, const char* name);
 template <class T> void argument(id<MTLComputeCommandEncoder> enc, unsigned index, T value) {
     if constexpr (std::is_pointer_v<T> || std::is_null_pointer_v<T>) {
         bind(enc, index, value);
@@ -81,7 +87,7 @@ void dispatch(const char* name, MTLSize grid, MTLSize group, bool whole_groups, 
             [enc dispatchThreadgroups:grid threadsPerThreadgroup:group];
         else
             [enc dispatchThreads:grid threadsPerThreadgroup:group];
-        end_encoding(enc);
+        end_encoding(enc, name);
     }
 }
 } // namespace metal

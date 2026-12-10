@@ -48,9 +48,16 @@ void launch_convrot256_quant_i4_bf16(const uint16_t* x, const float* smooth, uin
 static void project(const void* x, const float* xs, const void* w, const float* ws, void* out,
                     const void* second, uint16_t* third, const uint16_t* low_rank, const uint16_t* down,
                     int m, int n, int k, int group, Epilogue op, int stride = 0, int offset = 0) {
+    const char* label = op == SplitQKV ? "qkv" : op == GateUp ? "gate_up" :
+                        op == GatedResidual ? (k == 12288 ? "mlp_down" : "attention_out") : "projection";
+    metal_label_projection(label);
     Projection p{m, n, k, group, (group && op == GateUp) ? 64 : 128, op, stride, offset, low_rank != nullptr};
     if (!group && metal_has_int8_matmul()) {
-        groups("project_int8", (n + 63) / 64, (m + 63) / 64, 128, x, xs, w, ws, out, second, third, p);
+        // Prefix length is at most 512. Only change the long image-token MLP down projection.
+        bool wide = op == GatedResidual && k == 12288 && n == 4096 && m > 512 && metal_uses_wide_down();
+        int width = wide ? 128 : 64;
+        groups(wide ? "project_int8_wide_down" : "project_int8", (n + width - 1) / width,
+               (m + 63) / 64, 128, x, xs, w, ws, out, second, third, p);
         return;
     }
     groups("project", n / 32, (m + 31) / 32, 128, x, xs, w, ws, out, second, third, low_rank, down, p);

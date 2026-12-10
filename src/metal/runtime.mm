@@ -3,10 +3,13 @@
 #import <mach-o/getsect.h>
 #import <mach-o/ldsyms.h>
 #include "runtime.h"
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <string>
+#include <vector>
 
 namespace {
 [[noreturn]] void fail(NSString* message) {
@@ -20,6 +23,13 @@ struct Context {
     MPSCommandBuffer* pending;
     id<MTLBuffer> unused_argument;
     unsigned count = 0;
+    bool wide_down = false;
+    MetalDiTProfile profile = MetalDiTProfile::Off;
+    id<MTLCommandBuffer> profile_first;
+    const char* profile_label = nullptr;
+    std::map<std::string, std::vector<double>> op_ms;
+    unsigned batches = 0;
+    double previous_end = 0, gap_ms = 0, span_ms = 0;
     std::map<uintptr_t, id<MTLBuffer>> buffers;
     NSMutableDictionary<NSString*, id<MTLComputePipelineState>>* pipelines = [NSMutableDictionary new];
 
@@ -64,21 +74,38 @@ struct Context {
             fail(@"Could not initialize Metal command resources.");
     }
     MPSCommandBuffer* command_buffer() {
-        if (!pending)
+        if (!pending) {
             pending = [MPSCommandBuffer commandBufferFromCommandQueue:queue];
+            // MPSGraph can commit internal buffers. Keep the first buffer of the batch.
+            if (profile != MetalDiTProfile::Off) profile_first = pending.rootCommandBuffer;
+        }
         return pending;
     }
-    void finish_dispatch() {
-        if (++count >= 16)
+    void finish_dispatch(const char* name) {
+        if (profile == MetalDiTProfile::Operators && !profile_label) profile_label = name;
+        if (++count >= 16 || profile == MetalDiTProfile::Operators)
             sync();
     }
     void sync() {
         if (!pending)
             return;
+        id<MTLCommandBuffer> last = profile_first ? pending.rootCommandBuffer : nil;
         [pending commit];
         [pending waitUntilCompleted];
         if (pending.status == MTLCommandBufferStatusError)
             fail(pending.error.localizedDescription);
+        if (profile_first) {
+            double start = profile_first.GPUStartTime, end = last.GPUEndTime;
+            if (start <= 0 || end < start) fail(@"Missing Metal GPU timestamps.");
+            if (previous_end) gap_ms += std::max(0., start - previous_end) * 1000.;
+            double elapsed = (end - start) * 1000.;
+            span_ms += elapsed;
+            previous_end = end;
+            ++batches;
+            if (profile_label) op_ms[profile_label].push_back(elapsed);
+            profile_first = nil;
+            profile_label = nullptr;
+        }
         pending = nil;
         count = 0;
     }
@@ -100,8 +127,48 @@ Context& ctx() {
 }
 } // namespace
 
+void metal_begin_dit_profile(MetalDiTProfile mode) {
+    auto& c = ctx();
+    c.sync();
+    c.profile = mode;
+    c.batches = 0;
+    c.previous_end = c.gap_ms = c.span_ms = 0;
+    c.op_ms.clear();
+}
+void metal_end_dit_profile() {
+    auto& c = ctx();
+    c.sync();
+    if (c.profile == MetalDiTProfile::Batches) {
+        printf("[DiT profile] %u batches, %.3f ms in batch spans, %.3f ms between batches\n",
+               c.batches, c.span_ms, c.gap_ms);
+    } else {
+        for (auto& [name, times] : c.op_ms) {
+            std::sort(times.begin(), times.end());
+            const size_t n = times.size();
+            printf("[DiT profile] %s: %zu dispatches, median %.3f ms\n", name.c_str(), n,
+                   (times[(n - 1) / 2] + times[n / 2]) * 0.5);
+        }
+    }
+    c.profile = MetalDiTProfile::Off;
+}
+void metal_label_projection(const char* name) {
+    auto& c = ctx();
+    if (c.profile == MetalDiTProfile::Operators) c.profile_label = name;
+}
 const char* metal_device_name() { return ctx().device.name.UTF8String; }
 bool metal_has_int8_matmul() { return ctx().pipelines[@"project_int8"] != nil; }
+bool metal_enable_wide_down() {
+    auto& c = ctx();
+    if (!metal_has_int8_matmul() || c.device.maxThreadgroupMemoryLength < 64 * 128 * sizeof(int)) return false;
+    id<MTLFunction> fn = [c.library newFunctionWithName:@"project_int8_wide_down"];
+    NSError* error = nil;
+    id<MTLComputePipelineState> p = fn ? [c.device newComputePipelineStateWithFunction:fn error:&error] : nil;
+    if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 128) return false;
+    c.pipelines[@"project_int8_wide_down"] = p;
+    c.wide_down = true;
+    return true;
+}
+bool metal_uses_wide_down() { return ctx().wide_down; }
 size_t metal_allocated_bytes() { return ctx().device.currentAllocatedSize; }
 void hipDeviceSynchronize() {
     @autoreleasepool {
@@ -169,9 +236,9 @@ void bind(id<MTLComputeCommandEncoder> enc, unsigned index, const void* ptr) {
     auto it = ctx().allocation(ptr, 1);
     [enc setBuffer:it->second offset:reinterpret_cast<uintptr_t>(ptr) - it->first atIndex:index];
 }
-void end_encoding(id<MTLComputeCommandEncoder> enc) {
+void end_encoding(id<MTLComputeCommandEncoder> enc, const char* name) {
     [enc endEncoding];
-    ctx().finish_dispatch();
+    ctx().finish_dispatch(name);
 }
 } // namespace metal
 
@@ -215,7 +282,7 @@ bool metal_try_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, uin
                         targetOperations:nil
                        resultsDictionary:@{ot: out_data}
                      executionDescriptor:nil];
-            c.finish_dispatch();
+            c.finish_dispatch("attention_sdpa");
             return true;
         }
     }
@@ -293,7 +360,7 @@ void MetalVAEConvolutions::run(const uint16_t* x, const uint16_t* weights, const
                 feeds[cv.residual] = data(residual, cv.residual);
             [cv.graph encodeToCommandBuffer:c.command_buffer() feeds:feeds targetOperations:nil
                           resultsDictionary:@{cv.out: data(out, cv.out)} executionDescriptor:nil];
-            c.finish_dispatch();
+            c.finish_dispatch("vae_conv");
             return;
         }
     }

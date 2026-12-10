@@ -143,6 +143,36 @@ static void test_upsampling_conv() {
 }
 
 #ifdef QWEN_METAL
+// Ten token tiles exercise a full group of eight, a shorter group, and a one-row tail.
+static void test_wide_down() {
+    if (!metal_enable_wide_down()) return;
+    constexpr int M = 577, N = 4096, K = 12288;
+    std::vector<int8_t> x(M * K), w(N * K);
+    for (int m = 0; m < M; ++m)
+        x[m * K + m % 64] = 1 + m % 7;
+    for (int n = 0; n < N; ++n)
+        for (int k = 0; k < 64; ++k)
+            w[n * K + k] = (n * 3 + k * 5) % 29 - 14;
+    auto dx = upload(x);
+    auto dw = pack_and_upload_i8_tiles(w.data(), N, K);
+    auto xs = upload(std::vector<float>(M, 0.125f));
+    auto ws = upload(std::vector<float>(N, 0.25f));
+    auto gate = upload(std::vector<float>(N, 0.5f));
+    std::vector<uint16_t> output(M * N, host_f32_to_bf16(0.25f));
+    auto dst = upload(output);
+    launch_gemm_i8_gate_resid(dx, xs, dw, ws, dst, gate, M, N, K);
+    HIP_CHECK(hipMemcpy(output.data(), dst, output.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
+    for (int m = 0; m < M; ++m) {
+        for (int n = 0; n < N; ++n) {
+            int dot = (1 + m % 7) * w[n * K + m % 64];
+            float expected = host_bf16_to_f32(host_f32_to_bf16(0.25f + dot / 64.f));
+            check(host_bf16_to_f32(output[m * N + n]), expected, 0);
+        }
+    }
+    hipFree(dx); hipFree(dw); hipFree(xs); hipFree(ws); hipFree(gate); hipFree(dst);
+    puts("PASS wide MLP down projection including the final partial tile group");
+}
+
 // Compare raw OIHW weights, NHWC image layout, zero padding, nearest 2x,
 // bias and residual against an FP32 cross-correlation on a non-square image.
 static void test_graph_conv(bool up) {
@@ -203,4 +233,7 @@ int main() {
     test_text_gelu();
     test_text_projection();
     test_upsampling_conv();
+#ifdef QWEN_METAL
+    test_wide_down();
+#endif
 }

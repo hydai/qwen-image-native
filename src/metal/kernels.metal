@@ -266,11 +266,22 @@ using namespace mpp::tensor_ops;
 
 // Keep both operands in checkpoint precision all the way to the integer dot
 // product. The cooperative tile feeds the same epilogues as the SIMD path.
-kernel void project_int8(device int8_t* x BUF(0), device const float* xs BUF(1),
+template <int BN>
+kernel void project_int8_tile(device int8_t* x BUF(0), device const float* xs BUF(1),
                          device int8_t* w BUF(2), device const float* ws BUF(3),
                          device void* out BUF(4), device void* second BUF(5), device ushort* third BUF(6),
                          constant Projection& p BUF(7), uint2 tile GROUP, uint lane LANE) {
-    constexpr int BM = 64, BN = 64;
+    constexpr int BM = 64;
+    if constexpr (BN == 128) {
+        // Visit adjacent token tiles before moving along the weight matrix.
+        constexpr uint group_rows = 8;
+        uint cols = (p.n + BN - 1) / BN, rows = (p.m + BM - 1) / BM;
+        uint linear = tile.y * cols + tile.x;
+        uint first = linear / (group_rows * cols) * group_rows;
+        uint height = min(group_rows, rows - first);
+        uint local_index = linear % (group_rows * cols);
+        tile = uint2(local_index / height, first + local_index % height);
+    }
     using Matrix = tensor<device int8_t, dextents<int, 2>, tensor_inline>;
     auto lhs = Matrix(x, dextents<int, 2>(p.k, p.m)).slice(0, int(tile.y) * BM);
     matmul2d<matmul2d_descriptor(BM, BN, dynamic_extent, false, true, false,
@@ -293,6 +304,13 @@ kernel void project_int8(device int8_t* x BUF(0), device const float* xs BUF(1),
         SYNC;
     }
 }
+template [[host_name("project_int8")]]
+kernel void project_int8_tile<64>(device int8_t*, device const float*, device int8_t*, device const float*,
+                                  device void*, device void*, device ushort*, constant Projection&, uint2, uint);
+template [[host_name("project_int8_wide_down")]]
+kernel void project_int8_tile<128>(device int8_t*, device const float*, device int8_t*, device const float*,
+                                   device void*, device void*, device ushort*, constant Projection&, uint2, uint);
+
 #endif
 
 kernel void te_rope(device const float* qkv BUF(0), device const float* qn BUF(1),

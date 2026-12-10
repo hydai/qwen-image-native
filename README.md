@@ -234,6 +234,37 @@ Full eight-step W8A8 runs on the same M5 Max (macOS 26.7.3) used seed 42, two fr
 
 At 1824×1216, the eight DiT steps took 22.29 s and 29.81 s in the two MPSGraph VAE runs. Peak sampled Metal allocation increased from 7.31 to 10.35 GiB. At 768×768 it was 7.20 GiB in both configurations. Against each native PNG, full-resolution RGB PSNR was 61.97 dB at 768×768 and 62.30 dB at 1824×1216. Mean absolute RGB error was 0.041 and 0.038 respectively on the 0–255 scale. The largest alpha difference was one level in both images. Each configuration reproduced its own PNG byte for byte.
 
+#### DiT operator and command-buffer experiments
+
+For Metal `--mode generate`, add `--profile-dit ops` or `--profile-dit batches` to an existing generation command. The profiler measures the second denoising step, or the first step for a one-step run. Use at least two steps to measure with the prefix KV cache filled. Operator mode synchronizes each dispatch and reports the median GPU time for each operator. Batch mode preserves the usual submission cadence and measures the interval from the first underlying Metal command buffer's GPU start to the last buffer's GPU end in each batch. It reports the gaps between consecutive batches separately. Use a fresh run with profiling disabled for end-to-end timings.
+
+The optional `--dit-wide-down` switch uses a 64×128 output tile in the W8A8 MLP down projection for sequences longer than 512 tokens. The GPU processes up to eight adjacent token tiles for each group of output channels. This reuses checkpoint weights in their existing layout. The switch requires the Metal 4 INT8 pipeline and 32 KiB of threadgroup memory. To reproduce the A/B, use the same prompt directory, eight-step schedule and `--vae-mps-stage all` for both runs, and enable `--dit-wide-down` in one.
+
+On an M5 Max at 1824×1216 (8,664 image tokens and 62 prefix tokens), one instrumented W8A8 run measured 27.03 ms for attention, 20.56 ms for MLP gate/up, 12.12 ms for MLP down, 9.63 ms for QKV and 3.51 ms for attention output per image block (medians over 32 blocks). The 128 activation quantization dispatches had a median of 0.90 ms. A separate run with normal batching measured 35.80 ms between 25 GPU batches over one step. Two trials that split attention into 2,048- or 4,096-query chunks or groups of eight heads took 33.84–35.46 ms per block against 29.99–30.34 ms for the original MPSGraph attention in the same trials. Deferring waits across DiT batches gave mean process times of 30.36 s versus 29.76 s for synchronous submission, with two runs each.
+
+In the tile sweep, 32×64 and 64×32 were slower than 64×64 on all four image projections. The 12,288-to-4,096 MLP down projection benefited from wider output tiles. A 64×128 cooperative-tensor register output also improved MLP down over the original 64×64 tile, but slowed QKV and gate/up in both trials. In a separate weight-layout sweep, the checkpoint-layout 64×128 kernel took 10.51–10.67 ms on MLP down, ahead of all tested transposed layouts. On identical inputs from eight evenly spaced blocks of the second denoising step, four alternating dispatches per kernel and block gave median-of-block-medians of 12.48 ms for the original kernel and 10.06 ms for the wide kernel. The wide kernel was faster in each block, and every BF16 output matched byte for byte.
+
+Ten unprofiled runs interleaved five fresh processes per setting using the Tokyo prompt, seed 42, eight steps, and MPSGraph VAE. Both settings used the same executable and shared OS file cache. Every PNG matched the prior VAE experiment byte for byte.
+
+| M5 Max, 1824×1216 | Original 64×64 | Wide MLP down |
+| --- | ---: | ---: |
+| Process time, mean | 32.78 s | 31.22 s |
+| Process time, median | 34.10 s | 31.82 s |
+| Process time, range | 28.67–34.80 s | 28.65–33.31 s |
+| Eight DiT steps, mean | 25.95 s | 24.42 s |
+| Runs below 30 s | 1 of 5 | 1 of 5 |
+| Peak sampled Metal allocation | 10.35 GiB | 10.35 GiB |
+
+A second experiment interleaved three fresh processes each for the original, wide down, and wide down plus a paired gate/up kernel. The prototype interleaved 32 gate and 32 up weight rows at load time and used one 64-column matrix product per tile. Reusing the original SwiGLU epilogue preserved BF16 rounding. In a separate operator comparison, the median over eight block medians fell from 35.99 to 31.91 ms. Each block used four alternating measurements per kernel on identical inputs, with all BF16 elements checked.
+
+| M5 Max, 1824×1216, three runs each | Original | Wide down | Wide down + paired gate/up |
+| --- | ---: | ---: | ---: |
+| Process time, mean | 35.28 s | 34.72 s | 35.19 s |
+| Process time, median | 34.85 s | 32.53 s | 32.41 s |
+| Eight DiT steps, mean | 28.21 s | 26.07 s | 26.13 s |
+
+All nine Tokyo PNGs matched the reference byte for byte. The combined prototype also matched the 768×768 apple reference. Pairing gate/up gave no consistent end-to-end gain over wide down, so only the wide down switch is included.
+
 ### Linux with AMD RDNA 3.5
 
 - AMD RDNA 3.5 GPU (`gfx1151`, e.g., Ryzen AI MAX+ 395 / Radeon 8060S Strix Halo)

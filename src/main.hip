@@ -125,13 +125,27 @@ static int run(int argc, char** argv) {
     unsigned mps_up_mask = 0;
 #ifdef QWEN_METAL
     bool warmup_requested = false;
+    MetalDiTProfile dit_profile = MetalDiTProfile::Off;
 #endif
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--mode" && i + 1 < argc) mode = argv[++i];
 #ifdef QWEN_METAL
-        else if (a == "--warmup") warmup_requested = true;
+        else if (a == "--dit-wide-down") {
+            if (!metal_enable_wide_down()) {
+                fprintf(stderr, "--dit-wide-down requires the Metal 4 INT8 tensor pipeline and 32 KiB threadgroup memory.\n");
+                return 1;
+            }
+        } else if (a == "--profile-dit") {
+            std::string kind = i + 1 < argc ? argv[++i] : "";
+            if (kind == "ops") dit_profile = MetalDiTProfile::Operators;
+            else if (kind == "batches") dit_profile = MetalDiTProfile::Batches;
+            else {
+                fprintf(stderr, "Expected --profile-dit ops or batches.\n");
+                return 1;
+            }
+        } else if (a == "--warmup") warmup_requested = true;
         else if (a == "--vae-mps-stage") {
             std::string stage = i + 1 < argc ? argv[++i] : "";
             if (stage == "all") mps_up_mask = 0x1f;
@@ -147,8 +161,8 @@ static int run(int argc, char** argv) {
             }
         }
 #else
-        else if (a == "--vae-mps-stage") {
-            fprintf(stderr, "--vae-mps-stage requires the Metal backend.\n");
+        else if (a == "--vae-mps-stage" || a == "--profile-dit" || a == "--dit-wide-down") {
+            fprintf(stderr, "%s requires the Metal backend.\n", a.c_str());
             return 1;
         }
 #endif
@@ -187,6 +201,10 @@ static int run(int argc, char** argv) {
         return 1;
     }
 #ifdef QWEN_METAL
+    if (dit_profile != MetalDiTProfile::Off && mode != "generate") {
+        fprintf(stderr, "--profile-dit requires --mode generate.\n");
+        return 1;
+    }
     const bool warmup = mode != "generate" || warmup_requested;
     if (int64_t(width) * height > INT32_MAX / 288) {
         fprintf(stderr, "Image dimensions exceed the Metal VAE index range.\n");
@@ -379,9 +397,16 @@ static int run(int argc, char** argv) {
                 float sigma = sigmas[s];
                 float sigma_next = (s + 1 < (int)sigmas.size()) ? sigmas[s + 1] : 0.0f;
                 timer.start(st);
+#ifdef QWEN_METAL
+                bool profile_step = dit_profile != MetalDiTProfile::Off && s == std::min(1, run_steps - 1);
+                if (profile_step) metal_begin_dit_profile(dit_profile);
+#endif
                 dit.forward_step(d_lat, sigma, d_te_out, d_v, st);
                 launch_euler_step(d_lat, d_v, sigma_next - sigma, (int)lat_elems, st);
                 float ms = timer.stop_ms(st);
+#ifdef QWEN_METAL
+                if (profile_step) metal_end_dit_profile();
+#endif
                 dit_step_ms.push_back(ms);
                 if (s == 0) dit_step0_ms = ms;
             }
@@ -477,6 +502,8 @@ static int run(int argc, char** argv) {
 #ifdef QWEN_METAL
                         "  \"backend\": \"metal\",\n"
                         "  \"warmup\": %s,\n"
+                        "  \"dit_wide_down\": %s,\n"
+                        "  \"dit_profile\": \"%s\",\n"
                         "  \"vae_mps_up_mask\": %u,\n"
                         "  \"peak_metal_gb\": %.3f,\n"
 #else
@@ -489,7 +516,9 @@ static int run(int argc, char** argv) {
                     dit_total_ms / 1000.0f, vae_ms,
                     (te_ms + dit_total_ms + vae_ms) / 1000.0f,
 #ifdef QWEN_METAL
-                    warmup ? "true" : "false", mps_up_mask,
+                    warmup ? "true" : "false", metal_uses_wide_down() ? "true" : "false",
+                    dit_profile == MetalDiTProfile::Operators ? "ops" :
+                    dit_profile == MetalDiTProfile::Batches ? "batches" : "off", mps_up_mask,
 #else
                     mem.peak_gtt_gb,
 #endif
