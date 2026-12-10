@@ -37,6 +37,7 @@ static uint16_t* pack_conv3x3_bf16_gpu(const uint16_t* src, int C_out, int C_in,
 
 // Exact algebraic 2x2 phase decomposition of Conv3x3(Nearest2x(X)) in FP64 -> BF16!
 // Layout: [4 phases, C_out/144, 4 taps, C_in/32, 144, 32] (BK=32 -> 3 WGs/WGP = 18w/WGP!)
+#ifndef QWEN_METAL
 static uint16_t* pack_conv_up2x_2x2_bf16_gpu(const uint16_t* src, int C_out, int C_in) {
     constexpr int BN = 144, BK = 32;
     const int n_tiles = C_out / BN;
@@ -97,6 +98,8 @@ static uint16_t* pack_conv_up2x_2x2_bf16_gpu(const uint16_t* src, int C_out, int
     HIP_CHECK(hipMemcpy(d_ptr, dst.data(), total * sizeof(uint16_t), hipMemcpyHostToDevice));
     return d_ptr;
 }
+
+#endif
 
 // Offline Winograd F(2x2, 3x3) filter transform U = G g G^T in FP64 -> BF16!
 // Layout: [16, C_out/144, C_in/32, 144, 32] (BK=32 -> 3 WGs/WGP = 18w/WGP!)
@@ -236,8 +239,12 @@ struct QwenImage21VAE {
     void load(const std::string& path) {
         SafeTensorsFile st;
         st.open_file(path);
+#ifdef QWEN_METAL
+        printf("[VAE] Loading %s (direct NHWC convolutions)...\n", path.c_str());
+#else
         printf("[VAE] Loading %s (packing Winograd F(2x2,3x3) + Exact-2x2-Up2x + NHWC WMMA tiles)...\n", path.c_str());
 
+#endif
         static const float h_mean[64] = {
             0.5126f, 0.7721f, -0.0631f, 1.3506f, -0.7855f, -2.1025f, -0.3458f, 1.3722f,
             1.8873f, -1.7177f, -0.6510f, 0.2732f, 0.7562f, -0.6163f, -1.0277f, 3.8363f,
@@ -272,8 +279,10 @@ struct QwenImage21VAE {
             R.c_in = ci; R.c_out = co;
             // Roofline-optimal dispatch: Winograd F(2x2,3x3) for C_in >= 576 (mid/up0/up1/up2/up3.res0);
             // 8x16-tiled Ping-Pong Direct 3x3 for C_in <= 288 (up3 288->288, up4 288->144 & 144->144)!
+#ifndef QWEN_METAL
             R.use_wino0 = (ci >= 576);
             R.use_wino1 = (co >= 576);
+#endif
             R.d_g0 = st.upload_bf16_as_f32_gpu(pref + "residual.0.gamma");
             const uint16_t* w0_src = (const uint16_t*)st.data_ptr(pref + "residual.2.weight");
             R.d_w0 = R.use_wino0 ? pack_conv3x3_wino2x2_bf16_gpu(w0_src, co, ci)
@@ -312,7 +321,11 @@ struct QwenImage21VAE {
             }
             if (up[s].has_up) {
                 std::string up_p = "decoder.upsamples." + std::to_string(s) + ".upsamples.3.resample.1.";
+#ifdef QWEN_METAL
+                up[s].d_w_up2x = pack_conv3x3_bf16_gpu((const uint16_t*)st.data_ptr(up_p + "weight"), cout_s[s], cout_s[s], 144, 48);
+#else
                 up[s].d_w_up2x = pack_conv_up2x_2x2_bf16_gpu((const uint16_t*)st.data_ptr(up_p + "weight"), cout_s[s], cout_s[s]);
+#endif
                 up[s].d_b_up = st.upload_bf16_as_f32_gpu(up_p + "bias");
             }
         }
@@ -347,6 +360,7 @@ struct QwenImage21VAE {
         alloc(d_buf_sc, max_elems * sizeof(uint16_t));
 
         // Compute exact max Packed-V Winograd stripe workspace across all 5 stages (P_pad multiple of 128!)
+#ifndef QWEN_METAL
         size_t max_wino_v = 0, max_wino_m = 0;
         const int cin_s[5]  = {1152, 1152, 1152, 576, 288};
         const int cout_s[5] = {1152, 1152,  576, 288, 144};
@@ -362,6 +376,8 @@ struct QwenImage21VAE {
         alloc(d_wino_v, max_wino_v * sizeof(uint16_t));
         alloc(d_wino_m, max_wino_m * sizeof(uint16_t));
 
+#endif
+
         alloc(d_mid_qkv,    (size_t)M0 * 3456 * sizeof(uint16_t));
         alloc(d_mid_q,      (size_t)M0 * 1152 * sizeof(uint16_t));
         alloc(d_mid_k,      (size_t)M0 * 1152 * sizeof(uint16_t));
@@ -376,11 +392,13 @@ struct QwenImage21VAE {
     void run_conv3x3(const uint16_t* in, const uint16_t* w, const float* b,
                      const uint16_t* resid, uint16_t* out,
                      int H, int W, int C_in, int C_out, bool use_wino, bool add_resid, hipStream_t st) {
+#ifndef QWEN_METAL
         if (use_wino) {
             launch_vae_conv3x3_wino2x2_144(in, w, b, resid, out, d_wino_v, d_wino_m, H, W, C_in, C_out, add_resid, st);
-        } else {
-            launch_vae_conv3x3_144(in, w, b, resid, out, H, W, C_in, C_out, false, add_resid, st);
+            return;
         }
+#endif
+        launch_vae_conv3x3_144(in, w, b, resid, out, H, W, C_in, C_out, false, add_resid, st);
     }
 
     void run_resblock(const VAEResBlock& R, uint16_t* in_ptr, uint16_t* out_ptr, int H, int W, hipStream_t st) {

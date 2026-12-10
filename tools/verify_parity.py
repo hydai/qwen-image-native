@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare native RDNA 3.5 C++/HIP binary outputs against ComfyUI ref_bundle.pt."""
+"""Compare native engine binary outputs against ComfyUI ref_bundle.pt."""
 import argparse
 from pathlib import Path
 import numpy as np
@@ -29,7 +29,7 @@ def main():
 
     d = torch.load(args.bundle, map_location="cpu", weights_only=False)
     nd = Path(args.nat_dir)
-    print("=== NUMERICAL PARITY: NATIVE RDNA 3.5 (gfx1151) vs COMFYUI REFERENCE (1824x1216) ===")
+    print("=== NUMERICAL PARITY: NATIVE ENGINE vs COMFYUI REFERENCE ===")
     pairs = [
         ("TE_OUT",       "te_out",        "native_te_out.bin"),
         ("DiT_STEP0",    "dit_step0_out", "native_dit_step0_out.bin"),

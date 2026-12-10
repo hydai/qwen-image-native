@@ -1,4 +1,6 @@
+#ifndef QWEN_METAL
 #include <hip/hip_runtime.h>
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>

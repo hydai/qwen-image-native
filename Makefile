@@ -1,16 +1,40 @@
+BUILD = build
+
+HOST_OS := $(shell uname -s)
+ifeq ($(HOST_OS),Darwin)
+METAL_FLAGS = -std=c++17 -O3 -Wall -Wextra -Wno-unused-parameter -fobjc-arc -DQWEN_METAL -Isrc
+METAL_SOURCE = $(BUILD)/qwen_kernels.metal
+METAL_HOST = src/metal/runtime.mm src/metal/launch.mm
+METAL_LIBS = -framework Foundation -framework Metal -lz -Wl,-sectcreate,__TEXT,__qwen_kernels,$(METAL_SOURCE)
+METAL_DEPS = $(METAL_HOST) $(METAL_SOURCE) src/metal/runtime.h src/common.h src/kernels.h
+
+all: $(BUILD)/qwen_image_native
+
+$(METAL_SOURCE): src/metal/parameters.h src/metal/kernels.metal | $(BUILD)
+	cat $^ > $@
+
+$(BUILD)/qwen_image_native: src/main.hip $(wildcard src/qwen_*.hip) src/safetensors.h src/png_writer.h $(METAL_DEPS) | $(BUILD)
+	$(CXX) $(METAL_FLAGS) -x objective-c++ src/main.hip $(METAL_HOST) $(METAL_LIBS) -o $@
+
+$(BUILD)/metal_test_%: tools/test_%.hip $(METAL_DEPS) src/safetensors.h | $(BUILD)
+	$(CXX) $(METAL_FLAGS) -x objective-c++ $< $(METAL_HOST) $(METAL_LIBS) -o $@
+
+.PHONY: test-metal
+test-metal: $(BUILD)/metal_test_i4_kernels $(BUILD)/metal_test_fa_i4 $(BUILD)/metal_test_inference
+	$(BUILD)/metal_test_i4_kernels
+	$(BUILD)/metal_test_fa_i4
+	$(BUILD)/metal_test_inference
+
+else
 ROCM_PATH = /opt/rocm-7.14.0
 export ROCM_PATH
 HIPCC = $(ROCM_PATH)/bin/hipcc
 CXXFLAGS = -O3 --offload-arch=gfx1151 --rocm-path=$(ROCM_PATH) -isystem $(ROCM_PATH)/include -std=c++17 -ffast-math -mllvm -amdgpu-early-inline-all=true -Wall -Wno-unused-function -Wno-unused-value
 LDFLAGS = --rocm-path=$(ROCM_PATH) -L$(ROCM_PATH)/lib -Wl,-rpath,$(ROCM_PATH)/lib -lz
 
-BUILD = build
 OBJS = $(BUILD)/kernels_gemm_i8.o $(BUILD)/kernels_gemm_i4.o $(BUILD)/kernels_fa_bf16.o $(BUILD)/kernels_fa_i4.o $(BUILD)/kernels_glue.o $(BUILD)/kernels_vae.o $(BUILD)/main.o
 
 all: $(BUILD)/qwen_image_native
-
-$(BUILD):
-	mkdir -p $(BUILD)
 
 $(BUILD)/%.o: src/%.hip src/common.h src/kernels.h | $(BUILD)
 	$(HIPCC) $(CXXFLAGS) -c $< -o $@
@@ -20,6 +44,11 @@ $(BUILD)/main.o: src/main.hip src/common.h src/kernels.h src/safetensors.h src/p
 
 $(BUILD)/qwen_image_native: $(OBJS)
 	$(HIPCC) --offload-arch=gfx1151 $(OBJS) $(LDFLAGS) -o $@
+
+endif
+
+$(BUILD):
+	mkdir -p $(BUILD)
 
 clean:
 	rm -rf $(BUILD)

@@ -33,7 +33,7 @@ static void check_vec(const char* name, const std::vector<float>& ref, const std
     double rel = std::sqrt(nr + ng - 2.0 * dot > 0 ? (nr + ng - 2.0 * dot) : 0.0) / (std::sqrt(nr) + 1e-12);
     printf("  [TEST] %-34s cos=%.7f rel_L2=%.5f max_abs=%.4f %s\n",
            name, cos, rel, max_err, (cos > 0.9999 && rel < 0.015) ? "PASS" : "FAIL!!!");
-    if (cos <= 0.9999 || rel >= 0.015) exit(1);
+    if (!(cos > 0.9999 && rel < 0.015)) exit(1);
 }
 
 static void run_suite(int G, bool with_svd) {
@@ -245,6 +245,6 @@ int main() {
         run_suite(G, false);
         run_suite(G, true);
     }
-    printf("ALL 12 INT4 KERNEL TESTS PASSED!\n");
+    printf("ALL INT4 PROJECTION TESTS PASSED!\n");
     return 0;
 }

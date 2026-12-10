@@ -48,14 +48,22 @@ public:
         struct stat st{};
         if (fstat(fd, &st) != 0) throw std::runtime_error("fstat failed: " + path);
         file_size = (size_t)st.st_size;
+        if (file_size < 8) throw std::runtime_error("Truncated safetensors: " + path);
         mapped = mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
         if (mapped == MAP_FAILED) throw std::runtime_error("mmap failed: " + path);
 
         uint64_t header_len = 0;
         memcpy(&header_len, mapped, 8);
+        if (header_len > file_size - 8) throw std::runtime_error("Truncated safetensors header: " + path);
         data_base = 8 + (size_t)header_len;
         const char* hdr = (const char*)mapped + 8;
+        tensors.clear();
         parse_header(hdr, (size_t)header_len);
+        for (const auto& entry : tensors) {
+            const auto& m = entry.second;
+            if (m.offset_begin > m.offset_end || m.offset_end > file_size - data_base)
+                throw std::runtime_error("Invalid tensor bounds for " + entry.first + " in " + path);
+        }
     }
 
     bool has(const std::string& name) const {

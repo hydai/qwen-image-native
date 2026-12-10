@@ -14,19 +14,31 @@
 #include <fstream>
 #include <unistd.h>
 #include <algorithm>
+#include <filesystem>
+#ifdef QWEN_METAL
+#include <sys/resource.h>
+#endif
 
+#ifdef QWEN_METAL
+static const std::string DEFAULT_TE_PATH = "models/text_encoders/qwen3vl_8b_int8_convrot.safetensors";
+static const std::string DEFAULT_DIT_PATH = "models/diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors";
+static const std::string DEFAULT_VAE_PATH = "models/vae/qwen_image_2.1_vae_bf16.safetensors";
+#else
 static const std::string DEFAULT_TE_PATH  = "/home/chihmin/src/ComfyUI/models/text_encoders/qwen3vl_8b_int8_convrot.safetensors";
 static const std::string DEFAULT_DIT_PATH = "/home/chihmin/src/ComfyUI/models/diffusion_models/qwen_image_2.1_int8_convrot.safetensors";
 static const std::string DEFAULT_VAE_PATH = "/home/chihmin/src/ComfyUI/models/vae/qwen_image_2.1_vae_bf16.safetensors";
 
+#endif
+
 template<typename T>
-static std::vector<T> read_bin(const std::string& path) {
+static std::vector<T> read_bin(const std::string& path, size_t expected = 0) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) { fprintf(stderr, "Cannot open %s\n", path.c_str()); exit(1); }
     size_t sz = (size_t)f.tellg();
     f.seekg(0);
+    if (sz % sizeof(T) || (expected && sz / sizeof(T) != expected)) { fprintf(stderr, "Invalid byte count in %s\n", path.c_str()); exit(1); }
     std::vector<T> v(sz / sizeof(T));
-    f.read((char*)v.data(), sz);
+    if (!f.read((char*)v.data(), sz)) { fprintf(stderr, "Cannot read %s\n", path.c_str()); exit(1); }
     return v;
 }
 
@@ -37,6 +49,7 @@ static void write_bin(const std::string& path, const T* data, size_t count) {
     f.write((const char*)data, count * sizeof(T));
 }
 
+#ifndef QWEN_METAL
 static uint64_t read_sysfs_u64(const char* path) {
     std::ifstream f(path);
     uint64_t v = 0;
@@ -54,12 +67,22 @@ static void read_proc_rss_hwm_kb(uint64_t& rss_kb, uint64_t& hwm_kb) {
     }
 }
 
+#endif
+
 struct MemTracker {
     double peak_gtt_gb = 0.0;
     double peak_vram_gb = 0.0;
     double peak_rss_gb = 0.0;
 
     void log(const char* tag) {
+#ifdef QWEN_METAL
+        struct rusage usage{};
+        getrusage(RUSAGE_SELF, &usage);
+        double gpu = metal_allocated_bytes() / (1024.0 * 1024.0 * 1024.0);
+        peak_vram_gb = std::max(peak_vram_gb, gpu);
+        peak_rss_gb = std::max(peak_rss_gb, usage.ru_maxrss / (1024.0 * 1024.0 * 1024.0));
+        printf("[MEM] %-18s | Metal=%5.2f GiB | peak RSS=%5.2f GiB\n", tag, gpu, peak_rss_gb);
+#else
         double gtt_gb  = (double)read_sysfs_u64("/sys/class/drm/card1/device/mem_info_gtt_used") / (1024.0 * 1024.0 * 1024.0);
         double vram_gb = (double)read_sysfs_u64("/sys/class/drm/card1/device/mem_info_vram_used") / (1024.0 * 1024.0 * 1024.0);
         uint64_t rss_kb = 0, hwm_kb = 0;
@@ -71,13 +94,19 @@ struct MemTracker {
         peak_rss_gb  = std::max(peak_rss_gb, hwm_gb);
         printf("[MEM] %-18s | GTT=%5.2f GiB (peak %5.2f) | VRAM=%4.2f GiB | RSS=%5.2f GiB (VmHWM=%5.2f GiB)\n",
                tag, gtt_gb, peak_gtt_gb, vram_gb, rss_gb, hwm_gb);
+#endif
     }
 };
 
-int main(int argc, char** argv) {
+static int run(int argc, char** argv) {
     std::string mode = "verify";
+#ifdef QWEN_METAL
+    std::string ref_dir = "ref_dump";
+    std::string out_dir = "native_out";
+#else
     std::string ref_dir = "/home/chihmin/src/qwen-image-native/ref_dump_1824x1216";
     std::string out_dir = "/home/chihmin/src/qwen-image-native/native_out_1824x1216";
+#endif
     std::string dit_path = DEFAULT_DIT_PATH;
     std::string te_path  = DEFAULT_TE_PATH;
     std::string vae_path = DEFAULT_VAE_PATH;
@@ -125,10 +154,31 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (width <= 0 || height <= 0 || width % 16 || height % 16) {
+        fprintf(stderr, "Expected positive image dimensions divisible by 16 within the supported index range.\n");
+        return 1;
+    }
+#ifdef QWEN_METAL
+    if (int64_t(width) * height > INT32_MAX / 288) {
+        fprintf(stderr, "Image dimensions exceed the Metal VAE index range.\n");
+        return 1;
+    }
+    if (fa_i4_mode < 0 || fa_i4_mode > 2 || i4_mask < 0 || i4_mask > 15 ||
+        (i4_mask != 0 && i4_path.empty())) {
+        fprintf(stderr, "Expected --fa-i4 0..2 and --i4-mask 0..15 with --i4-path for INT4 projections.\n");
+        return 1;
+    }
+    if (mode == "pmc" || fa_variant != 0) {
+        fprintf(stderr, "PMC profiling and --fa-variant are specific to the RDNA backend.\n");
+        return 1;
+    }
+    printf("[NATIVE] Metal device: %s | %dx%d mode=%s\n", metal_device_name(), width, height, mode.c_str());
+#else
     hipDeviceProp_t prop{};
     HIP_CHECK(hipGetDeviceProperties(&prop, 0));
     printf("[NATIVE] Device: %s | arch=%s | WGP(nsm)=%d | width=%d height=%d mode=%s fa_var=%d fa_i4=%d\n",
            prop.name, prop.gcnArchName, prop.multiProcessorCount, width, height, mode.c_str(), fa_variant, fa_i4_mode);
+#endif
     MemTracker mem;
     mem.log("startup");
 
@@ -155,6 +205,13 @@ int main(int argc, char** argv) {
     }
     auto noise_h = read_bin<float>(ref_dir + "/noise.bin");
     printf("[NATIVE] Loaded tok_ids=%zu sigmas=%zu (steps=%d) noise=%zu\n", tok_ids.size(), sigmas.size(), steps, noise_h.size());
+
+    if (tok_ids.empty() || tok_ids.size() > 512 || sigmas.size() < 2 || steps < 1 ||
+        noise_h.size() != lat_elems || (mode == "trace" && sigmas.size() < 4)) {
+        fprintf(stderr, "Invalid prompt length, sigma schedule, or latent size for %dx%d.\n", width, height);
+        return 1;
+    }
+    if (mode == "verify") std::filesystem::create_directories(out_dir);
 
     hipStream_t st = 0;
     GpuTimer timer;
@@ -210,9 +267,10 @@ int main(int argc, char** argv) {
         HIP_CHECK(hipMalloc(&d_lat,    lat_elems * sizeof(float)));
         HIP_CHECK(hipMalloc(&d_v,      lat_elems * sizeof(float)));
 
+#ifndef QWEN_METAL
         if (mode == "pmc") {
-            auto ref_te = read_bin<float>(ref_dir + "/te_out.bin");
-            auto ref_x0 = read_bin<float>(ref_dir + "/dit_step0_x.bin");
+            auto ref_te = read_bin<float>(ref_dir + "/te_out.bin", (size_t)S_keep * 4096);
+            auto ref_x0 = read_bin<float>(ref_dir + "/dit_step0_x.bin", lat_elems);
             HIP_CHECK(hipMemcpy(d_te_out, ref_te.data(), ref_te.size() * sizeof(float), hipMemcpyHostToDevice));
             HIP_CHECK(hipMemcpy(d_lat, ref_x0.data(), lat_elems * sizeof(float), hipMemcpyHostToDevice));
             dit.compute_modulation(1.0f, dit.d_mod_target, true, st);
@@ -239,13 +297,15 @@ int main(int argc, char** argv) {
             vae.free_all();
             mem.log("pmc_after_vae_free");
             return 0;
-        } else if (mode == "verify") {
+        }
+#endif
+        if (mode == "verify") {
             // Exact parity check on ComfyUI's exact step0 & step1 inputs!
-            auto ref_te = read_bin<float>(ref_dir + "/te_out.bin");
-            auto ref_x0 = read_bin<float>(ref_dir + "/dit_step0_x.bin");
-            auto ref_t0 = read_bin<float>(ref_dir + "/dit_step0_t.bin");
-            auto ref_x1 = read_bin<float>(ref_dir + "/dit_step1_x.bin");
-            auto ref_t1 = read_bin<float>(ref_dir + "/dit_step1_t.bin");
+            auto ref_te = read_bin<float>(ref_dir + "/te_out.bin", (size_t)S_keep * 4096);
+            auto ref_x0 = read_bin<float>(ref_dir + "/dit_step0_x.bin", lat_elems);
+            auto ref_t0 = read_bin<float>(ref_dir + "/dit_step0_t.bin", 1);
+            auto ref_x1 = read_bin<float>(ref_dir + "/dit_step1_x.bin", lat_elems);
+            auto ref_t1 = read_bin<float>(ref_dir + "/dit_step1_t.bin", 1);
 
             HIP_CHECK(hipMemcpy(d_te_out, ref_te.data(), ref_te.size() * sizeof(float), hipMemcpyHostToDevice));
             HIP_CHECK(hipMemcpy(d_lat, ref_x0.data(), lat_elems * sizeof(float), hipMemcpyHostToDevice));
@@ -324,7 +384,7 @@ int main(int argc, char** argv) {
         HIP_CHECK(hipMalloc(&d_lat, lat_elems * sizeof(float)));
         bool need_unscale = (mode == "generate");
         if (mode == "verify" || mode == "trace") {
-            auto ref_lat = read_bin<float>(ref_dir + "/final_latent.bin");
+            auto ref_lat = read_bin<float>(ref_dir + "/final_latent.bin", lat_elems);
             HIP_CHECK(hipMemcpy(d_lat, ref_lat.data(), lat_elems * sizeof(float), hipMemcpyHostToDevice));
             need_unscale = false; // ComfyUI's final_latent is already process_out()ed!
         } else {
@@ -354,6 +414,7 @@ int main(int argc, char** argv) {
                 printf("[INFO] Saved native PNG to %s (%dx%d RGBA)\n", out_png.c_str(), width, height);
             } else {
                 fprintf(stderr, "[ERROR] Failed writing PNG %s\n", out_png.c_str());
+                return 1;
             }
         }
         mem.log("after_vae_run");
@@ -381,16 +442,33 @@ int main(int argc, char** argv) {
                         "  \"dit_total_s\": %.4f,\n"
                         "  \"vae_run_ms\": %.3f,\n"
                         "  \"e2e_compute_s\": %.4f,\n"
+#ifdef QWEN_METAL
+                        "  \"backend\": \"metal\",\n"
+                        "  \"peak_metal_gb\": %.3f,\n"
+#else
                         "  \"peak_gtt_gb\": %.3f,\n"
                         "  \"peak_vram_gb\": %.3f,\n"
+#endif
                         "  \"peak_rss_gb\": %.3f\n"
                         "}\n",
                     width, height, fa_variant, fa_i4_mode, i4_mask, te_ms, dit_step0_ms, med_ms,
                     dit_total_ms / 1000.0f, vae_ms,
                     (te_ms + dit_total_ms + vae_ms) / 1000.0f,
-                    mem.peak_gtt_gb, mem.peak_vram_gb, mem.peak_rss_gb);
+#ifndef QWEN_METAL
+                    mem.peak_gtt_gb,
+#endif
+                    mem.peak_vram_gb, mem.peak_rss_gb);
             fclose(jf);
         }
     }
     return 0;
+}
+
+int main(int argc, char** argv) {
+    try {
+        return run(argc, argv);
+    } catch (const std::exception& error) {
+        fprintf(stderr, "[ERROR] %s\n", error.what());
+        return 1;
+    }
 }

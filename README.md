@@ -1,8 +1,12 @@
-# `qwen-image-native` — Pure Native RDNA 3.5 (`gfx1151`) HIP Engine for Qwen-Image-2.1
+# qwen-image-native
 
-A zero-PyTorch, zero-rocBLAS, zero-MIOpen, hand-written **C++17 / HIP** inference engine for the full **Qwen-Image-2.1** text-to-image stack (**Qwen3-VL-8B Text Encoder + 20B 32-block DiT + 64-ch RGBA WanVAE Decoder**), co-designed for **AMD RDNA 3.5 (`gfx1151` / Radeon 8060S Strix Halo)** using native `v_wmma_i32_16x16x16_iu4`, `v_wmma_i32_16x16x16_iu8`, and `v_wmma_f32_16x16x16_bf16` instructions.
+A native Qwen-Image-2.1 text-to-image engine for **Apple silicon on macOS (Metal)** and **AMD RDNA 3.5 on Linux (HIP)**. Both backends run the Qwen3-VL-8B text encoder, 32-block DiT, Euler sampler, and 64-channel RGBA WanVAE decoder from the same checkpoints. The inference executable has no Python dependency.
 
-Driven by closed-loop `rocprofv3` hardware PMC profiling and the companion silicon-calibrated simulator [`rdna35-roofline-estimator`](https://github.com/AyaSakura-comp/rdna35-roofline-estimator) (`2.09–3.29%` MAE across all INT4 GEMMs and FlashAttention kernels).
+[Build and run on macOS](#macos-with-apple-silicon) · [Build and run on AMD](#linux-with-amd-rdna-35)
+
+The HIP backend targets the Radeon 8060S Strix Halo (`gfx1151`) using native `v_wmma_i32_16x16x16_iu4`, `v_wmma_i32_16x16x16_iu8`, and `v_wmma_f32_16x16x16_bf16` instructions.
+
+The AMD kernels were tuned with closed-loop `rocprofv3` hardware PMC profiling and the companion silicon-calibrated simulator [`rdna35-roofline-estimator`](https://github.com/AyaSakura-comp/rdna35-roofline-estimator) (`2.09–3.29%` MAE across all INT4 GEMMs and FlashAttention kernels).
 
 ### Headline Result (`1824×1216` 3:2, 8-step Turbo, AMD Radeon 8060S Strix Halo)
 
@@ -63,7 +67,7 @@ python3 tools/prepare_prompt.py \
 
 ---
 
-## End-to-End Benchmarks (`1824×1216`, 8-step Turbo)
+## AMD End-to-End Benchmarks (`1824×1216`, 8-step Turbo)
 
 | Configuration | DiT (med/step) | DiT 8-step | VAE | **E2E Compute** | vs BF16 (PSNR / SSIM / MAE) | Peak GTT |
 |---|---:|---:|---:|---:|---|---:|
@@ -106,12 +110,13 @@ RDNA 3.5 has no mixed `iu8×iu4` WMMA instruction; only symmetric `iu4×iu4` (`s
 ## Repository Layout
 
 ```text
-├── Makefile                        # ROCm hipcc build (gfx1151, C++17, zero external GPU libs)
+├── Makefile                        # Selects Metal on Darwin and HIP on Linux
 ├── src/
 │   ├── common.h                    # Vector types, BF16/RNE helpers, Wave32 reductions, GPU timer
 │   ├── safetensors.h               # Zero-copy mmap SafeTensors reader + offline INT8/INT4 tile packers
 │   ├── png_writer.h                # Standalone zlib RGBA PNG encoder
-│   ├── kernels.h                   # Kernel launcher declarations
+│   ├── kernels.h                   # Shared kernel launcher declarations
+│   ├── metal/                      # Metal runtime, dispatch and compute shaders
 │   ├── kernels_gemm_i8.hip         # Native INT8 WMMA GEMMs (Split-QKV, SwiGLU, GateResid, Split-K)
 │   ├── kernels_gemm_i4.hip         # Native INT4 WMMA GEMMs (32KiB XOR LDS, g64/g128, SVDQuant r=32)
 │   ├── kernels_fa_bf16.hip         # Head-Major BF16 FlashAttention-2 + TE GQA causal FA
@@ -145,7 +150,48 @@ RDNA 3.5 has no mixed `iu8×iu4` WMMA instruction; only symmetric `iu4×iu4` (`s
 
 ## Build & Usage
 
-### Prerequisites
+### macOS with Apple silicon
+
+Install the Xcode Command Line Tools and build from the repository root. The executable embeds its Metal shader source and compiles it through the system Metal framework on launch. The numerical tests run on the GPU and use generated inputs, so you can check the backend before downloading weights. Use `MTL_DEBUG_LAYER=1 make test-metal` to check Metal resource bindings as well.
+
+```bash
+make -j4
+make test-metal
+```
+
+For an 8-step Turbo run, download the three checkpoints into the default macOS model directories with the Hugging Face CLI. They take about 16 GiB on disk. The Linux and macOS backends also accept explicit `--te-path`, `--dit-path` and `--vae-path` arguments. [Model files](https://huggingface.co/Comfy-Org/Qwen-Image-2.1/tree/main)
+
+```bash
+hf download Comfy-Org/Qwen-Image-2.1 --local-dir models \
+  text_encoders/qwen3vl_8b_int8_convrot.safetensors \
+  diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors \
+  vae/qwen_image_2.1_vae_bf16.safetensors
+```
+
+If you have a prepared prompt directory, pass it directly to the executable. To prepare a new prompt, use a Python environment with `numpy`, `torch`, and `transformers`. The tokenizer uses three files from ComfyUI. [Tokenizer files](https://github.com/Comfy-Org/ComfyUI/tree/master/comfy/text_encoders/qwen25_tokenizer)
+
+```bash
+mkdir -p build/tokenizer
+for f in vocab.json merges.txt tokenizer_config.json; do
+  curl -fsSL "https://raw.githubusercontent.com/Comfy-Org/ComfyUI/master/comfy/text_encoders/qwen25_tokenizer/$f" \
+    -o "build/tokenizer/$f"
+done
+python3 tools/prepare_prompt.py --tokenizer build/tokenizer \
+  --prompt "A studio photograph of a single bright red apple with a green leaf on a plain white background." \
+  --seed 42 --width 768 --height 768 --out-dir build/apple-768
+
+./build/qwen_image_native --mode generate --ref-dir build/apple-768 \
+  --width 768 --height 768 --out-png apple.png --json-out metrics.json
+```
+
+On an M5 Max, the 768×768 example above took 58.6 seconds of measured compute for the text encoder, eight DiT steps and VAE decode. The timer excludes checkpoint loading and warmup. The largest sampled Metal allocation total was 7.20 GiB, and peak process RSS was 14.41 GiB. The 1824×1216 Tokyo example (seed 42, eight steps) also completed. Its RGB output, resized to 912×608 with Lanczos, measured 26.22 dB PSNR against the repository’s AMD W8A8 JPEG preview.
+
+The default uses W8A8 projections and BF16 attention inputs. The Metal projection kernel unpacks quantized operands into SIMD-group matrix tiles and accumulates in FP32. Metal also supports the repository's H256 W4A4 checkpoints with group sizes 64, 128 or 256, per-projection `--i4-mask`, optional rank-32 SVDQuant, and `--fa-i4 1` or `2`. For all four W4A4 projections, pass `--i4-path PATH --i4-mask 15`. With a partial mask or skipped blocks, also supply the matching INT8 DiT checkpoint.
+
+Metal supports `generate`, `verify`, `te`, and `trace`. For a numerical comparison, run `--mode verify --ref-dir DIR --out-dir DIR` with a matching ComfyUI reference export and image dimensions. Then run `python3 tools/verify_parity.py --bundle PATH/TO/ref_bundle.pt --nat-dir DIR` on the resulting dumps. The AMD-specific `pmc` mode and `--fa-variant` tuning options require HIP.
+
+### Linux with AMD RDNA 3.5
+
 - AMD RDNA 3.5 GPU (`gfx1151`, e.g., Ryzen AI MAX+ 395 / Radeon 8060S Strix Halo)
 - ROCm 7.x (`ROCM_PATH` defaults to `/opt/rocm-7.14.0` in `Makefile`; override via `make ROCM_PATH=/opt/rocm`)
 - `zlib` (`-lz`)

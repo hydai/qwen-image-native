@@ -1,9 +1,13 @@
 #pragma once
-#include <hip/hip_runtime.h>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
+
+#ifdef QWEN_METAL
+#include "metal/runtime.h"
+#else
+#include <hip/hip_runtime.h>
 
 #define HIP_CHECK(expr) do { \
     hipError_t _err = (expr); \
@@ -126,6 +130,8 @@ static __device__ __forceinline__ int8_t quantize_i8_rne(float x) {
     return (int8_t)(int)q;
 }
 
+#endif
+
 // Host BF16 conversion helpers
 static inline float host_bf16_to_f32(uint16_t h) {
     uint32_t u = (uint32_t)h << 16;
@@ -141,6 +147,7 @@ static inline uint16_t host_f32_to_bf16(float f) {
     return (uint16_t)(r >> 16);
 }
 
+#ifndef QWEN_METAL
 struct GpuTimer {
     hipEvent_t s, e;
     GpuTimer() { HIP_CHECK(hipEventCreate(&s)); HIP_CHECK(hipEventCreate(&e)); }
@@ -154,3 +161,4 @@ struct GpuTimer {
         return ms;
     }
 };
+#endif

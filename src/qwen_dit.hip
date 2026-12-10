@@ -6,53 +6,6 @@
 #include <cmath>
 
 // =============================================================================
-// Small Conditioning Helpers for DiT (txt_in ZeroCenteredRMSNorm, GELU, Timestep)
-// =============================================================================
-__global__ void __launch_bounds__(256)
-dit_zero_centered_rmsnorm_4096_k(
-    const float* __restrict__ X,     // [S, 4096] f32
-    const float* __restrict__ w_raw, // [4096] f32 (stored as scale - 1!)
-    uint16_t*    __restrict__ Out,   // [S, 4096] bf16
-    int S, float eps
-) {
-    const int row = (int)blockIdx.x;
-    if (row >= S) return;
-    const int tid = (int)threadIdx.x;
-    const int wid = tid >> 5;
-    const int lane = tid & 31;
-    __shared__ float s_red[8];
-
-    const float* xrow = X + (int64_t)row * 4096;
-    float lss = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < 16; ++i) {
-        float v = xrow[tid + i * 256];
-        lss += v * v;
-    }
-    lss = wave32_reduce_sum(lss);
-    if (lane == 0) s_red[wid] = lss;
-    __syncthreads();
-    float ss = 0.0f;
-    #pragma unroll
-    for (int w = 0; w < 8; ++w) ss += s_red[w];
-    float inv_rms = rsqrtf(ss * (1.0f / 4096.0f) + eps);
-
-    uint16_t* orow = Out + (int64_t)row * 4096;
-    #pragma unroll
-    for (int i = 0; i < 16; ++i) {
-        int col = tid + i * 256;
-        float v = xrow[col] * inv_rms * (w_raw[col] + 1.0f);
-        orow[col] = f32_to_bf16_rne(v);
-    }
-}
-
-__global__ void __launch_bounds__(256)
-dit_gelu_tanh_inplace_bf16_k(uint16_t* __restrict__ X, int N) {
-    int idx = (int)blockIdx.x * 256 + (int)threadIdx.x;
-    if (idx < N) X[idx] = f32_to_bf16_rne(fast_gelu_tanh_f32(bf16_to_f32(X[idx])));
-}
-
-// =============================================================================
 // Native RDNA 3.5 Qwen-Image-2.1 20B DiT (32 blocks, INT8/INT4 ConvRot + Prefix KV Cache)
 //   Per-projection INT4 bitmask (i4_mask):
 //     bit 0 (1): GateUp + SwiGLU
@@ -212,10 +165,20 @@ struct QwenImage21DiT {
         d_img_in_w   = st_shared.upload_gpu<uint16_t>("img_in.weight");
         d_proj_out_w = st_shared.upload_gpu<uint16_t>("proj_out.weight");
 
+#ifdef QWEN_METAL
+        int checkpoint_group = 0;
+#endif
         auto load_i4_proj = [&](I4Proj& dst, const std::string& pref, int N, int K, int BN) {
             const auto& m_sc = st_i4.meta(pref + ".weight_gscale");
-            int num_g = (int)m_sc.shape[1];
+            int num_g = (int)m_sc.shape.at(1);
+            if (num_g <= 0) throw std::runtime_error("Invalid group scale shape: " + pref);
             i4_group_size = (num_g == 1) ? 0 : (K / num_g);
+#ifdef QWEN_METAL
+            if ((i4_group_size != 64 && i4_group_size != 128 && i4_group_size != 256) ||
+                K != num_g * i4_group_size || (checkpoint_group && checkpoint_group != i4_group_size))
+                throw std::runtime_error("Expected a uniform INT4 group size of 64, 128 or 256: " + pref);
+            checkpoint_group = i4_group_size;
+#endif
             dst.d_w_pk = pack_and_upload_i4_tiles((const uint8_t*)st_i4.data_ptr(pref + ".weight_i4"), N, K, BN, 128);
             dst.d_w_sc = pack_and_upload_gscales((const float*)st_i4.data_ptr(pref + ".weight_gscale"), N, num_g, BN);
             if (st_i4.has(pref + ".smooth_scale")) {
@@ -306,7 +269,8 @@ struct QwenImage21DiT {
         realloc_buf(d_rope_cos_pfx, (size_t)S_prefix * 64 * sizeof(float));
         realloc_buf(d_rope_sin_pfx, (size_t)S_prefix * 64 * sizeof(float));
 
-        int M_pad = ((std::max(M_img, S_prefix) + 255) / 256) * 256;
+        int max_rows = std::max(M_img, S_prefix);
+        int M_pad = ((max_rows + 255) / 256) * 256;
         realloc_buf(d_x,       (size_t)M_pad * DIM * sizeof(uint16_t));
         realloc_buf(d_pfx,     (size_t)S_prefix * DIM * sizeof(uint16_t));
         realloc_buf(d_pfx_tmp, (size_t)S_prefix * DIM * sizeof(uint16_t));
@@ -322,11 +286,11 @@ struct QwenImage21DiT {
                 realloc_buf(d_t_lora,   (size_t)M_pad * 32 * sizeof(uint16_t));
             }
         }
-        realloc_buf(d_q,       (size_t)M_img * DIM * sizeof(uint16_t));
+        realloc_buf(d_q,       (size_t)max_rows * DIM * sizeof(uint16_t));
         realloc_buf(d_k_full,  (size_t)(S_prefix + M_img) * DIM * sizeof(uint16_t));
         realloc_buf(d_v_full,  (size_t)(S_prefix + M_img) * DIM * sizeof(uint16_t));
-        realloc_buf(d_attn_o,  (size_t)M_img * DIM * sizeof(uint16_t));
-        realloc_buf(d_swiglu,  (size_t)M_img * INTER * sizeof(uint16_t));
+        realloc_buf(d_attn_o,  (size_t)max_rows * DIM * sizeof(uint16_t));
+        realloc_buf(d_swiglu,  (size_t)max_rows * INTER * sizeof(uint16_t));
 
         if (fa_i4_mode > 0) {
             const int Sk_max = S_prefix + M_img;
@@ -534,11 +498,9 @@ struct QwenImage21DiT {
     // Run prefix text tokens through txt_in + all 32 blocks (t=0, causal) and fill Prefix KV Cache!
     void fill_prefix_cache(const float* d_te_out_f32, hipStream_t st = 0) {
         // txt_in: ZeroCenteredRMSNorm -> in_layer -> GELU(tanh) -> out_layer
-        hipLaunchKernelGGL(dit_zero_centered_rmsnorm_4096_k, dim3(S_prefix), dim3(256), 0, st,
-                           d_te_out_f32, d_txt_norm_w, d_pfx, S_prefix, EPS);
+        launch_dit_txt_norm(d_te_out_f32, d_txt_norm_w, d_pfx, S_prefix, EPS, st);
         launch_gemm_bf16(d_pfx, d_txt_in1_w, nullptr, nullptr, d_pfx_tmp, S_prefix, DIM, DIM, 1.0f, false, false, false, st);
-        hipLaunchKernelGGL(dit_gelu_tanh_inplace_bf16_k, dim3((S_prefix * DIM + 255) / 256), dim3(256), 0, st,
-                           d_pfx_tmp, S_prefix * DIM);
+        launch_dit_gelu(d_pfx_tmp, S_prefix * DIM, st);
         launch_gemm_bf16(d_pfx_tmp, d_txt_in2_w, nullptr, nullptr, d_pfx, S_prefix, DIM, DIM, 1.0f, false, false, false, st);
 
         // Compute t=0 modulation for prefix

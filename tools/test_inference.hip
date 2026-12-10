@@ -1,0 +1,148 @@
+#include "../src/kernels.h"
+#include "../src/safetensors.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <vector>
+
+// Exercise the default W8A8 path and NHWC convolution on non-tile-aligned
+// shapes with CPU references. All GPU calls use the production launchers.
+template <class T> static T* upload(const std::vector<T>& v) {
+    T* p;
+    HIP_CHECK(hipMalloc(&p, v.size() * sizeof(T)));
+    HIP_CHECK(hipMemcpy(p, v.data(), v.size() * sizeof(T), hipMemcpyHostToDevice));
+    return p;
+}
+
+static void check(float actual, float expected, float tolerance) {
+    if (!(std::abs(actual - expected) <= tolerance)) {
+        fprintf(stderr, "Expected %.8f, got %.8f (tolerance %.8f)\n", expected, actual, tolerance);
+        exit(1);
+    }
+}
+
+static void test_text_projection() {
+    constexpr int M = 9, N = 128, K = 4096;
+    std::vector<int8_t> weights(N * K);
+    std::vector<float> activations(M * K), scales(N), initial(M * N, 0.25f);
+    for (int i = 0; i < M * K; ++i)
+        activations[i] = float(int((i * 13u + i / 5) % 251) - 125) / 128;
+    for (int i = 0; i < N * K; ++i)
+        weights[i] = int((i * 3u + i / 11) % 29) - 14;
+    for (int n = 0; n < N; ++n)
+        scales[n] = (1 + n % 8) / 64.f;
+    auto x = upload(activations);
+    auto w = pack_and_upload_i8_tiles(weights.data(), N, K);
+    auto ws = upload(scales);
+    auto out = upload(initial);
+    int8_t* q;
+    float* xs;
+    HIP_CHECK(hipMalloc(&q, M * K));
+    HIP_CHECK(hipMalloc(&xs, M * sizeof(float)));
+    launch_te_convrot_q8_f32(x, q, xs, M, K, false);
+    launch_gemm_i8_f32(q, xs, w, ws, out, M, N, K, true);
+    std::vector<float> received(M * N);
+    HIP_CHECK(hipMemcpy(received.data(), out, received.size() * sizeof(float), hipMemcpyDeviceToHost));
+
+    std::vector<int8_t> quantized(M * K);
+    std::vector<float> row_scales(M);
+    HIP_CHECK(hipMemcpy(quantized.data(), q, quantized.size(), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(row_scales.data(), xs, M * sizeof(float), hipMemcpyDeviceToHost));
+    for (int m = 0; m < M; ++m) {
+        auto row = activations.data() + m * K;
+        for (int stride = 1; stride <= 64; stride *= 4) {
+            for (int base = 0; base < K; base += 4 * stride) {
+                for (int i = 0; i < stride; ++i) {
+                    float* a = row + base + i;
+                    float v[4] = {a[0], a[stride], a[2 * stride], a[3 * stride]};
+                    float sum = v[0] + v[1] + v[2] + v[3];
+                    for (int j = 0; j < 4; ++j)
+                        a[j * stride] = (sum - 2 * v[3 - j]) * 0.5f;
+                }
+            }
+        }
+        float scale = 0;
+        for (int k = 0; k < K; ++k)
+            scale = std::max(scale, std::abs(row[k]));
+        scale /= 127;
+        check(row_scales[m], scale, 1e-7f);
+        // Division near a half-integer can round to either adjacent INT8
+        // value. Check the quantizer and the integer dot product separately.
+        for (int k = 0; k < K; ++k)
+            check(quantized[m * K + k], row[k] / scale, 0.50003f);
+        for (int n = 0; n < N; ++n) {
+            int sum = 0;
+            for (int k = 0; k < K; ++k)
+                sum += int(quantized[m * K + k]) * weights[n * K + k];
+            check(received[m * N + n], initial[m * N + n] + sum * scale * scales[n], 5e-4f);
+        }
+    }
+    hipFree(x);
+    hipFree(w);
+    hipFree(ws);
+    hipFree(out);
+    hipFree(q);
+    hipFree(xs);
+    puts("PASS W8A8 text projection with ConvRot and residual");
+}
+
+static void test_upsampling_conv() {
+    constexpr int H = 3, W = 5, C = 144, OH = 2 * H, OW = 2 * W;
+    std::vector<uint16_t> pixels(H * W * C), weights(9 * C * C);
+    std::vector<float> bias(C);
+    // One nonzero channel and tap per output. Each tap sees all image
+    // borders, and each input-channel tile participates in the comparison.
+    for (int i = 0; i < H * W * C; ++i)
+        pixels[i] = host_f32_to_bf16((int(i % 71) - 35) / 16.f);
+    for (int n = 0; n < C; ++n) {
+        int c = (n * 17) % C, tap = n % 9;
+        weights[((c / 48 * 9 + tap) * 144 + n) * 48 + c % 48] = host_f32_to_bf16(-0.5f);
+        bias[n] = float(n % 5) / 8;
+    }
+    auto x = upload(pixels);
+    auto w = upload(weights);
+    auto b = upload(bias);
+    uint16_t* out;
+    HIP_CHECK(hipMalloc(&out, OH * OW * C * sizeof(uint16_t)));
+    launch_vae_conv3x3_144(x, w, b, nullptr, out, H, W, C, C, true, false);
+    std::vector<uint16_t> actual(OH * OW * C);
+    HIP_CHECK(hipMemcpy(actual.data(), out, actual.size() * 2, hipMemcpyDeviceToHost));
+    for (int y = 0; y < OH; ++y)
+        for (int col = 0; col < OW; ++col)
+            for (int n = 0; n < C; ++n) {
+                int tap = n % 9, sy = y + tap / 3 - 1, sx = col + tap % 3 - 1;
+                float expected = bias[n];
+                if (sy >= 0 && sy < OH && sx >= 0 && sx < OW)
+                    expected -= 0.5f * host_bf16_to_f32(pixels[(sy / 2 * W + sx / 2) * C + (n * 17) % C]);
+                check(host_bf16_to_f32(actual[(y * OW + col) * C + n]), expected, 0);
+            }
+    hipFree(x);
+    hipFree(w);
+    hipFree(b);
+    hipFree(out);
+    puts("PASS VAE upsampling convolution at odd dimensions and image borders");
+}
+
+static void test_text_gelu() {
+    std::vector<float> values{-80, -16, -10, -1, 0, 1, 10, 16, 65.5f};
+    std::vector<uint16_t> bits;
+    for (float v : values)
+        bits.push_back(host_f32_to_bf16(v));
+    auto buffer = upload(bits);
+    launch_dit_gelu(buffer, bits.size());
+    HIP_CHECK(hipMemcpy(bits.data(), buffer, bits.size() * 2, hipMemcpyDeviceToHost));
+    for (size_t i = 0; i < values.size(); ++i) {
+        float v = values[i];
+        float ref = 0.5f * v * (1 + std::tanh(0.79788456f * (v + 0.044715f * v * v * v)));
+        check(host_bf16_to_f32(bits[i]), host_bf16_to_f32(host_f32_to_bf16(ref)), 1e-6f);
+    }
+    hipFree(buffer);
+    puts("PASS text GELU including checkpoint activation outliers");
+}
+
+int main() {
+    test_text_gelu();
+    test_text_projection();
+    test_upsampling_conv();
+}

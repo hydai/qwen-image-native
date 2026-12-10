@@ -82,6 +82,9 @@ void launch_fa_te_gqa_causal_f32(
     int S, int Hq, int Hkv, hipStream_t st = 0);
 
 // kernels_glue.hip
+void launch_dit_txt_norm(const float* x, const float* weight, uint16_t* out, int rows, float eps, hipStream_t st = 0);
+void launch_dit_gelu(uint16_t* x, int count, hipStream_t st = 0);
+
 void launch_adaln_convrot256_quant_i8(
     const uint16_t* X, const float* scale, int8_t* X_q8, float* x_scale,
     int M, float eps, hipStream_t st = 0);

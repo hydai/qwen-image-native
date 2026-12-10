@@ -38,6 +38,7 @@ struct Qwen3VLTextEncoder {
 
     // Scratch buffers (allocated for max_seq)
     int max_seq = 0;
+    size_t vocab_size = 0;
     int32_t* d_tok_ids = nullptr;
     float*   d_x = nullptr;        // [S, 4096]
     int8_t*  d_x_q8 = nullptr;     // [S, 12288]
@@ -55,6 +56,7 @@ struct Qwen3VLTextEncoder {
         st.open_file(path);
         printf("[TE] Loading %s (36 layers, packing INT8 ConvRot tiles)...\n", path.c_str());
 
+        vocab_size = st.meta("model.embed_tokens.weight").shape.at(0);
         d_emb_w = st.upload_gpu<int8_t>("model.embed_tokens.weight");
         d_emb_s = st.upload_gpu<float>("model.embed_tokens.weight_scale");
 
@@ -120,6 +122,10 @@ struct Qwen3VLTextEncoder {
     std::pair<const float*, int> encode(const std::vector<int32_t>& tok_ids, hipStream_t st = 0) {
         int S = (int)tok_ids.size();
         if (S > max_seq) { fprintf(stderr, "[TE] S=%d > max_seq=%d\n", S, max_seq); exit(1); }
+        for (int32_t id : tok_ids) {
+            if (id < 0 || size_t(id) >= vocab_size)
+                throw std::runtime_error("Token ID outside the text encoder vocabulary: " + std::to_string(id));
+        }
         HIP_CHECK(hipMemcpyAsync(d_tok_ids, tok_ids.data(), S * sizeof(int32_t), hipMemcpyHostToDevice, st));
 
         launch_te_embed(d_tok_ids, d_emb_w, d_emb_s, d_x, S, st);

@@ -819,3 +819,55 @@ void launch_te_qkv_rmsnorm_rope(const float* QKV, const float* qn, const float* 
 void launch_euler_step(float* x, const float* v, float dt, int N, hipStream_t st) {
     hipLaunchKernelGGL(euler_step_f32_k, dim3((N + 255) / 256), dim3(256), 0, st, x, v, dt, N);
 }
+
+__global__ void __launch_bounds__(256)
+dit_zero_centered_rmsnorm_4096_k(
+    const float* __restrict__ X,     // [S, 4096] f32
+    const float* __restrict__ w_raw, // [4096] f32 (stored as scale - 1!)
+    uint16_t*    __restrict__ Out,   // [S, 4096] bf16
+    int S, float eps
+) {
+    const int row = (int)blockIdx.x;
+    if (row >= S) return;
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    __shared__ float s_red[8];
+
+    const float* xrow = X + (int64_t)row * 4096;
+    float lss = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        float v = xrow[tid + i * 256];
+        lss += v * v;
+    }
+    lss = wave32_reduce_sum(lss);
+    if (lane == 0) s_red[wid] = lss;
+    __syncthreads();
+    float ss = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) ss += s_red[w];
+    float inv_rms = rsqrtf(ss * (1.0f / 4096.0f) + eps);
+
+    uint16_t* orow = Out + (int64_t)row * 4096;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        int col = tid + i * 256;
+        float v = xrow[col] * inv_rms * (w_raw[col] + 1.0f);
+        orow[col] = f32_to_bf16_rne(v);
+    }
+}
+
+__global__ void __launch_bounds__(256)
+dit_gelu_tanh_inplace_bf16_k(uint16_t* __restrict__ X, int N) {
+    int idx = (int)blockIdx.x * 256 + (int)threadIdx.x;
+    if (idx < N) X[idx] = f32_to_bf16_rne(fast_gelu_tanh_f32(bf16_to_f32(X[idx])));
+}
+
+void launch_dit_txt_norm(const float* x, const float* weight, uint16_t* out, int rows, float eps, hipStream_t st) {
+    hipLaunchKernelGGL(dit_zero_centered_rmsnorm_4096_k, dim3(rows), dim3(256), 0, st, x, weight, out, rows, eps);
+}
+
+void launch_dit_gelu(uint16_t* x, int count, hipStream_t st) {
+    hipLaunchKernelGGL(dit_gelu_tanh_inplace_bf16_k, dim3((count + 255) / 256), dim3(256), 0, st, x, count);
+}
