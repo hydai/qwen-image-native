@@ -222,6 +222,14 @@ inline int8_t* pack_and_upload_i8_tiles(const int8_t* src_rowmajor, int N, int K
         exit(1);
     }
     size_t total = (size_t)N * K;
+#ifdef QWEN_METAL
+    if (metal_has_int8_matmul()) {
+        int8_t* weights;
+        HIP_CHECK(hipMalloc(&weights, total));
+        HIP_CHECK(hipMemcpy(weights, src_rowmajor, total, hipMemcpyHostToDevice));
+        return weights;
+    }
+#endif
     std::vector<int8_t> packed(total);
     int n_tiles = N / BN;
     int k_tiles = K / BK;

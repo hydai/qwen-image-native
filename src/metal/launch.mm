@@ -49,6 +49,10 @@ static void project(const void* x, const float* xs, const void* w, const float* 
                     const void* second, uint16_t* third, const uint16_t* low_rank, const uint16_t* down,
                     int m, int n, int k, int group, Epilogue op, int stride = 0, int offset = 0) {
     Projection p{m, n, k, group, (group && op == GateUp) ? 64 : 128, op, stride, offset, low_rank != nullptr};
+    if (!group && metal_has_int8_matmul()) {
+        groups("project_int8", (n + 63) / 64, (m + 63) / 64, 128, x, xs, w, ws, out, second, third, p);
+        return;
+    }
     groups("project", n / 32, (m + 31) / 32, 128, x, xs, w, ws, out, second, third, low_rank, down, p);
 }
 void launch_gemm_i8_f32(const int8_t* x, const float* xs, const int8_t* w, const float* ws, float* dst, int m,
@@ -102,6 +106,8 @@ void launch_fa_te_gqa_causal_f32(const float* q, const float* k, const float* v,
 }
 void launch_fa_dit_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out, int sq,
                         int sk, int h, int d, bool causal, int variant, bool major, hipStream_t) {
+    if (major && !causal && d == 128 && sq >= 32 && metal_try_sdpa(q, k, v, out, sq, sk, h))
+        return;
     groups("attention", sq, h, 32, q, k, v, out, sq, sk, h, h, int(causal), int(major), 0);
 }
 void launch_rms_rope_qk_dit(uint16_t* q, uint16_t* k, const float* qn, const float* kn, const float* cs,

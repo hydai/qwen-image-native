@@ -121,10 +121,16 @@ static int run(int argc, char** argv) {
     int steps = 25;
     int fa_variant = 0;
     int fa_i4_mode = 0;
+#ifdef QWEN_METAL
+    bool warmup_requested = false;
+#endif
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--mode" && i + 1 < argc) mode = argv[++i];
+#ifdef QWEN_METAL
+        else if (a == "--warmup") warmup_requested = true;
+#endif
         else if (a == "--ref-dir" && i + 1 < argc) ref_dir = argv[++i];
         else if (a == "--out-dir" && i + 1 < argc) out_dir = argv[++i];
         else if (a == "--dit-path" && i + 1 < argc) dit_path = argv[++i];
@@ -159,6 +165,7 @@ static int run(int argc, char** argv) {
         return 1;
     }
 #ifdef QWEN_METAL
+    const bool warmup = mode != "generate" || warmup_requested;
     if (int64_t(width) * height > INT32_MAX / 288) {
         fprintf(stderr, "Image dimensions exceed the Metal VAE index range.\n");
         return 1;
@@ -172,8 +179,10 @@ static int run(int argc, char** argv) {
         fprintf(stderr, "PMC profiling and --fa-variant are specific to the RDNA backend.\n");
         return 1;
     }
-    printf("[NATIVE] Metal device: %s | %dx%d mode=%s\n", metal_device_name(), width, height, mode.c_str());
+    printf("[NATIVE] Metal device: %s | %dx%d mode=%s | W8A8=%s\n", metal_device_name(), width, height,
+           mode.c_str(), metal_has_int8_matmul() ? "INT8 tensor matmul" : "SIMD-group matmul");
 #else
+    constexpr bool warmup = true;
     hipDeviceProp_t prop{};
     HIP_CHECK(hipGetDeviceProperties(&prop, 0));
     printf("[NATIVE] Device: %s | arch=%s | WGP(nsm)=%d | width=%d height=%d mode=%s fa_var=%d fa_i4=%d\n",
@@ -226,9 +235,10 @@ static int run(int argc, char** argv) {
         Qwen3VLTextEncoder te;
         te.load(te_path, 512);
         mem.log("after_te_load");
-        // Warmup
-        (void)te.encode(tok_ids, st);
-        HIP_CHECK(hipDeviceSynchronize());
+        if (warmup) {
+            (void)te.encode(tok_ids, st);
+            HIP_CHECK(hipDeviceSynchronize());
+        }
         if (mode == "trace") usleep(1000000);
 
         timer.start(st);
@@ -332,13 +342,12 @@ static int run(int argc, char** argv) {
             HIP_CHECK(hipMemcpy(d_te_out, te_out_h.data(), te_out_h.size() * sizeof(float), hipMemcpyHostToDevice));
             HIP_CHECK(hipMemcpy(d_lat, noise_h.data(), lat_elems * sizeof(float), hipMemcpyHostToDevice));
 
-            // Warmup 1 step so hip runtime/clocks are settled
-            dit.forward_step(d_lat, sigmas[0], d_te_out, d_v, st);
-            HIP_CHECK(hipDeviceSynchronize());
-
-            // Reset prefix cache & latent for clean timed run
-            dit.prefix_cached = false;
-            HIP_CHECK(hipMemcpy(d_lat, noise_h.data(), lat_elems * sizeof(float), hipMemcpyHostToDevice));
+            if (warmup) {
+                dit.forward_step(d_lat, sigmas[0], d_te_out, d_v, st);
+                HIP_CHECK(hipDeviceSynchronize());
+                dit.prefix_cached = false;
+                HIP_CHECK(hipMemcpy(d_lat, noise_h.data(), lat_elems * sizeof(float), hipMemcpyHostToDevice));
+            }
             if (mode == "trace") usleep(1000000);
 
             int run_steps = (mode == "trace") ? 3 : steps;
@@ -392,9 +401,10 @@ static int run(int argc, char** argv) {
             need_unscale = true;
         }
 
-        // Warmup
-        vae.decode(d_lat, height, width, need_unscale, st);
-        HIP_CHECK(hipDeviceSynchronize());
+        if (warmup) {
+            vae.decode(d_lat, height, width, need_unscale, st);
+            HIP_CHECK(hipDeviceSynchronize());
+        }
         if (mode == "trace") usleep(1000000);
 
         timer.start(st);
@@ -444,6 +454,7 @@ static int run(int argc, char** argv) {
                         "  \"e2e_compute_s\": %.4f,\n"
 #ifdef QWEN_METAL
                         "  \"backend\": \"metal\",\n"
+                        "  \"warmup\": %s,\n"
                         "  \"peak_metal_gb\": %.3f,\n"
 #else
                         "  \"peak_gtt_gb\": %.3f,\n"
@@ -454,7 +465,9 @@ static int run(int argc, char** argv) {
                     width, height, fa_variant, fa_i4_mode, i4_mask, te_ms, dit_step0_ms, med_ms,
                     dit_total_ms / 1000.0f, vae_ms,
                     (te_ms + dit_total_ms + vae_ms) / 1000.0f,
-#ifndef QWEN_METAL
+#ifdef QWEN_METAL
+                    warmup ? "true" : "false",
+#else
                     mem.peak_gtt_gb,
 #endif
                     mem.peak_vram_gb, mem.peak_rss_gb);

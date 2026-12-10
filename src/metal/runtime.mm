@@ -1,9 +1,11 @@
 #import <Foundation/Foundation.h>
+#import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
 #import <mach-o/getsect.h>
 #import <mach-o/ldsyms.h>
 #include "runtime.h"
-#include <map>
+#include <cmath>
 #include <cstring>
+#include <map>
 
 namespace {
 [[noreturn]] void fail(NSString* message) {
@@ -14,7 +16,7 @@ struct Context {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     id<MTLCommandQueue> queue;
     id<MTLLibrary> library;
-    id<MTLCommandBuffer> pending;
+    MPSCommandBuffer* pending;
     id<MTLBuffer> unused_argument;
     unsigned count = 0;
     std::map<uintptr_t, id<MTLBuffer>> buffers;
@@ -33,11 +35,41 @@ struct Context {
         auto section = getsectiondata(&_mh_execute_header, "__TEXT", "__qwen_kernels", &size);
         NSString* source = [[NSString alloc] initWithBytes:section length:size encoding:NSUTF8StringEncoding];
         NSError* error = nil;
-        library = [device newLibraryWithSource:source options:nil error:&error];
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+        if (@available(macOS 26.4, *)) {
+            if ([device supportsFamily:MTLGPUFamilyMetal4]) {
+                MTLCompileOptions* options = [MTLCompileOptions new];
+                options.languageVersion = MTLLanguageVersion4_0;
+                options.preprocessorMacros = @{@"QWEN_TENSOR_INT8": @1};
+                library = [device newLibraryWithSource:source options:options error:&error];
+                id<MTLFunction> fn = [library newFunctionWithName:@"project_int8"];
+                id<MTLComputePipelineState> pipeline =
+                    fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                if (pipeline.threadExecutionWidth == 32 && pipeline.maxTotalThreadsPerThreadgroup >= 128)
+                    pipelines[@"project_int8"] = pipeline;
+                if (!pipelines[@"project_int8"]) {
+                    NSString* reason = error.localizedDescription ?: @"unsupported pipeline";
+                    fprintf(stderr, "[Metal] INT8 tensor kernel unavailable: %s\n", reason.UTF8String);
+                    library = nil;
+                }
+            }
+        }
+#endif
+        if (!library)
+            library = [device newLibraryWithSource:source options:nil error:&error];
         if (!library)
             fail(error.localizedDescription);
         if (!queue || !unused_argument)
             fail(@"Could not initialize Metal command resources.");
+    }
+    MPSCommandBuffer* command_buffer() {
+        if (!pending)
+            pending = [MPSCommandBuffer commandBufferFromCommandQueue:queue];
+        return pending;
+    }
+    void finish_dispatch() {
+        if (++count >= 16)
+            sync();
     }
     void sync() {
         if (!pending)
@@ -68,6 +100,7 @@ Context& ctx() {
 } // namespace
 
 const char* metal_device_name() { return ctx().device.name.UTF8String; }
+bool metal_has_int8_matmul() { return ctx().pipelines[@"project_int8"] != nil; }
 size_t metal_allocated_bytes() { return ctx().device.currentAllocatedSize; }
 void hipDeviceSynchronize() {
     @autoreleasepool {
@@ -120,9 +153,7 @@ id<MTLComputeCommandEncoder> encoder(const char* name) {
             fail([@"Expected a 32-lane SIMD group for " stringByAppendingString:key]);
         c.pipelines[key] = pipeline;
     }
-    if (!c.pending)
-        c.pending = [c.queue commandBuffer];
-    id<MTLComputeCommandEncoder> enc = [c.pending computeCommandEncoder];
+    id<MTLComputeCommandEncoder> enc = [c.command_buffer() computeCommandEncoder];
     if (!enc)
         fail([@"Could not encode " stringByAppendingString:key]);
     enc.label = key;
@@ -139,7 +170,54 @@ void bind(id<MTLComputeCommandEncoder> enc, unsigned index, const void* ptr) {
 }
 void end_encoding(id<MTLComputeCommandEncoder> enc) {
     [enc endEncoding];
-    if (++ctx().count >= 16)
-        ctx().sync();
+    ctx().finish_dispatch();
 }
 } // namespace metal
+
+bool metal_try_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out,
+                    int sq, int sk, int heads) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+    if (@available(macOS 15.0, *)) {
+        @autoreleasepool {
+            auto& c = ctx();
+            if (![c.device supportsFamily:MTLGPUFamilyApple9])
+                return false;
+            static MPSGraph* graph;
+            static MPSGraphTensor *qt, *kt, *vt, *ot;
+            MPSShape* qs = @[@1, @(heads), @(sq), @128];
+            MPSShape* ks = @[@1, @(heads), @(sk), @128];
+            auto data = [&](const uint16_t* ptr, MPSShape* shape) -> MPSGraphTensorData* {
+                // TensorData starts at the buffer base. Use the shader for offset views.
+                auto it = c.buffers.find(reinterpret_cast<uintptr_t>(ptr));
+                if (it == c.buffers.end())
+                    return nil;
+                return [[MPSGraphTensorData alloc] initWithMTLBuffer:it->second shape:shape dataType:MPSDataTypeBFloat16];
+            };
+            auto q_data = data(q, qs), k_data = data(k, ks), v_data = data(v, ks);
+            auto out_data = data(out, @[@1, @(sq), @(heads), @128]);
+            if (!q_data || !k_data || !v_data || !out_data)
+                return false;
+            if (![qt.shape isEqual:qs] || ![kt.shape isEqual:ks]) {
+                graph = [MPSGraph new];
+                graph.options = MPSGraphOptionsNone;
+                qt = [graph placeholderWithShape:qs dataType:MPSDataTypeBFloat16 name:nil];
+                kt = [graph placeholderWithShape:ks dataType:MPSDataTypeBFloat16 name:nil];
+                vt = [graph placeholderWithShape:ks dataType:MPSDataTypeBFloat16 name:nil];
+                auto attn = [graph scaledDotProductAttentionWithQueryTensor:qt keyTensor:kt valueTensor:vt
+                                                                      scale:1.f / std::sqrt(128.f) name:nil];
+                ot = [graph transposeTensor:attn dimension:1 withDimension:2 name:nil];
+            }
+            // MPSGraph can commit and continue encoding. Keep the wrapper in
+            // the context so subsequent shaders and waits use its current buffer.
+            [graph encodeToCommandBuffer:c.command_buffer()
+                                   feeds:@{qt: q_data, kt: k_data, vt: v_data}
+                        targetOperations:nil
+                       resultsDictionary:@{ot: out_data}
+                     executionDescriptor:nil];
+            c.finish_dispatch();
+            return true;
+        }
+    }
+#endif
+    return false;
+}

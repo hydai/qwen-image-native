@@ -5,7 +5,7 @@ ifeq ($(HOST_OS),Darwin)
 METAL_FLAGS = -std=c++17 -O3 -Wall -Wextra -Wno-unused-parameter -fobjc-arc -DQWEN_METAL -Isrc
 METAL_SOURCE = $(BUILD)/qwen_kernels.metal
 METAL_HOST = src/metal/runtime.mm src/metal/launch.mm
-METAL_LIBS = -framework Foundation -framework Metal -lz -Wl,-sectcreate,__TEXT,__qwen_kernels,$(METAL_SOURCE)
+METAL_LIBS = -framework Foundation -framework Metal -framework MetalPerformanceShaders -framework MetalPerformanceShadersGraph -lz -Wl,-sectcreate,__TEXT,__qwen_kernels,$(METAL_SOURCE)
 METAL_DEPS = $(METAL_HOST) $(METAL_SOURCE) src/metal/runtime.h src/common.h src/kernels.h
 
 all: $(BUILD)/qwen_image_native

@@ -184,9 +184,24 @@ python3 tools/prepare_prompt.py --tokenizer build/tokenizer \
   --width 768 --height 768 --out-png apple.png --json-out metrics.json
 ```
 
-On an M5 Max, the 768×768 example above took 58.6 seconds of measured compute for the text encoder, eight DiT steps and VAE decode. The timer excludes checkpoint loading and warmup. The largest sampled Metal allocation total was 7.20 GiB, and peak process RSS was 14.41 GiB. The 1824×1216 Tokyo example (seed 42, eight steps) also completed. Its RGB output, resized to 912×608 with Lanczos, measured 26.22 dB PSNR against the repository’s AMD W8A8 JPEG preview.
+The default uses W8A8 projections and BF16 attention. On macOS 26.4 or later, a build with the macOS 26 SDK can use Metal 4 INT8 matrix multiplication. This path uploads row-major checkpoint weights directly and scales the INT32 dot products in the same kernel. The startup line reports the selected W8A8 kernel. GPUs without the tensor pipeline use SIMD-group matrix tiles. On Apple GPU family 9 or later with macOS 15 or later and a matching SDK, image tokens use MPSGraph scaled dot-product attention on the existing Metal buffers.
 
-The default uses W8A8 projections and BF16 attention inputs. The Metal projection kernel unpacks quantized operands into SIMD-group matrix tiles and accumulates in FP32. Metal also supports the repository's H256 W4A4 checkpoints with group sizes 64, 128 or 256, per-projection `--i4-mask`, optional rank-32 SVDQuant, and `--fa-i4 1` or `2`. For all four W4A4 projections, pass `--i4-path PATH --i4-mask 15`. With a partial mask or skipped blocks, also supply the matching INT8 DiT checkpoint.
+Metal `generate` runs the text encoder, eight scheduled DiT steps for this example, and one VAE decode. For warmed benchmarks, add `--warmup` to run an extra text encode, DiT step and VAE decode before their respective timers. The metrics JSON records the warmup setting.
+
+On an M5 Max running macOS 26.7.3, two runs of the 768×768 apple example used the same prompt, noise, checkpoints and eight-step schedule for each version. Compute measures the text encoder, DiT and VAE. Process time measures startup through PNG output and includes checkpoint loading and any warmup.
+
+| 768×768 W8A8 | Previous default (`6fe0ada`, with warmup) | Optimized default |
+| --- | ---: | ---: |
+| Eight DiT steps | 49.03–61.05 s | 3.97–3.99 s |
+| VAE decode | 9.98–11.99 s | 9.73–9.85 s |
+| Total compute | 59.14–73.15 s | 13.86–13.96 s |
+| Process time | 96.60–102.80 s | 16.04–16.33 s |
+
+A separate optimized run with `--warmup` took 14.66 s of compute and 27.80 s of process time. All three optimized runs produced identical PNGs. Against the previous Metal output, RGB PSNR was 44.90 dB and mean absolute error was 0.38 on the 0–255 scale. Peak sampled Metal allocation was 7.20 GiB.
+
+The 1824×1216 Tokyo example (seed 42, eight steps) took 72.73 s of compute and 75.84 s from startup through PNG output. Its VAE decode accounted for 48.23 s. The warmed run took 72.85 s of compute and produced the same PNG. The previous Metal run recorded 565.31 s of compute. Full-resolution RGB PSNR between the two outputs was 29.29 dB. Against the repository's AMD W8A8 JPEG preview, after Lanczos resizing to 912×608, the previous and optimized Metal outputs measured 26.22 dB and 24.86 dB respectively.
+
+Metal also supports the repository's H256 W4A4 checkpoints with group sizes 64, 128 or 256, per-projection `--i4-mask`, optional rank-32 SVDQuant, and `--fa-i4 1` or `2`. For all four W4A4 projections, pass `--i4-path PATH --i4-mask 15`. With a partial mask or skipped blocks, also supply the matching INT8 DiT checkpoint.
 
 Metal supports `generate`, `verify`, `te`, and `trace`. For a numerical comparison, run `--mode verify --ref-dir DIR --out-dir DIR` with a matching ComfyUI reference export and image dimensions. Then run `python3 tools/verify_parity.py --bundle PATH/TO/ref_bundle.pt --nat-dir DIR` on the resulting dumps. The AMD-specific `pmc` mode and `--fa-variant` tuning options require HIP.
 

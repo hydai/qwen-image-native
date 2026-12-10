@@ -22,6 +22,9 @@ template <class T> void hipMalloc(T** out, size_t bytes) { *out = static_cast<T*
 #define HIP_CHECK(expr) (expr)
 
 const char* metal_device_name();
+bool metal_has_int8_matmul();
+bool metal_try_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out,
+                    int sq, int sk, int heads);
 size_t metal_allocated_bytes();
 
 struct GpuTimer {

@@ -137,6 +137,42 @@ kernel void quantize(device const void* input BUF(0), device const float* weight
     }
 }
 
+inline void store_projection(device void* out, device void* second, device ushort* third,
+                             constant Projection& p, int m, int n, float v, int part, thread float& gate) {
+    int idx = m * p.n + n;
+    switch (p.epilogue) {
+    case StoreF32:
+        ((device float*)out)[idx] = v;
+        break;
+    case ResidualF32:
+        ((device float*)out)[idx] += v;
+        break;
+    case GatedResidual: {
+        device ushort* dst = (device ushort*)out;
+        dst[idx] = pack(unpack(dst[idx]) + v * ((device const float*)second)[n]);
+        break;
+    }
+    case SplitQKV: {
+        int dim = p.n / 3, which = n / dim, c = n % dim;
+        device ushort* dst =
+            which == 0 ? (device ushort*)out : (which == 1 ? (device ushort*)second : third);
+        int stride = which == 0 ? p.m : p.kv_stride;
+        int row = m + (which == 0 ? 0 : p.kv_offset);
+        int off = p.kv_stride ? (c / 128 * stride + row) * 128 + c % 128 : m * dim + c;
+        dst[off] = pack(v);
+        break;
+    }
+    case GateUp:
+        if (!part)
+            gate = silu(v);
+        else
+            ((device ushort*)out)[idx - p.n] = pack(gate * v);
+        break;
+    case StoreBF16:
+        ((device ushort*)out)[idx] = pack(v);
+    }
+}
+
 // Four SIMD-groups share a 32x32 tile. Each computes four 8x8 products.
 // Checkpoint weights use the same offline tile packers as HIP. Every
 // group of INT4 products gets its own activation and weight scales.
@@ -218,41 +254,46 @@ kernel void project(device const uchar* x BUF(0), device const float* xs BUF(1),
                 for (int k = 0; k < 32; ++k)
                     v += unpack(low_rank[m * 32 + k]) * unpack(down[n * 32 + k]);
             }
-            int idx = m * p.n + n;
-            switch (p.epilogue) {
-            case StoreF32:
-                ((device float*)out)[idx] = v;
-                break;
-            case ResidualF32:
-                ((device float*)out)[idx] += v;
-                break;
-            case GatedResidual: {
-                device ushort* dst = (device ushort*)out;
-                dst[idx] = pack(unpack(dst[idx]) + v * ((device const float*)second)[n]);
-                break;
-            }
-            case SplitQKV: {
-                int dim = p.n / 3, which = n / dim, c = n % dim;
-                device ushort* dst =
-                    which == 0 ? (device ushort*)out : (which == 1 ? (device ushort*)second : third);
-                int stride = which == 0 ? p.m : p.kv_stride;
-                int row = m + (which == 0 ? 0 : p.kv_offset);
-                int off = p.kv_stride ? (c / 128 * stride + row) * 128 + c % 128 : m * dim + c;
-                dst[off] = pack(v);
-                break;
-            }
-            case GateUp:
-                if (!part)
-                    gate[j] = silu(v);
-                else
-                    ((device ushort*)out)[idx - p.n] = pack(gate[j] * v);
-                break;
-            case StoreBF16:
-                ((device ushort*)out)[idx] = pack(v);
-            }
+            store_projection(out, second, third, p, m, n, v, part, gate[j]);
         }
     }
 }
+
+#ifdef QWEN_TENSOR_INT8
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+
+// Keep both operands in checkpoint precision all the way to the integer dot
+// product. The cooperative tile feeds the same epilogues as the SIMD path.
+kernel void project_int8(device int8_t* x BUF(0), device const float* xs BUF(1),
+                         device int8_t* w BUF(2), device const float* ws BUF(3),
+                         device void* out BUF(4), device void* second BUF(5), device ushort* third BUF(6),
+                         constant Projection& p BUF(7), uint2 tile GROUP, uint lane LANE) {
+    constexpr int BM = 64, BN = 64;
+    using Matrix = tensor<device int8_t, dextents<int, 2>, tensor_inline>;
+    auto lhs = Matrix(x, dextents<int, 2>(p.k, p.m)).slice(0, int(tile.y) * BM);
+    matmul2d<matmul2d_descriptor(BM, BN, dynamic_extent, false, true, false,
+                                 matmul2d_descriptor::mode::multiply), execution_simdgroups<4>> op;
+    int parts = p.epilogue == GateUp ? 2 : 1;
+    auto weights = Matrix(w, dextents<int, 2>(p.k, p.n * parts));
+    threadgroup int sums[BM * BN];
+    auto result = tensor<threadgroup int, extents<int, BN, BM>, tensor_inline>(sums, extents<int, BN, BM>());
+    float gate[BM * BN / 128];
+    for (int part = 0; part < parts; ++part) {
+        int n0 = int(tile.x) * BN + part * p.n;
+        auto rhs = weights.slice(0, n0);
+        op.run(lhs, rhs, result);
+        SYNC;
+        for (int i = lane; i < BM * BN; i += 128) {
+            int m = int(tile.y) * BM + i / BN, n = n0 + i % BN;
+            if (m < p.m && n < (part + 1) * p.n)
+                store_projection(out, second, third, p, m, n, float(sums[i]) * (xs[m] * ws[n]), part, gate[i / 128]);
+        }
+        SYNC;
+    }
+}
+#endif
 
 kernel void te_rope(device const float* qkv BUF(0), device const float* qn BUF(1),
                     device const float* kn BUF(2), device float* q BUF(3), device float* k BUF(4),

@@ -23,7 +23,7 @@ static void check(float actual, float expected, float tolerance) {
 }
 
 static void test_text_projection() {
-    constexpr int M = 9, N = 128, K = 4096;
+    constexpr int M = 65, N = 256, K = 4096;
     std::vector<int8_t> weights(N * K);
     std::vector<float> activations(M * K), scales(N), initial(M * N, 0.25f);
     for (int i = 0; i < M * K; ++i)
@@ -44,6 +44,14 @@ static void test_text_projection() {
     launch_gemm_i8_f32(q, xs, w, ws, out, M, N, K, true);
     std::vector<float> received(M * N);
     HIP_CHECK(hipMemcpy(received.data(), out, received.size() * sizeof(float), hipMemcpyDeviceToHost));
+
+    // Gate and up occupy consecutive halves of the weight matrix. Exercise
+    // both halves across tile boundaries and the single-row final tile.
+    uint16_t* gate_up;
+    HIP_CHECK(hipMalloc(&gate_up, M * (N / 2) * sizeof(uint16_t)));
+    launch_gemm_i8_swiglu(q, xs, w, ws, gate_up, M, N / 2, K);
+    std::vector<uint16_t> gated(M * (N / 2));
+    HIP_CHECK(hipMemcpy(gated.data(), gate_up, gated.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
 
     std::vector<int8_t> quantized(M * K);
     std::vector<float> row_scales(M);
@@ -71,20 +79,30 @@ static void test_text_projection() {
         // value. Check the quantizer and the integer dot product separately.
         for (int k = 0; k < K; ++k)
             check(quantized[m * K + k], row[k] / scale, 0.50003f);
+        float gates[N / 2];
         for (int n = 0; n < N; ++n) {
             int sum = 0;
             for (int k = 0; k < K; ++k)
                 sum += int(quantized[m * K + k]) * weights[n * K + k];
-            check(received[m * N + n], initial[m * N + n] + sum * scale * scales[n], 5e-4f);
+            float v = sum * (row_scales[m] * scales[n]);
+            check(received[m * N + n], initial[m * N + n] + v, 5e-4f);
+            if (n < N / 2) {
+                gates[n] = v / (1.f + std::exp(-v));
+            } else {
+                int i = n - N / 2;
+                float expected = gates[i] * v;
+                check(host_bf16_to_f32(gated[m * (N / 2) + i]), expected, std::abs(expected) / 256.f + 1e-6f);
+            }
         }
     }
     hipFree(x);
     hipFree(w);
     hipFree(ws);
     hipFree(out);
+    hipFree(gate_up);
     hipFree(q);
     hipFree(xs);
-    puts("PASS W8A8 text projection with ConvRot and residual");
+    puts("PASS W8A8 projections with ConvRot, residual and SwiGLU");
 }
 
 static void test_upsampling_conv() {
