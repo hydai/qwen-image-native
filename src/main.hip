@@ -150,6 +150,8 @@ int main(int argc, char** argv) {
             pos = comma + 1;
         }
         steps = (int)sigmas.size() - 1;
+    } else if (!sigmas.empty() && steps > (int)sigmas.size() - 1) {
+        steps = (int)sigmas.size() - 1;
     }
     auto noise_h = read_bin<float>(ref_dir + "/noise.bin");
     printf("[NATIVE] Loaded tok_ids=%zu sigmas=%zu (steps=%d) noise=%zu\n", tok_ids.size(), sigmas.size(), steps, noise_h.size());

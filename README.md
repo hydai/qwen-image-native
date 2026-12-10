@@ -29,6 +29,40 @@ Driven by closed-loop `rocprofv3` hardware PMC profiling and the companion silic
 
 ---
 
+## Anime Examples (`100% ALL-INT4`, `1824×1216` 3:2, 8-step Turbo)
+
+All four `1824×1216` anime illustrations below were generated end-to-end on the **100% ALL-INT4** path (`w4a4_h256_gptq_g128` + `--fa-i4 2`, peak GTT **`10.19 GiB`**) in **`21.0–21.4 s`** each:
+
+| Moonlit Shrine (`21.04 s`, seed `101`) | Cyberpunk Arcade (`21.22 s`, seed `202`) |
+| :---: | :---: |
+| ![Moonlit Shrine Bunny Girl](assets/bunny_1_moonlit.jpg) | ![Cyberpunk Arcade Bunny Girl](assets/bunny_2_cyberpunk.jpg) |
+
+| Sunlit Patisserie Café (`21.40 s`, seed `303`) | Theater Spotlight (`21.28 s`, seed `404`) |
+| :---: | :---: |
+| ![Sunlit Cafe Bunny Girl](assets/bunny_3_cafe.jpg) | ![Theater Stage Bunny Girl](assets/bunny_4_stage.jpg) |
+
+<details>
+<summary>Exact prompts &amp; reproduction commands</summary>
+
+```bash
+# Prepare any custom prompt on CPU (writes tok_ids.bin, noise.bin, sigmas.bin)
+python3 tools/prepare_prompt.py \
+  --prompt "High-quality Japanese anime illustration, cel-shaded light novel key visual style, a cute anime bunny girl with long flowing silver-white hair, soft tall white rabbit ears with pink inner fur, and sparkling crimson eyes, wearing an elegant dark navy and gold kimono-inspired bunny outfit with white lace ribbons, sitting on a wooden veranda overlooking a glowing lantern-lit mountain shrine under a giant luminous full moon and starry night sky, drifting cherry blossom petals, crisp clean lineart, vibrant anime lighting, masterpiece, ultra detailed" \
+  --seed 101 --width 1824 --height 1216 --out-dir ./prompts/bunny_1_moonlit
+
+# Run 100% ALL-INT4 native engine (~21.0 s E2E)
+./build/qwen_image_native \
+  --mode generate --width 1824 --height 1216 \
+  --ref-dir ./prompts/bunny_1_moonlit \
+  --i4-path /path/to/w4a4_h256_gptq_g128.safetensors \
+  --i4-mask 15 --fa-i4 2 \
+  --out-png bunny_1_moonlit.png
+```
+
+</details>
+
+---
+
 ## End-to-End Benchmarks (`1824×1216`, 8-step Turbo)
 
 | Configuration | DiT (med/step) | DiT 8-step | VAE | **E2E Compute** | vs BF16 (PSNR / SSIM / MAE) | Peak GTT |
@@ -89,6 +123,7 @@ RDNA 3.5 has no mixed `iu8×iu4` WMMA instruction; only symmetric `iu4×iu4` (`s
 │   ├── qwen_vae.hip                # WanVAE 64-ch RGBA decoder driver
 │   └── main.hip                    # CLI entry point (generate / verify / trace / pmc + live [MEM] tracker)
 ├── tools/
+│   ├── prepare_prompt.py           # CPU-only Qwen3-VL tokenizer + Gaussian noise & sigma preparer for custom prompts
 │   ├── test_i4_kernels.hip         # Standalone GPU vs CPU FP32 unit tests for INT4 GEMM & SVDQuant kernels
 │   ├── test_fa_i4.hip              # Standalone GPU vs CPU FP32 unit tests for INT4 FlashAttention Modes 1 & 2
 │   ├── gptq_w4a4_ablation.py       # FP32 -> Hadamard-256 GPTQ/RTN/SVDQuant W4A4 quantizer & checkpoint exporter
