@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 
 // The shared model drivers only use the default stream. A device pointer is
 // the CPU mapping of a shared MTLBuffer, including views into an allocation.
@@ -23,6 +24,18 @@ template <class T> void hipMalloc(T** out, size_t bytes) { *out = static_cast<T*
 
 const char* metal_device_name();
 bool metal_has_int8_matmul();
+bool metal_has_vae_convolution();
+class MetalVAEConvolutions {
+public:
+    MetalVAEConvolutions();
+    ~MetalVAEConvolutions();
+    void run(const uint16_t* x, const uint16_t* weights, const float* bias, const uint16_t* residual,
+             uint16_t* out, int h, int w, int ci, int co, bool up);
+private:
+    struct Cache;
+    std::unique_ptr<Cache> cache;
+};
+
 bool metal_try_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out,
                     int sq, int sk, int heads);
 size_t metal_allocated_bytes();

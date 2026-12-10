@@ -142,6 +142,42 @@ static void test_upsampling_conv() {
     puts("PASS VAE upsampling convolution at odd dimensions and image borders");
 }
 
+#ifdef QWEN_METAL
+// Compare raw OIHW weights, NHWC image layout, zero padding, nearest 2x,
+// bias and residual against an FP32 cross-correlation on a non-square image.
+static void test_graph_conv(bool up) {
+    if (!metal_has_vae_convolution()) return;
+    constexpr int H = 3, W = 5, CI = 32, CO = 16;
+    const int scale = up ? 2 : 1, oh = H * scale, ow = W * scale;
+    std::vector<uint16_t> x(H * W * CI), w(CO * CI * 9), resid(oh * ow * CO);
+    std::vector<float> bias(CO);
+    for (size_t i = 0; i < x.size(); ++i) x[i] = host_f32_to_bf16((int(i % 89) - 42) / 32.f);
+    for (size_t i = 0; i < w.size(); ++i) w[i] = host_f32_to_bf16((int((i / 7 + i % 11) % 19) - 9) / 32.f);
+    for (size_t i = 0; i < resid.size(); ++i) resid[i] = host_f32_to_bf16(int(i % 13) / 16.f);
+    for (int n = 0; n < CO; ++n) bias[n] = (n - 3) / 16.f;
+    auto dx = upload(x), dw = upload(w), dr = upload(resid), out = upload(resid);
+    auto db = upload(bias);
+    MetalVAEConvolutions conv;
+    conv.run(dx, dw, db, up ? nullptr : dr, out, H, W, CI, CO, up);
+    std::vector<uint16_t> actual(resid.size());
+    hipMemcpy(actual.data(), out, 2 * actual.size(), hipMemcpyDeviceToHost);
+    for (int i = 0; i < oh * ow * CO; ++i) {
+        const int y = i / (ow * CO), col = (i / CO) % ow, n = i % CO;
+        float sum = bias[n] + (up ? 0.f : host_bf16_to_f32(resid[i]));
+        for (int tap = 0; tap < 9; ++tap) {
+            int sy = y + tap / 3 - 1, sx = col + tap % 3 - 1;
+            if (sy < 0 || sy >= oh || sx < 0 || sx >= ow) continue;
+            for (int c = 0; c < CI; ++c)
+                sum += host_bf16_to_f32(x[((sy / scale) * W + sx / scale) * CI + c]) *
+                       host_bf16_to_f32(w[(n * CI + c) * 9 + tap]);
+        }
+        check(host_bf16_to_f32(actual[i]), host_bf16_to_f32(host_f32_to_bf16(sum)), 0.f);
+    }
+    hipFree(dx); hipFree(dw); hipFree(dr); hipFree(out); hipFree(db);
+    puts(up ? "PASS graph upsampling convolution" : "PASS graph residual convolution");
+}
+#endif
+
 static void test_text_gelu() {
     std::vector<float> values{-80, -16, -10, -1, 0, 1, 10, 16, 65.5f};
     std::vector<uint16_t> bits;
@@ -160,6 +196,10 @@ static void test_text_gelu() {
 }
 
 int main() {
+#ifdef QWEN_METAL
+    test_graph_conv(false);
+    test_graph_conv(true);
+#endif
     test_text_gelu();
     test_text_projection();
     test_upsampling_conv();

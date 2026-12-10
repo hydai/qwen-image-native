@@ -121,6 +121,8 @@ static int run(int argc, char** argv) {
     int steps = 25;
     int fa_variant = 0;
     int fa_i4_mode = 0;
+    bool profile_vae = false;
+    unsigned mps_up_mask = 0;
 #ifdef QWEN_METAL
     bool warmup_requested = false;
 #endif
@@ -130,7 +132,27 @@ static int run(int argc, char** argv) {
         if (a == "--mode" && i + 1 < argc) mode = argv[++i];
 #ifdef QWEN_METAL
         else if (a == "--warmup") warmup_requested = true;
+        else if (a == "--vae-mps-stage") {
+            std::string stage = i + 1 < argc ? argv[++i] : "";
+            if (stage == "all") mps_up_mask = 0x1f;
+            else if (stage.size() == 3 && stage.substr(0, 2) == "up" && stage[2] >= '0' && stage[2] <= '4')
+                mps_up_mask = 1u << (stage[2] - '0');
+            else {
+                fprintf(stderr, "Expected --vae-mps-stage up0..up4 or all.\n");
+                return 1;
+            }
+            if (!metal_has_vae_convolution()) {
+                fprintf(stderr, "MPSGraph BF16 VAE requires Apple GPU family 9 or later and macOS 15 or later.\n");
+                return 1;
+            }
+        }
+#else
+        else if (a == "--vae-mps-stage") {
+            fprintf(stderr, "--vae-mps-stage requires the Metal backend.\n");
+            return 1;
+        }
 #endif
+        else if (a == "--profile-vae") profile_vae = true;
         else if (a == "--ref-dir" && i + 1 < argc) ref_dir = argv[++i];
         else if (a == "--out-dir" && i + 1 < argc) out_dir = argv[++i];
         else if (a == "--dit-path" && i + 1 < argc) dit_path = argv[++i];
@@ -385,7 +407,7 @@ static int run(int argc, char** argv) {
     float vae_ms = 0.0f;
     {
         QwenImage21VAE vae;
-        vae.load(vae_path);
+        vae.load(vae_path, mps_up_mask);
         vae.prepare_buffers(height, width);
         mem.log("after_vae_load");
 
@@ -408,7 +430,7 @@ static int run(int argc, char** argv) {
         if (mode == "trace") usleep(1000000);
 
         timer.start(st);
-        vae.decode(d_lat, height, width, need_unscale, st);
+        vae.decode(d_lat, height, width, need_unscale, st, profile_vae);
         vae_ms = timer.stop_ms(st);
         printf("[TIME] Native VAE decode (%dx%d): %.2f ms\n", width, height, vae_ms);
 
@@ -455,6 +477,7 @@ static int run(int argc, char** argv) {
 #ifdef QWEN_METAL
                         "  \"backend\": \"metal\",\n"
                         "  \"warmup\": %s,\n"
+                        "  \"vae_mps_up_mask\": %u,\n"
                         "  \"peak_metal_gb\": %.3f,\n"
 #else
                         "  \"peak_gtt_gb\": %.3f,\n"
@@ -466,7 +489,7 @@ static int run(int argc, char** argv) {
                     dit_total_ms / 1000.0f, vae_ms,
                     (te_ms + dit_total_ms + vae_ms) / 1000.0f,
 #ifdef QWEN_METAL
-                    warmup ? "true" : "false",
+                    warmup ? "true" : "false", mps_up_mask,
 #else
                     mem.peak_gtt_gb,
 #endif

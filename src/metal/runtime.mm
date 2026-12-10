@@ -3,6 +3,7 @@
 #import <mach-o/getsect.h>
 #import <mach-o/ldsyms.h>
 #include "runtime.h"
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -220,4 +221,82 @@ bool metal_try_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, uin
     }
 #endif
     return false;
+}
+
+bool metal_has_vae_convolution() {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+    if (@available(macOS 15.0, *))
+        return [ctx().device supportsFamily:MTLGPUFamilyApple9];
+#endif
+    return false;
+}
+
+struct MetalVAEConvolutions::Cache {
+    struct Conv {
+        MPSGraph* graph;
+        MPSGraphTensor *x, *weight, *bias, *residual, *out;
+    };
+    std::map<std::array<int, 6>, Conv> graphs;
+};
+
+MetalVAEConvolutions::MetalVAEConvolutions() = default;
+MetalVAEConvolutions::~MetalVAEConvolutions() = default;
+
+void MetalVAEConvolutions::run(const uint16_t* x, const uint16_t* weights, const float* bias,
+                               const uint16_t* residual, uint16_t* out, int h, int w, int ci, int co, bool up) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+    if (@available(macOS 15.0, *)) {
+        @autoreleasepool {
+            auto& c = ctx();
+            MPSShape* xs = @[@1, @(h), @(w), @(ci)];
+            MPSShape* ws = @[@(co), @(ci), @3, @3];
+            MPSShape* os = @[@1, @(up ? 2 * h : h), @(up ? 2 * w : w), @(co)];
+            MPSShape* bs = @[@(co)];
+            // Weights are model inputs so blocks of the same shape share one graph.
+            if (!cache) cache = std::make_unique<Cache>();
+            auto& cv = cache->graphs[{h, w, ci, co, up, residual != nullptr}];
+            if (!cv.graph) {
+                MPSGraph* g = [MPSGraph new];
+                cv.graph = g;
+                g.options = MPSGraphOptionsNone;
+                cv.x = [g placeholderWithShape:xs dataType:MPSDataTypeBFloat16 name:nil];
+                cv.weight = [g placeholderWithShape:ws dataType:MPSDataTypeBFloat16 name:nil];
+                cv.bias = [g placeholderWithShape:bs dataType:MPSDataTypeFloat32 name:nil];
+                auto input = cv.x;
+                if (up) {
+                    // Repeat pixels on integer coordinates before zero-padded convolution.
+                    input = [g reshapeTensor:input withShape:@[@1, @(h), @1, @(w), @1, @(ci)] name:nil];
+                    input = [g broadcastTensor:input toShape:@[@1, @(h), @2, @(w), @2, @(ci)] name:nil];
+                    input = [g reshapeTensor:input withShape:@[@1, @(2 * h), @(2 * w), @(ci)] name:nil];
+                }
+                auto desc = [MPSGraphConvolution2DOpDescriptor descriptorWithStrideInX:1 strideInY:1
+                    dilationRateInX:1 dilationRateInY:1 groups:1 paddingLeft:1 paddingRight:1
+                    paddingTop:1 paddingBottom:1 paddingStyle:MPSGraphPaddingStyleExplicit
+                    dataLayout:MPSGraphTensorNamedDataLayoutNHWC weightsLayout:MPSGraphTensorNamedDataLayoutOIHW];
+                auto toFloat = [&](MPSGraphTensor* t) { return [g castTensor:t toType:MPSDataTypeFloat32 name:nil]; };
+                auto y = [g convolution2DWithSourceTensor:toFloat(input) weightsTensor:toFloat(cv.weight)
+                                               descriptor:desc name:nil];
+                y = [g additionWithPrimaryTensor:y secondaryTensor:cv.bias name:nil];
+                if (residual) {
+                    cv.residual = [g placeholderWithShape:os dataType:MPSDataTypeBFloat16 name:nil];
+                    y = [g additionWithPrimaryTensor:y secondaryTensor:toFloat(cv.residual) name:nil];
+                }
+                cv.out = [g castTensor:y toType:MPSDataTypeBFloat16 name:nil];
+            }
+            auto data = [&](const void* ptr, MPSGraphTensor* tensor) {
+                auto buf = c.buffers.at(reinterpret_cast<uintptr_t>(ptr));
+                return [[MPSGraphTensorData alloc] initWithMTLBuffer:buf shape:tensor.shape dataType:tensor.dataType];
+            };
+            NSMutableDictionary* feeds = [@{cv.x: data(x, cv.x), cv.weight: data(weights, cv.weight),
+                                            cv.bias: data(bias, cv.bias)} mutableCopy];
+            if (residual)
+                feeds[cv.residual] = data(residual, cv.residual);
+            [cv.graph encodeToCommandBuffer:c.command_buffer() feeds:feeds targetOperations:nil
+                          resultsDictionary:@{cv.out: data(out, cv.out)} executionDescriptor:nil];
+            c.finish_dispatch();
+            return;
+        }
+    }
+#endif
+    fail(@"MPSGraph VAE convolution is unavailable on this device.");
 }

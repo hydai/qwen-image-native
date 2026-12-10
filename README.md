@@ -205,6 +205,35 @@ Metal also supports the repository's H256 W4A4 checkpoints with group sizes 64, 
 
 Metal supports `generate`, `verify`, `te`, and `trace`. For a numerical comparison, run `--mode verify --ref-dir DIR --out-dir DIR` with a matching ComfyUI reference export and image dimensions. Then run `python3 tools/verify_parity.py --bundle PATH/TO/ref_bundle.pt --nat-dir DIR` on the resulting dumps. The AMD-specific `pmc` mode and `--fa-variant` tuning options require HIP.
 
+#### VAE convolution experiment
+
+Add `--vae-mps-stage up2` to run the 3×3 convolutions in that decoder stage on the GPU with MPSGraph. The selector accepts `up0` through `up4`, or `all` for all five stages. It requires Apple GPU family 9 or later and macOS 15 or later with a matching SDK. The graphs bind the existing NHWC buffers, take the checkpoint's BF16 weights in OIHW order, and accumulate bias and any residual in FP32 before rounding to BF16. The 2× upsampling convolution repeats each input pixel before applying zero padding.
+
+For an A/B comparison, run the same prepared prompt directory with and without `--vae-mps-stage all`. Measure startup through PNG output with `/usr/bin/time -p`. Use `--profile-vae` in a separate run to synchronize the GPU at each stage boundary. The `mid` measurement includes the input projection and `up4` includes the RGBA output head.
+
+Replaying the same denoised 1824×1216 Tokyo latent on an M5 Max gave the following first-decode times. Each column starts a new process. The timer covers graph creation on first use.
+
+| Decoder stage | Native Metal | MPSGraph in `up2` | MPSGraph in all five stages |
+| --- | ---: | ---: | ---: |
+| mid | 1.38 s | 1.37 s | 1.39 s |
+| up0 | 2.11 s | 2.10 s | 0.12 s |
+| up1 | 8.19 s | 8.24 s | 0.37 s |
+| up2 | 9.45 s | 0.63 s | 0.63 s |
+| up3 | 9.40 s | 9.50 s | 0.67 s |
+| up4 | 6.28 s | 6.53 s | 0.67 s |
+| **VAE decode** | **36.81 s** | **28.37 s** | **3.86 s** |
+
+On the native path, Metal's GPU start and end timestamps accounted for 9.41 s of the 9.45 s spent in `up2`, across 24 command buffers. Replacing just that stage saved 8.44 s per decode.
+
+Full eight-step W8A8 runs on the same M5 Max (macOS 26.7.3) used seed 42, two fresh processes per configuration, and neither model warmup nor stage profiling. Each resolution used the same input files across runs. Speedup is the ratio of mean process times, including checkpoint loading and writing the RGBA PNG. The OS file cache was shared across runs.
+
+| Resolution | Native process | All five stages with MPSGraph | Speedup | Native VAE → MPSGraph VAE |
+| --- | ---: | ---: | ---: | ---: |
+| 768×768 | 16.79–19.90 s | 7.22–7.29 s | 2.53× | 10.52–11.09 s → 0.99–1.00 s |
+| 1824×1216 | 76.73–80.19 s | 28.88–38.10 s | 2.34× | 49.08–49.62 s → 4.33–6.04 s |
+
+At 1824×1216, the eight DiT steps took 22.29 s and 29.81 s in the two MPSGraph VAE runs. Peak sampled Metal allocation increased from 7.31 to 10.35 GiB. At 768×768 it was 7.20 GiB in both configurations. Against each native PNG, full-resolution RGB PSNR was 61.97 dB at 768×768 and 62.30 dB at 1824×1216. Mean absolute RGB error was 0.041 and 0.038 respectively on the 0–255 scale. The largest alpha difference was one level in both images. Each configuration reproduced its own PNG byte for byte.
+
 ### Linux with AMD RDNA 3.5
 
 - AMD RDNA 3.5 GPU (`gfx1151`, e.g., Ryzen AI MAX+ 395 / Radeon 8060S Strix Halo)
