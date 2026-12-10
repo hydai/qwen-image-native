@@ -1,0 +1,172 @@
+# `qwen-image-native` — Pure Native RDNA 3.5 (`gfx1151`) HIP Engine for Qwen-Image-2.1
+
+A zero-PyTorch, zero-rocBLAS, zero-MIOpen, hand-written **C++17 / HIP** inference engine for the full **Qwen-Image-2.1** text-to-image stack (**Qwen3-VL-8B Text Encoder + 20B 32-block DiT + 64-ch RGBA WanVAE Decoder**), co-designed for **AMD RDNA 3.5 (`gfx1151` / Radeon 8060S Strix Halo)** using native `v_wmma_i32_16x16x16_iu4`, `v_wmma_i32_16x16x16_iu8`, and `v_wmma_f32_16x16x16_bf16` instructions.
+
+Driven by closed-loop `rocprofv3` hardware PMC profiling and the companion silicon-calibrated simulator [`rdna35-roofline-estimator`](https://github.com/AyaSakura-comp/rdna35-roofline-estimator) (`2.09–3.29%` MAE across all INT4 GEMMs and FlashAttention kernels).
+
+### Headline Result (`1824×1216` 3:2, 8-step Turbo, AMD Radeon 8060S Strix Halo)
+
+- **ComfyUI Official BF16 Turbo**: `130.51 s` (`~14,000 ms/step`)
+- **Native W8A8 + BF16 FA**: **`32.00 s`** (`3,895 ms/step`, **`4.08×`** faster, `29.23 dB / SSIM 0.9667`)
+- **Native 100% ALL-INT4 DiT (`W4A4-g128` GEMMs + `A4W4-Full BN=64` FlashAttention)**:
+  - **`20.77 s` E2E Compute** (`TE 38.6 ms` + `8-step DiT 19.89 s` (`2,495 ms/step`) + `VAE 847 ms`) — **`6.28×` faster than ComfyUI Turbo**
+  - **`24.19 dB` PSNR / `0.9021` SSIM** vs official BF16
+  - **`SPILL = 0`** across all **98** device kernels
+  - **100% bit-exact repeat determinism** (`cmp` identical PNG bytes across runs)
+  - **`12.56 GiB` peak GTT** (net `+7.34 GiB` over system idle; DiT INT4 stage net `+4.26 GiB`, zero leaks across TE → DiT → VAE)
+
+---
+
+## Visual Comparison (`1824×1216` 3:2, Seed 42, 8-step Euler)
+
+| Official BF16 Turbo (`130.51 s`, Ref) | Native W8A8 + BF16 FA (`32.00 s`, `29.23 dB`) |
+| :---: | :---: |
+| ![BF16 Turbo](assets/bf16_turbo_130s.jpg) | ![Native W8A8](assets/native_w8a8_32s.jpg) |
+
+| Native `INT4-g64 + FA-A4W4-Full` (`23.28 s`, `22.60 dB`) | Native **100% ALL-INT4** (`20.77 s`, `24.19 dB`) |
+| :---: | :---: |
+| ![Native INT4-g64 + FA-INT4](assets/native_i4g64_fai4_23s.jpg) | ![Native 100% ALL-INT4](assets/native_all_int4_20s.jpg) |
+
+---
+
+## End-to-End Benchmarks (`1824×1216`, 8-step Turbo)
+
+| Configuration | DiT (med/step) | DiT 8-step | VAE | **E2E Compute** | vs BF16 (PSNR / SSIM / MAE) | Peak GTT |
+|---|---:|---:|---:|---:|---|---:|
+| ComfyUI Official BF16 Turbo | `~14,000 ms` | `~112 s` | `16.1 s` | `130.51 s` | Reference | — |
+| Native W8A8 + BF16 FA | `3,895 ms` | `31.10 s` | `0.86 s` | `32.00 s` | `29.23 dB / 0.9667 / 2.27` | — |
+| Native W8A8 + `FA-A4W4-QK` (`--fa-i4 1`) | `3,761 ms` | `30.06 s` | `0.86 s` | `30.95 s` | `25.37 dB / 0.9390 / 4.25` | `12.66 GiB` |
+| Native W8A8 + `FA-A4W4-Full` (`--fa-i4 2`) | `3,551 ms` | `28.39 s` | `0.85 s` | `29.27 s` | `18.27 dB / 0.7723 / 13.38` | `12.68 GiB` |
+| Native `INT4-g64` + BF16 FA | `3,139 ms` | `25.17 s` | `0.87 s` | `26.08 s` | `23.30 dB / 0.8669 / 7.20` | — |
+| Native `INT4-g64` + `FA-A4W4-QK` (`--fa-i4 1`) | `3,020 ms` | `24.10 s` | `0.85 s` | `24.98 s` | `21.61 dB / 0.8434 / 8.50` | `12.55 GiB` |
+| Native `INT4-g64` + `FA-A4W4-Full` (`--fa-i4 2`) | `2,789 ms` | `22.38 s` | `0.86 s` | **`23.28 s`** | **`22.60 dB / 0.8482 / 8.19`** | `12.56 GiB` |
+| Native `INT4-g128` + BF16 FA | `2,819 ms` | `22.62 s` | `0.87 s` | `23.53 s` | `17.78 dB / 0.7313 / 14.87` | — |
+| Native `INT4-g128` + `FA-A4W4-QK` (`--fa-i4 1`) | `2,724 ms` | `21.83 s` | `0.84 s` | **`22.71 s`** | **`24.80 dB / 0.9027 / 5.88`** | `12.55 GiB` |
+| **Native `INT4-g128` + `FA-A4W4-Full` (100% ALL-INT4)** | **`2,495 ms`** | **`19.89 s`** | **`0.85 s`** | **`20.77 s`** | **`24.19 dB / 0.9021 / 6.23`** | **`12.55 GiB`** |
+
+---
+
+## Architecture & RDNA 3.5 Kernel Engineering
+
+### 1. Native INT4 WMMA DiT GEMMs (`src/kernels_gemm_i4.hip`)
+- Uses native `v_wmma_i32_16x16x16_iu4_w32` (`16 cyc/SIMD32`, **`105.7 TOP/s`** @ `2.58 GHz`) on offline-packed `[N/BN, K/128, BN, 64B]` tiles that preserve 16/16 LPDDR5X sub-channel parallelism (`96.8%` row hit).
+- **32 KiB double-buffered XOR-swizzled LDS** (`128×128×128`, 8 waves, `<= 208 VGPRs` → `3 WGs/WGP = 24w/WGP`, `SPILL = 0`) with dual-WMMA `ds_load_b128` scheduling and shared-memory `X` group-scale staging.
+- Fused epilogues: **Split-QKV** (`12288×4096`), **SwiGLU** (`24576×4096`), **GateResid** (`4096×4096`, `4096×12288`), plus fused **AdaLN + Hadamard-256 ConvRot + dynamic per-group INT4 quant** and optional **SVDQuant rank-32** low-rank branch.
+- Sustained `rocprofv3` PMC performance @ `1824×1216` (`M=8664`): `GateUp 23.19 ms` (`75.2 TOP/s`), `MlpOut 11.57 ms` (`75.4 TOP/s`), `QKV 10.96 ms` (`79.6 TOP/s`), `AttnOut 3.68 ms` (`79.0 TOP/s`).
+
+### 2. Native INT4 WMMA FlashAttention (`src/kernels_fa_i4.hip`)
+RDNA 3.5 has no mixed `iu8×iu4` WMMA instruction; only symmetric `iu4×iu4` (`signA`, `signB` independently selectable) delivers the `2×` matrix-core throughput boost. We ship two hardware-verified modes:
+- **Mode 1 (`--fa-i4 1`, `A4W4-QK + BF16-PV`)**: Deterministic 2-stage K-mean centering + in-register `H_128` Walsh-Hadamard rotation + per-group64 signed INT4 `Q4@K4` (`BN=32`, `Q4` pinned in 16 VGPRs vs 64 in BF16, `24.5 KiB` double-buf LDS, `183 VGPRs` → `2 WGs/WGP = 32w/WGP`) + BF16 `PV`. Measured: **`30.14 ms/blk` (`41.09 TF/s`)**.
+- **Mode 2 (`--fa-i4 2`, `A4W4-Full BN=64`)**: `K-smooth + H_128 + g64 Q4@K4` + **`H_128` per-token signed `V4`** with per-token `s_v[j]` folded into importance-weighted `P_w = exp2(s - m) * s_v[j]` quantized on-the-fly to **unsigned `u4` (`[0..15]`)** for signed×unsigned `v_wmma_i32_16x16x16_iu4(true, V_i4, false, P_u4)` + **fused wave-local `H_128` inverse-rotation epilogue** in dead `smem` (zero extra DRAM pass).
+  - Solves the Qwen-Image-2.1 concatenated text-prefix outlier problem (62 high-magnitude text tokens mixed with 8,664 image tokens destroy naive per-channel `V4`).
+  - `BN=64` double-buffered LDS (`17.5 KiB`, `191 VGPRs` → `2 WGs/WGP = 32w/WGP`, `SPILL = 0`), 512-thread balanced `16B` coalesced loader, 6-`shfl_xor` in-wave butterfly `V4` transpose, and XOR-swizzled `Vt` (`0` bank conflicts on `ds_load_b128`).
+  - Measured: **`22.77 ms/blk` (`54.40 TF/s` @ `2.64 GHz`)** — **`1.55×` faster than BF16 FA (`35.30 ms`)**, exceeding 100% of peak BF16 WMMA throughput end-to-end!
+
+### 3. Text Encoder & NHWC Hybrid VAE (`src/qwen_te.hip`, `src/kernels_vae.hip`)
+- **Qwen3-VL-8B INT8 ConvRot TE**: Single-pass `BM=80` + deterministic Split-K (`38.6 ms` @ `S=76`, reading `6.95 GB` weights once at `~220 GB/s`).
+- **64-ch RGBA WanVAE BF16 NHWC Decoder**: Winograd `F(2×2, 3×3)` for `C >= 576`, exact algebraic 2×2 phase-decomposed `Up2x+Conv3x3` (`2.25×` FLOP cut), 1-pass `RMSNorm+SiLU`, and zero-copy `DupUp3D` → **`847 ms`** at `1824×1216` (**`19×` faster** than ComfyUI's `16.1 s`).
+- **Deterministic Memory Lifecycle**: Explicit `free_all()` / RAII destructors on TE, DiT, and VAE plus live sysfs GTT/VRAM + `/proc/self/status` `VmHWM` telemetry (`[MEM]`), ensuring stages never overlap in GTT.
+
+---
+
+## Repository Layout
+
+```text
+├── Makefile                        # ROCm hipcc build (gfx1151, C++17, zero external GPU libs)
+├── src/
+│   ├── common.h                    # Vector types, BF16/RNE helpers, Wave32 reductions, GPU timer
+│   ├── safetensors.h               # Zero-copy mmap SafeTensors reader + offline INT8/INT4 tile packers
+│   ├── png_writer.h                # Standalone zlib RGBA PNG encoder
+│   ├── kernels.h                   # Kernel launcher declarations
+│   ├── kernels_gemm_i8.hip         # Native INT8 WMMA GEMMs (Split-QKV, SwiGLU, GateResid, Split-K)
+│   ├── kernels_gemm_i4.hip         # Native INT4 WMMA GEMMs (32KiB XOR LDS, g64/g128, SVDQuant r=32)
+│   ├── kernels_fa_bf16.hip         # Head-Major BF16 FlashAttention-2 + TE GQA causal FA
+│   ├── kernels_fa_i4.hip           # Native INT4 FlashAttention (Mode 1 A4W4-QK & Mode 2 A4W4-Full BN64)
+│   ├── kernels_glue.hip            # Fused AdaLN+ConvRot+Quant, 3D RoPE, Euler step, TE glue
+│   ├── kernels_vae.hip             # NHWC BF16 WMMA VAE (Winograd F(2x2,3x3), Exact 2x2 Up2x, Direct 3x3)
+│   ├── qwen_te.hip                 # Qwen3-VL-8B INT8 ConvRot encoder driver
+│   ├── qwen_dit.hip                # Qwen-Image-2.1 32-block DiT driver (Prefix KV Cache + INT8/INT4/FA-INT4)
+│   ├── qwen_vae.hip                # WanVAE 64-ch RGBA decoder driver
+│   └── main.hip                    # CLI entry point (generate / verify / trace / pmc + live [MEM] tracker)
+├── tools/
+│   ├── test_i4_kernels.hip         # Standalone GPU vs CPU FP32 unit tests for INT4 GEMM & SVDQuant kernels
+│   ├── test_fa_i4.hip              # Standalone GPU vs CPU FP32 unit tests for INT4 FlashAttention Modes 1 & 2
+│   ├── gptq_w4a4_ablation.py       # FP32 -> Hadamard-256 GPTQ/RTN/SVDQuant W4A4 quantizer & checkpoint exporter
+│   ├── fa_quant_ablation.py        # FP32 FlashAttention quantization ablation (v1)
+│   ├── fa_quant_ablation_v2.py     # H128 per-token V4 + s_v-folded Pu4 ablation (v2)
+│   ├── eval_img_quality.py         # PSNR / SSIM / MAE evaluator against BF16 & W8A8 references
+│   ├── calibrate_sim_from_pmc.py   # Closed-loop rocprofv3 PMC -> rdna35_pipeline_dram_sim.py calibrator
+│   ├── baseline_profile_and_dump.py# ComfyUI reference dumper (tok_ids, noise, sigmas, parity tensors)
+│   ├── export_ref_bin.py           # Reference tensor binary exporter
+│   └── verify_parity.py            # Numerical parity checker (TE / DiT / VAE)
+├── prof/
+│   ├── pmc_groups.txt              # 3-pass rocprofv3 hardware counter config
+│   ├── silicon_calibration.txt     # Initial gfx1151 calibration report
+│   └── final_pmc_calibration.txt   # Closed-loop PMC calibration report
+└── assets/                         # 912x608 visual comparison previews for README
+```
+
+---
+
+## Build & Usage
+
+### Prerequisites
+- AMD RDNA 3.5 GPU (`gfx1151`, e.g., Ryzen AI MAX+ 395 / Radeon 8060S Strix Halo)
+- ROCm 7.x (`ROCM_PATH` defaults to `/opt/rocm-7.14.0` in `Makefile`; override via `make ROCM_PATH=/opt/rocm`)
+- `zlib` (`-lz`)
+
+### Build Engine & Run Standalone Kernel Unit Tests
+
+```bash
+# Build native engine (all 98 device kernels compile with SPILL=0)
+make -j4
+
+# Build & run standalone INT4 FlashAttention unit test vs exact CPU FP32 reference
+hipcc -O3 --offload-arch=gfx1151 -std=c++17 -ffast-math -c tools/test_fa_i4.hip -o build/test_fa_i4.o
+hipcc --offload-arch=gfx1151 build/test_fa_i4.o build/kernels_fa_i4.o build/kernels_fa_bf16.o -o build/test_fa_i4
+./build/test_fa_i4
+```
+
+### Generate `1824×1216` 8-Step Turbo Image
+
+```bash
+SIGMAS="1.0,0.978453,0.95418,0.926626,0.89508,0.845148,0.704534,0.414568,0.0"
+
+# 1. Fastest — 100% ALL-INT4 DiT (20.77 s E2E, 24.19 dB / SSIM 0.9021 vs BF16)
+./build/qwen_image_native \
+  --mode generate --width 1824 --height 1216 --sigmas "$SIGMAS" \
+  --te-path /path/to/qwen3vl_8b_int8_convrot.safetensors \
+  --vae-path /path/to/qwen_image_2.1_vae_bf16.safetensors \
+  --i4-path /path/to/w4a4_h256_gptq_g128.safetensors \
+  --i4-mask 15 --fa-i4 2 \
+  --ref-dir ./ref_dump_1824x1216 \
+  --out-png out_all_int4.png --json-out metrics.json
+
+# 2. Highest-fidelity W4A4 + INT4 FA (23.28 s E2E, GPTQ-g64 weights + A4W4-Full FA)
+./build/qwen_image_native \
+  --mode generate --width 1824 --height 1216 --sigmas "$SIGMAS" \
+  --i4-path /path/to/w4a4_h256_gptq_g64.safetensors \
+  --i4-mask 15 --fa-i4 2 \
+  --out-png out_g64_fai4.png
+
+# 3. Near-lossless W8A8 + A4W4-QK FlashAttention (30.95 s E2E, 25.37 dB / SSIM 0.9390)
+./build/qwen_image_native \
+  --mode generate --width 1824 --height 1216 --sigmas "$SIGMAS" \
+  --dit-path /path/to/qwen_image_2.1_turbo_int8_convrot.safetensors \
+  --i4-mask 0 --fa-i4 1 \
+  --out-png out_w8a8_fai4qk.png
+```
+
+### Hardware PMC Profiling
+
+```bash
+rocprofv3 -i prof/pmc_groups.txt -d /tmp/pmc_out -o pmc -- \
+  ./build/qwen_image_native --mode pmc --width 1824 --height 1216 \
+  --i4-path /path/to/w4a4_h256_gptq_g128.safetensors --i4-mask 15 --fa-i4 2
+```
+
+---
+
+## License
+
+[MIT](LICENSE)

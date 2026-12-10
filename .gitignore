@@ -1,0 +1,29 @@
+# Build artifacts
+build/
+*.o
+*.s
+*.out
+
+# Large dumps, traces, checkpoints, and raw PNGs
+ref_dump/
+ref_dump_*/
+native_out*/
+prof/*
+!prof/pmc_groups.txt
+!prof/silicon_calibration.txt
+!prof/final_pmc_calibration.txt
+
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.db
+*.sqlite
+*.csv
+*.log
+
+# Python & editor caches
+__pycache__/
+*.pyc
+.vscode/
+.DS_Store

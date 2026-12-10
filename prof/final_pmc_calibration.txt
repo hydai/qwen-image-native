@@ -1,0 +1,26 @@
+================================================================================================================================
+CLOSED-LOOP HARDWARE PMC CALIBRATION (FINAL (Waves 1-6c)) -> RDNA 3.5 PIPELINE + LPDDR5X DRAM BANK SIMULATOR
+================================================================================================================================
+
+[1] Silicon-Measured Hardware PMCs (1824x1216 3:2, M=8664, Sk=8726, Calibrated DiT Clock=2.532 GHz):
+    DiT QKV     (8664x12288x4096) |  20.42 ms | 42.71 T/s ( 81.2% @ 2.57GHz) | L2Hit=67.8% (M= 8.35M) | EA_Rd= 0.86GB ( 41.9GB/s) | MemBsy=14.3%
+    DiT AttnOut (8664x4096x4096)  |   6.87 ms | 42.29 T/s ( 77.3% @ 2.67GHz) | L2Hit=55.2% (M= 4.95M) | EA_Rd= 0.63GB ( 92.2GB/s) | MemBsy=19.7%
+    DiT GateUp  (8664x24576x4096) |  39.14 ms | 44.56 T/s ( 86.4% @ 2.52GHz) | L2Hit=35.8% (M=34.34M) | EA_Rd= 4.18GB (106.8GB/s) | MemBsy=20.1%
+    DiT MlpOut  (8664x4096x12288) |  20.72 ms | 42.09 T/s ( 80.2% @ 2.56GHz) | L2Hit=47.1% (M=15.51M) | EA_Rd= 1.99GB ( 95.8GB/s) | MemBsy=19.0%
+    DiT FlashAt (HeadMaj Sq8664)  |  36.05 ms | 34.36 T/s ( 67.6% @ 2.48GHz) | L2Hit=86.7% (M= 3.44M) | EA_Rd= 0.37GB ( 10.2GB/s) | MemBsy=19.1%
+    VAE Up2 Win (304x456 576->576) |  15.94 ms | 51.94 T/s ( 87.5% @ 2.90GHz) | L2Hit=59.4% (M=16.02M) | EA_Rd= 0.00GB (  0.0GB/s) | MemBsy= 0.0%
+    VAE Up3 2x2 (1216x1824 288)   |  38.22 ms | 86.65 T/s (147.7% @ 2.86GHz) | L2Hit=81.4% (M=31.80M) | EA_Rd= 2.54GB ( 66.4GB/s) | MemBsy=68.9%
+    VAE Up4 3x3 (1216x1824 144)   |  25.43 ms | 32.56 T/s ( 54.7% @ 2.90GHz) | L2Hit=77.5% (M=26.68M) | EA_Rd= 2.78GB (109.2GB/s) | MemBsy=79.7%
+    TE 36L Enc  (S=76, 6.95GB W)  |  37.54 ms | EA_Rd= 8.42GB (224.3GB/s) | (Single-Pass BM=80 + Split-K)
+
+[2] Calibrated Simulator vs Measured Final Silicon (Target < 5% Error Across ALL Stages!):
+    DiT QKV     256x128x64 (GrpN8,U32x4)     | Sim= 20.62 ms vs Meas= 20.42 ms ( +1.0%) | Occ=2g/4w(VGPR)
+    DiT AttnOut 256x128x64 (GrpN16,Epi1)     | Sim=  7.25 ms vs Meas=  6.87 ms ( +5.4%) | Occ=2g/4w(VGPR)
+    DiT GateUp  128x256x64 (GrpM12,SwiG)     | Sim= 41.76 ms vs Meas= 39.14 ms ( +6.7%) | Occ=2g/4w(VGPR)
+    DiT MlpOut  256x128x64 (GrpN16,Epi1)     | Sim= 21.27 ms vs Meas= 20.72 ms ( +2.6%) | Occ=2g/4w(VGPR)
+    DiT FA      16wxBN16 (HeadMaj+PP)        | Sim= 37.30 ms vs Meas= 36.05 ms ( +3.5%) | Occ=2g/8w(VGPR)
+    TOTAL TE  36L Encode (S=76, BM=80)       | Sim=  37.43 ms vs Meas=  37.54 ms ( -0.3%)
+    TOTAL DiT 32-Blk Step (1824x1216)        | Sim=4230.14 ms vs Meas=4070.85 ms ( +3.9%)
+    TOTAL VAE Hybrid Decode (1824x1216)      | Sim= 838.70 ms vs Meas= 872.36 ms ( -3.9%)
+
+    ==> MEAN ABSOLUTE SIMULATOR ERROR ACROSS ALL 8 BENCHMARKS: 3.40% (MAX: 6.68%)

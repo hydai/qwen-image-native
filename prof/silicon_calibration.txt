@@ -1,0 +1,117 @@
+==================================================================================
+RDNA 3.5 (gfx1151) DEEP PIPELINE & LPDDR5X DRAM BANK CALIBRATION
+WGPs=20 | CUs=40 | SIMD32=80 | RefClk=2.90 GHz
+==================================================================================
+
+[1A] WMMA iu8 & bf16 Pipeline ILP vs Waves/SIMD (20 WGPs x 4 SIMD = 80 SIMD32)
+  1w/SIMD ( 20x128t): iu8[1acc=53.02 2acc=53.03 4acc=53.04 8acc=53.03 TOP/s] | bf16[1acc=53.15 4acc=54.66 TF/s]
+  2w/SIMD ( 20x256t): iu8[1acc=54.26 2acc=54.25 4acc=54.21 8acc=54.21 TOP/s] | bf16[1acc=55.92 4acc=55.91 TF/s]
+  4w/SIMD ( 40x256t): iu8[1acc=54.57 2acc=54.56 4acc=54.40 8acc=54.58 TOP/s] | bf16[1acc=56.32 4acc=56.38 TF/s]
+  8w/SIMD ( 40x512t): iu8[1acc=55.10 2acc=55.08 4acc=55.09 8acc=55.08 TOP/s] | bf16[1acc=56.84 4acc=56.82 TF/s]
+
+[1B] Sustained WMMA iu8 TDP Clock Curve (Grid=80 x 256t = 8w/SIMD)
+  Burst (~1.5 ms)   : run1=   0.40 ms (53.91 TOP/s) | steady=   0.40 ms (53.97 TOP/s, eff_clk=2.64 GHz)
+  Medium (~12 ms)   : run1=   3.11 ms (55.28 TOP/s) | steady=   3.11 ms (55.32 TOP/s, eff_clk=2.70 GHz)
+  Long (~50 ms)     : run1=  12.38 ms (55.50 TOP/s) | steady=  12.47 ms (55.13 TOP/s, eff_clk=2.69 GHz)
+  Sustained (~200ms): run1=  50.32 ms (54.63 TOP/s) | steady=  50.63 ms (54.29 TOP/s, eff_clk=2.65 GHz)
+
+[1C] WMMA iu8 + LDS ds_load_b128 Co-Issue & Bank-Conflict Curve (4w/SIMD & 8w/SIMD)
+  [G=40, 4w/SIMD] 0.00 b128/WMMA (reg-only)     :  0.790 ms | 54.35 TOP/s
+  [G=40, 4w/SIMD] 0.50 b128/WMMA (4x4 i8 tile)  :  0.848 ms | 50.66 TOP/s
+  [G=40, 4w/SIMD] 1.00 b128/WMMA (2x2 i8 tile)  :  0.904 ms | 47.50 TOP/s
+  [G=40, 4w/SIMD] 2.00 b128/WMMA (1x1 i8 tile)  :  0.818 ms | 52.50 TOP/s
+  [G=40, 4w/SIMD] 0.50 b128/WMMA (2-way bank)   :  0.848 ms | 50.65 TOP/s
+  [G=40, 4w/SIMD] 0.50 b128/WMMA (4-way bank)   :  0.851 ms | 50.48 TOP/s
+  [G=80, 8w/SIMD] 0.00 b128/WMMA (reg-only)     :  1.567 ms | 54.82 TOP/s
+  [G=80, 8w/SIMD] 0.50 b128/WMMA (4x4 i8 tile)  :  1.668 ms | 51.49 TOP/s
+  [G=80, 8w/SIMD] 1.00 b128/WMMA (2x2 i8 tile)  :  1.764 ms | 48.69 TOP/s
+  [G=80, 8w/SIMD] 2.00 b128/WMMA (1x1 i8 tile)  :  1.623 ms | 52.92 TOP/s
+  [G=80, 8w/SIMD] 0.50 b128/WMMA (2-way bank)   :  1.675 ms | 51.27 TOP/s
+  [G=80, 8w/SIMD] 0.50 b128/WMMA (4-way bank)   :  1.674 ms | 51.32 TOP/s
+
+[1D] WMMA bf16 + TRANS (v_exp_f32) Co-Issue (Grid=40 x 256t = 4w/SIMD & Grid=80 = 8w/SIMD)
+  [G=40] 0 exp=56.28 | 1 exp/W=48.28 | 2 exp/W=53.14 | 4 exp/W=48.51 TF/s
+  [G=80] 0 exp=56.86 | 1 exp/W=48.88 | 2 exp/W=53.83 | 4 exp/W=49.74 TF/s
+
+[1E] LDS_BARRIER (s_waitcnt lgkmcnt(0) + s_barrier) Latency
+  Grid=20 x 256t (1wg/WGP):  0.126 ms |   15.4 ns/barrier (~45 cyc @ 2.9GHz)
+  Grid=40 x 256t (2wg/WGP):  0.128 ms |   15.6 ns/barrier (~45 cyc @ 2.9GHz)
+  Grid=20 x 512t (1wg/WGP):  0.157 ms |   19.2 ns/barrier (~56 cyc @ 2.9GHz)
+  Grid=40 x 512t (2wg/WGP):  0.178 ms |   21.7 ns/barrier (~63 cyc @ 2.9GHz)
+
+[1F] WMMA iu8 + global_load_b128 NT Co-Issue (Grid=40 x 256t = 4w/SIMD)
+  0 ld/16W=54.39 | 2 ld/16W=33.70 | 4 ld/16W=17.64 | 6 ld/16W=11.31 TOP/s
+
+[2A] LPDDR5X DRAM Bank/Row-Conflict Latency Matrix (NT slc/dlc pointer chase, K=2..32 nodes @ stride 2^b)
+     Reveals exact row-buffer boundary, bank bits, and tRP+tRCD row-miss penalty!
+  Stride     |  K=2(ns) |  K=4(ns) |  K=8(ns) | K=16(ns) | K=32(ns)
+  2^8  (    0K) |     15.6 |     15.6 |     15.7 |     15.7 |     15.8
+  2^9  (    0K) |     15.6 |     15.6 |     15.7 |     15.7 |     15.8
+  2^10 (    1K) |     15.6 |     15.6 |     15.7 |     15.7 |     15.8
+  2^11 (    2K) |     15.6 |     15.6 |     15.7 |     15.7 |     15.8
+  2^12 (    4K) |     15.6 |     15.6 |     15.7 |     15.7 |     15.8
+  2^13 (    8K) |     15.6 |     15.6 |     15.7 |     15.7 |     15.8
+  2^14 (   16K) |     15.6 |     15.6 |     15.7 |     15.7 |     15.8
+  2^15 (   32K) |     15.6 |     15.6 |     15.7 |     15.7 |     15.8
+  2^16 (   64K) |     15.6 |     15.6 |     15.7 |     15.7 |     39.8
+  2^17 (  128K) |     15.6 |     15.6 |     15.7 |     41.7 |     41.8
+  2^18 (  256K) |     15.6 |     15.6 |     41.7 |     37.6 |     41.8
+  2^19 (  512K) |     15.6 |     15.6 |     37.6 |     37.6 |     37.7
+  2^20 ( 1024K) |     15.6 |     15.6 |     37.6 |     39.7 |     37.7
+  2^21 ( 2048K) |     15.6 |     15.6 |     39.6 |     41.7 |     39.8
+  2^22 ( 4096K) |     15.6 |     15.6 |     41.7 |     41.7 |     41.8
+
+[2B] Multi-WG Stride Bandwidth Sweep (128B/chunk NT, 16 MiB payload across 131072 chunks)
+     Detects sub-channel aliasing (2^8..2^11) AND per-bank row-thrashing (tRC)!
+  Stride = 2^7  (    128 B) :  0.081 ms |  207.8 GB/s
+  Stride = 2^8  (    256 B) :  0.087 ms |  192.7 GB/s
+  Stride = 2^9  (    512 B) :  0.150 ms |  111.5 GB/s
+  Stride = 2^10 (   1024 B) :  0.314 ms |   53.4 GB/s
+  Stride = 2^11 (   2048 B) :  0.605 ms |   27.7 GB/s
+  Stride = 2^12 (   4096 B) :  1.195 ms |   14.0 GB/s
+  Stride = 2^13 (   8192 B) :  1.151 ms |   14.6 GB/s
+  Stride = 2^14 (  16384 B) :  1.089 ms |   15.4 GB/s
+  Stride = 2^15 (  32768 B) :  0.963 ms |   17.4 GB/s
+  Stride = 2^16 (  65536 B) :  0.732 ms |   22.9 GB/s
+  Stride = 2^17 ( 131072 B) :  0.222 ms |   75.7 GB/s
+  Stride = 2^18 ( 262144 B) :  0.059 ms |  284.6 GB/s
+  Stride = 2^19 ( 524288 B) :  0.024 ms |  695.4 GB/s
+  Stride = 2^20 (1048576 B) :  0.022 ms |  764.0 GB/s
+  Stride = 2^21 (2097152 B) :  0.016 ms | 1079.0 GB/s
+  Stride =     4096 B        :  1.170 ms |   14.3 GB/s
+  Stride =     4224 B        :  0.308 ms |   54.5 GB/s
+  Stride =     4352 B        :  0.300 ms |   55.9 GB/s
+  Stride =     4608 B        :  0.301 ms |   55.7 GB/s
+  Stride =    12288 B        :  1.171 ms |   14.3 GB/s
+  Stride =    12544 B        :  0.302 ms |   55.5 GB/s
+  Stride =    16384 B        :  1.079 ms |   15.5 GB/s
+  Stride =    16640 B        :  0.143 ms |  117.2 GB/s
+
+[2C] Qwen-Image-2.1 2D Weight-Tile DRAM/MALL Camping Test (128x64 tiles, NT vs Temporal)
+  [4096x4096]   ld=4096  (pow2)   : Temp= 606.9 GB/s ( 0.44ms) | NT= 605.2 GB/s ( 0.44ms)
+  [4096x4096]   ld=4224  (+128B)  : Temp= 714.5 GB/s ( 0.38ms) | NT= 717.0 GB/s ( 0.37ms)
+  [4096x4096]   ld=4352  (+256B)  : Temp= 734.2 GB/s ( 0.37ms) | NT= 739.7 GB/s ( 0.36ms)
+  [24576x4096]  ld=4096  (pow2)   : Temp=  50.7 GB/s ( 7.94ms) | NT=  51.1 GB/s ( 7.88ms)
+  [24576x4096]  ld=4352  (+256B)  : Temp=  60.4 GB/s ( 6.66ms) | NT=  46.4 GB/s ( 8.68ms)
+  [4096x12288]  ld=12288 (3x4K)   : Temp= 244.0 GB/s ( 3.30ms) | NT= 242.4 GB/s ( 3.32ms)
+  [4096x12288]  ld=12544 (+256B)  : Temp= 300.0 GB/s ( 2.68ms) | NT= 300.2 GB/s ( 2.68ms)
+
+[2D] Cache Hierarchy Working-Set Bandwidth Ladder (Temporal b128, Grid=160 x 256t)
+  WS =   0.5 MiB :  0.038 ms |  7133.4 GB/s
+  WS =   1.0 MiB :  0.033 ms |  8089.5 GB/s
+  WS =   2.0 MiB :  0.102 ms |  2636.1 GB/s
+  WS =   4.0 MiB :  0.265 ms |  1013.5 GB/s
+  WS =   8.0 MiB :  0.274 ms |   981.3 GB/s
+  WS =  16.0 MiB :  0.276 ms |   971.3 GB/s
+  WS =  24.0 MiB :  0.261 ms |   964.5 GB/s
+  WS =  30.0 MiB :  0.260 ms |   968.0 GB/s
+  WS =  32.0 MiB :  0.278 ms |   965.2 GB/s
+  WS =  40.0 MiB :  1.037 ms |   242.7 GB/s
+  WS =  64.0 MiB :  1.142 ms |   235.0 GB/s
+  WS = 128.0 MiB :  2.288 ms |   234.6 GB/s
+
+[2E] LPDDR5X Read/Write Turnaround Sweep (256 MiB NT b128, Grid=160 x 256t)
+  1R:1W (50% W)  :  1.266 ms |  212.1 GB/s
+  2R:1W (33% W)  :  1.277 ms |  210.3 GB/s
+  4R:1W (20% W)  :  1.293 ms |  207.5 GB/s
+  8R:1W (11% W)  :  1.264 ms |  212.3 GB/s

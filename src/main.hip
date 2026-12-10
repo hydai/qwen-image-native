@@ -1,0 +1,394 @@
+#include "common.h"
+#include "safetensors.h"
+#include "kernels.h"
+#include "png_writer.h"
+#include "qwen_te.hip"
+#include "qwen_dit.hip"
+#include "qwen_vae.hip"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+#include <fstream>
+#include <unistd.h>
+#include <algorithm>
+
+static const std::string DEFAULT_TE_PATH  = "/home/chihmin/src/ComfyUI/models/text_encoders/qwen3vl_8b_int8_convrot.safetensors";
+static const std::string DEFAULT_DIT_PATH = "/home/chihmin/src/ComfyUI/models/diffusion_models/qwen_image_2.1_int8_convrot.safetensors";
+static const std::string DEFAULT_VAE_PATH = "/home/chihmin/src/ComfyUI/models/vae/qwen_image_2.1_vae_bf16.safetensors";
+
+template<typename T>
+static std::vector<T> read_bin(const std::string& path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) { fprintf(stderr, "Cannot open %s\n", path.c_str()); exit(1); }
+    size_t sz = (size_t)f.tellg();
+    f.seekg(0);
+    std::vector<T> v(sz / sizeof(T));
+    f.read((char*)v.data(), sz);
+    return v;
+}
+
+template<typename T>
+static void write_bin(const std::string& path, const T* data, size_t count) {
+    std::ofstream f(path, std::ios::binary);
+    if (!f) { fprintf(stderr, "Cannot write %s\n", path.c_str()); exit(1); }
+    f.write((const char*)data, count * sizeof(T));
+}
+
+static uint64_t read_sysfs_u64(const char* path) {
+    std::ifstream f(path);
+    uint64_t v = 0;
+    if (f) f >> v;
+    return v;
+}
+
+static void read_proc_rss_hwm_kb(uint64_t& rss_kb, uint64_t& hwm_kb) {
+    rss_kb = hwm_kb = 0;
+    std::ifstream f("/proc/self/status");
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("VmRSS:", 0) == 0) rss_kb = std::strtoull(line.c_str() + 6, nullptr, 10);
+        else if (line.rfind("VmHWM:", 0) == 0) hwm_kb = std::strtoull(line.c_str() + 6, nullptr, 10);
+    }
+}
+
+struct MemTracker {
+    double peak_gtt_gb = 0.0;
+    double peak_vram_gb = 0.0;
+    double peak_rss_gb = 0.0;
+
+    void log(const char* tag) {
+        double gtt_gb  = (double)read_sysfs_u64("/sys/class/drm/card1/device/mem_info_gtt_used") / (1024.0 * 1024.0 * 1024.0);
+        double vram_gb = (double)read_sysfs_u64("/sys/class/drm/card1/device/mem_info_vram_used") / (1024.0 * 1024.0 * 1024.0);
+        uint64_t rss_kb = 0, hwm_kb = 0;
+        read_proc_rss_hwm_kb(rss_kb, hwm_kb);
+        double rss_gb = (double)rss_kb / (1024.0 * 1024.0);
+        double hwm_gb = (double)hwm_kb / (1024.0 * 1024.0);
+        peak_gtt_gb  = std::max(peak_gtt_gb, gtt_gb);
+        peak_vram_gb = std::max(peak_vram_gb, vram_gb);
+        peak_rss_gb  = std::max(peak_rss_gb, hwm_gb);
+        printf("[MEM] %-18s | GTT=%5.2f GiB (peak %5.2f) | VRAM=%4.2f GiB | RSS=%5.2f GiB (VmHWM=%5.2f GiB)\n",
+               tag, gtt_gb, peak_gtt_gb, vram_gb, rss_gb, hwm_gb);
+    }
+};
+
+int main(int argc, char** argv) {
+    std::string mode = "verify";
+    std::string ref_dir = "/home/chihmin/src/qwen-image-native/ref_dump_1824x1216";
+    std::string out_dir = "/home/chihmin/src/qwen-image-native/native_out_1824x1216";
+    std::string dit_path = DEFAULT_DIT_PATH;
+    std::string te_path  = DEFAULT_TE_PATH;
+    std::string vae_path = DEFAULT_VAE_PATH;
+    std::string i4_path = "";
+    int i4_mask = 0;
+    std::string i4_skip_csv = "";
+    std::string sigmas_csv = "";
+    std::string out_png = "";
+    std::string json_out = "";
+    int width = 1824;
+    int height = 1216;
+    int steps = 25;
+    int fa_variant = 0;
+    int fa_i4_mode = 0;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--mode" && i + 1 < argc) mode = argv[++i];
+        else if (a == "--ref-dir" && i + 1 < argc) ref_dir = argv[++i];
+        else if (a == "--out-dir" && i + 1 < argc) out_dir = argv[++i];
+        else if (a == "--dit-path" && i + 1 < argc) dit_path = argv[++i];
+        else if (a == "--te-path" && i + 1 < argc) te_path = argv[++i];
+        else if (a == "--vae-path" && i + 1 < argc) vae_path = argv[++i];
+        else if (a == "--i4-path" && i + 1 < argc) i4_path = argv[++i];
+        else if (a == "--i4-mask" && i + 1 < argc) i4_mask = atoi(argv[++i]);
+        else if (a == "--i4-skip-blocks" && i + 1 < argc) i4_skip_csv = argv[++i];
+        else if (a == "--sigmas" && i + 1 < argc) sigmas_csv = argv[++i];
+        else if (a == "--out-png" && i + 1 < argc) out_png = argv[++i];
+        else if (a == "--json-out" && i + 1 < argc) json_out = argv[++i];
+        else if (a == "--width" && i + 1 < argc) width = atoi(argv[++i]);
+        else if (a == "--height" && i + 1 < argc) height = atoi(argv[++i]);
+        else if (a == "--steps" && i + 1 < argc) steps = atoi(argv[++i]);
+        else if (a == "--fa-variant" && i + 1 < argc) fa_variant = atoi(argv[++i]);
+        else if (a == "--fa-i4" && i + 1 < argc) fa_i4_mode = atoi(argv[++i]);
+    }
+    std::vector<int> i4_skip_blocks;
+    if (!i4_skip_csv.empty()) {
+        size_t pos = 0;
+        while (pos < i4_skip_csv.size()) {
+            size_t comma = i4_skip_csv.find(',', pos);
+            std::string tok = (comma == std::string::npos) ? i4_skip_csv.substr(pos) : i4_skip_csv.substr(pos, comma - pos);
+            if (!tok.empty()) i4_skip_blocks.push_back(std::stoi(tok));
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+    }
+
+    hipDeviceProp_t prop{};
+    HIP_CHECK(hipGetDeviceProperties(&prop, 0));
+    printf("[NATIVE] Device: %s | arch=%s | WGP(nsm)=%d | width=%d height=%d mode=%s fa_var=%d fa_i4=%d\n",
+           prop.name, prop.gcnArchName, prop.multiProcessorCount, width, height, mode.c_str(), fa_variant, fa_i4_mode);
+    MemTracker mem;
+    mem.log("startup");
+
+    const int lh = height / 16, lw = width / 16;
+    const int M_img = lh * lw;
+    const size_t lat_elems = (size_t)64 * M_img;
+
+    // Load exported inputs from ref_dir
+    auto tok_ids = read_bin<int32_t>(ref_dir + "/tok_ids.bin");
+    auto sigmas  = read_bin<float>(ref_dir + "/sigmas.bin");
+    if (!sigmas_csv.empty()) {
+        sigmas.clear();
+        size_t pos = 0;
+        while (pos < sigmas_csv.size()) {
+            size_t comma = sigmas_csv.find(',', pos);
+            std::string tok = (comma == std::string::npos) ? sigmas_csv.substr(pos) : sigmas_csv.substr(pos, comma - pos);
+            if (!tok.empty()) sigmas.push_back(std::stof(tok));
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+        steps = (int)sigmas.size() - 1;
+    }
+    auto noise_h = read_bin<float>(ref_dir + "/noise.bin");
+    printf("[NATIVE] Loaded tok_ids=%zu sigmas=%zu (steps=%d) noise=%zu\n", tok_ids.size(), sigmas.size(), steps, noise_h.size());
+
+    hipStream_t st = 0;
+    GpuTimer timer;
+
+    // =========================================================================
+    // 1. Text Encoder (Qwen3-VL-8B INT8 ConvRot)
+    // =========================================================================
+    float te_ms = 0.0f;
+    std::vector<float> te_out_h;
+    int S_keep = 62;
+    if (mode != "pmc") {
+        Qwen3VLTextEncoder te;
+        te.load(te_path, 512);
+        mem.log("after_te_load");
+        // Warmup
+        (void)te.encode(tok_ids, st);
+        HIP_CHECK(hipDeviceSynchronize());
+        if (mode == "trace") usleep(1000000);
+
+        timer.start(st);
+        auto res = te.encode(tok_ids, st);
+        te_ms = timer.stop_ms(st);
+        S_keep = res.second;
+        te_out_h.resize((size_t)S_keep * 4096);
+        HIP_CHECK(hipMemcpy(te_out_h.data(), res.first, te_out_h.size() * sizeof(float), hipMemcpyDeviceToHost));
+        printf("[TIME] Native TE encode: %.2f ms (S_in=%zu -> S_keep=%d)\n", te_ms, tok_ids.size(), S_keep);
+
+        if (mode == "verify") {
+            write_bin(out_dir + "/native_te_out.bin", te_out_h.data(), te_out_h.size());
+        }
+        te.free_all();
+        mem.log("after_te_free");
+        if (mode == "te") return 0;
+    }
+
+    // =========================================================================
+    // 2. DiT (Qwen-Image-2.1 32-block INT8 ConvRot)
+    // =========================================================================
+    float dit_step0_ms = 0.0f;
+    std::vector<float> dit_step_ms;
+    float dit_total_ms = 0.0f;
+    std::vector<float> final_lat_h(lat_elems);
+    {
+        QwenImage21DiT dit;
+        dit.fa_variant = fa_variant;
+        dit.fa_i4_mode = fa_i4_mode;
+        dit.load(dit_path, i4_path, i4_mask, i4_skip_blocks);
+        dit.prepare_geometry(height, width, S_keep);
+        mem.log("after_dit_load");
+
+        float *d_te_out = nullptr, *d_lat = nullptr, *d_v = nullptr;
+        HIP_CHECK(hipMalloc(&d_te_out, (size_t)S_keep * 4096 * sizeof(float)));
+        HIP_CHECK(hipMalloc(&d_lat,    lat_elems * sizeof(float)));
+        HIP_CHECK(hipMalloc(&d_v,      lat_elems * sizeof(float)));
+
+        if (mode == "pmc") {
+            auto ref_te = read_bin<float>(ref_dir + "/te_out.bin");
+            auto ref_x0 = read_bin<float>(ref_dir + "/dit_step0_x.bin");
+            HIP_CHECK(hipMemcpy(d_te_out, ref_te.data(), ref_te.size() * sizeof(float), hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_lat, ref_x0.data(), lat_elems * sizeof(float), hipMemcpyHostToDevice));
+            dit.compute_modulation(1.0f, dit.d_mod_target, true, st);
+            launch_dit_img_in(d_lat, dit.d_img_in_w, dit.d_x, M_img, st);
+            const float* s1 = dit.d_mod_target + 0 * 4096;
+            const float* g1 = dit.d_mod_target + 1 * 4096;
+            const float* s2 = dit.d_mod_target + 2 * 4096;
+            const float* g2 = dit.d_mod_target + 3 * 4096;
+            dit.run_block(0, dit.d_x, M_img, s1, g1, s2, g2, false, st);
+            HIP_CHECK(hipDeviceSynchronize());
+            hipFree(d_te_out); hipFree(d_lat); hipFree(d_v);
+            dit.free_all();
+            mem.log("pmc_after_dit_free");
+            QwenImage21VAE vae;
+            vae.load(vae_path);
+            vae.prepare_buffers(height, width);
+            mem.log("pmc_after_vae_load");
+            launch_vae_conv3x3_wino2x2_144(vae.d_buf_a, vae.up[2].res[1].d_w0, vae.up[2].res[1].d_b0, nullptr, vae.d_buf_b, vae.d_wino_v, vae.d_wino_m, 304, 456, 576, 576, false, st);
+            launch_vae_conv_up2x_2x2_144(vae.d_buf_a, vae.up[3].d_w_up2x, vae.up[3].d_b_up, vae.d_buf_b, 608, 912, 288, 288, st);
+            launch_vae_conv3x3_144(vae.d_buf_a, vae.up[4].res[1].d_w1, vae.up[4].res[1].d_b1, vae.d_buf_c, vae.d_buf_b, 1216, 1824, 144, 144, false, true, st);
+            HIP_CHECK(hipDeviceSynchronize());
+            printf("[PMC] Representative DiT block-0 (i4_mask=%d, g=%d, svd=%d, fa_i4=%d) + VAE stage convs done.\n",
+                   dit.i4_mask, dit.i4_group_size, (int)dit.has_svdquant, dit.fa_i4_mode);
+            vae.free_all();
+            mem.log("pmc_after_vae_free");
+            return 0;
+        } else if (mode == "verify") {
+            // Exact parity check on ComfyUI's exact step0 & step1 inputs!
+            auto ref_te = read_bin<float>(ref_dir + "/te_out.bin");
+            auto ref_x0 = read_bin<float>(ref_dir + "/dit_step0_x.bin");
+            auto ref_t0 = read_bin<float>(ref_dir + "/dit_step0_t.bin");
+            auto ref_x1 = read_bin<float>(ref_dir + "/dit_step1_x.bin");
+            auto ref_t1 = read_bin<float>(ref_dir + "/dit_step1_t.bin");
+
+            HIP_CHECK(hipMemcpy(d_te_out, ref_te.data(), ref_te.size() * sizeof(float), hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_lat, ref_x0.data(), lat_elems * sizeof(float), hipMemcpyHostToDevice));
+
+            timer.start(st);
+            dit.forward_step(d_lat, ref_t0[0], d_te_out, d_v, st);
+            dit_step0_ms = timer.stop_ms(st);
+            std::vector<float> out0(lat_elems);
+            HIP_CHECK(hipMemcpy(out0.data(), d_v, lat_elems * sizeof(float), hipMemcpyDeviceToHost));
+            write_bin(out_dir + "/native_dit_step0_out.bin", out0.data(), out0.size());
+            printf("[TIME] Native DiT step0 (with prefix fill): %.2f ms\n", dit_step0_ms);
+
+            HIP_CHECK(hipMemcpy(d_lat, ref_x1.data(), lat_elems * sizeof(float), hipMemcpyHostToDevice));
+            timer.start(st);
+            dit.forward_step(d_lat, ref_t1[0], d_te_out, d_v, st);
+            float step1_ms = timer.stop_ms(st);
+            dit_step_ms.push_back(step1_ms);
+            std::vector<float> out1(lat_elems);
+            HIP_CHECK(hipMemcpy(out1.data(), d_v, lat_elems * sizeof(float), hipMemcpyDeviceToHost));
+            write_bin(out_dir + "/native_dit_step1_out.bin", out1.data(), out1.size());
+            printf("[TIME] Native DiT step1 (prefix cached):    %.2f ms\n", step1_ms);
+        } else {
+            // Trace or full generate mode
+            HIP_CHECK(hipMemcpy(d_te_out, te_out_h.data(), te_out_h.size() * sizeof(float), hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_lat, noise_h.data(), lat_elems * sizeof(float), hipMemcpyHostToDevice));
+
+            // Warmup 1 step so hip runtime/clocks are settled
+            dit.forward_step(d_lat, sigmas[0], d_te_out, d_v, st);
+            HIP_CHECK(hipDeviceSynchronize());
+
+            // Reset prefix cache & latent for clean timed run
+            dit.prefix_cached = false;
+            HIP_CHECK(hipMemcpy(d_lat, noise_h.data(), lat_elems * sizeof(float), hipMemcpyHostToDevice));
+            if (mode == "trace") usleep(1000000);
+
+            int run_steps = (mode == "trace") ? 3 : steps;
+            GpuTimer tot_timer;
+            tot_timer.start(st);
+            for (int s = 0; s < run_steps; ++s) {
+                float sigma = sigmas[s];
+                float sigma_next = (s + 1 < (int)sigmas.size()) ? sigmas[s + 1] : 0.0f;
+                timer.start(st);
+                dit.forward_step(d_lat, sigma, d_te_out, d_v, st);
+                launch_euler_step(d_lat, d_v, sigma_next - sigma, (int)lat_elems, st);
+                float ms = timer.stop_ms(st);
+                dit_step_ms.push_back(ms);
+                if (s == 0) dit_step0_ms = ms;
+            }
+            dit_total_ms = tot_timer.stop_ms(st);
+            HIP_CHECK(hipMemcpy(final_lat_h.data(), d_lat, lat_elems * sizeof(float), hipMemcpyDeviceToHost));
+
+            std::vector<float> rest(dit_step_ms.begin() + 1, dit_step_ms.end());
+            std::sort(rest.begin(), rest.end());
+            float med_ms = rest.empty() ? dit_step0_ms : rest[rest.size() / 2];
+            printf("[TIME] Native DiT %d steps total: %.3fs | step0=%.2f ms | rest_median=%.2f ms\n",
+                   run_steps, dit_total_ms / 1000.0f, dit_step0_ms, med_ms);
+        }
+
+        mem.log("after_dit_run");
+        hipFree(d_te_out); hipFree(d_lat); hipFree(d_v);
+        dit.free_all();
+    }
+    mem.log("after_dit_free");
+
+    // =========================================================================
+    // 3. VAE Decoder (WanVAE 64-ch RGBA BF16 NHWC)
+    // =========================================================================
+    float vae_ms = 0.0f;
+    {
+        QwenImage21VAE vae;
+        vae.load(vae_path);
+        vae.prepare_buffers(height, width);
+        mem.log("after_vae_load");
+
+        float* d_lat = nullptr;
+        HIP_CHECK(hipMalloc(&d_lat, lat_elems * sizeof(float)));
+        bool need_unscale = (mode == "generate");
+        if (mode == "verify" || mode == "trace") {
+            auto ref_lat = read_bin<float>(ref_dir + "/final_latent.bin");
+            HIP_CHECK(hipMemcpy(d_lat, ref_lat.data(), lat_elems * sizeof(float), hipMemcpyHostToDevice));
+            need_unscale = false; // ComfyUI's final_latent is already process_out()ed!
+        } else {
+            HIP_CHECK(hipMemcpy(d_lat, final_lat_h.data(), lat_elems * sizeof(float), hipMemcpyHostToDevice));
+            need_unscale = true;
+        }
+
+        // Warmup
+        vae.decode(d_lat, height, width, need_unscale, st);
+        HIP_CHECK(hipDeviceSynchronize());
+        if (mode == "trace") usleep(1000000);
+
+        timer.start(st);
+        vae.decode(d_lat, height, width, need_unscale, st);
+        vae_ms = timer.stop_ms(st);
+        printf("[TIME] Native VAE decode (%dx%d): %.2f ms\n", width, height, vae_ms);
+
+        if (mode == "verify") {
+            std::vector<float> out_f((size_t)height * width * 4);
+            HIP_CHECK(hipMemcpy(out_f.data(), vae.d_out_rgba_f32, out_f.size() * sizeof(float), hipMemcpyDeviceToHost));
+            write_bin(out_dir + "/native_vae_out.bin", out_f.data(), out_f.size());
+        }
+        if (!out_png.empty()) {
+            std::vector<uint8_t> rgba((size_t)height * width * 4);
+            HIP_CHECK(hipMemcpy(rgba.data(), vae.d_out_rgba_u8, rgba.size(), hipMemcpyDeviceToHost));
+            if (write_png_rgba(out_png, rgba.data(), width, height)) {
+                printf("[INFO] Saved native PNG to %s (%dx%d RGBA)\n", out_png.c_str(), width, height);
+            } else {
+                fprintf(stderr, "[ERROR] Failed writing PNG %s\n", out_png.c_str());
+            }
+        }
+        mem.log("after_vae_run");
+        hipFree(d_lat);
+        vae.free_all();
+    }
+    mem.log("after_vae_free");
+
+    if (!json_out.empty()) {
+        std::vector<float> rest;
+        if (dit_step_ms.size() > 1) rest.assign(dit_step_ms.begin() + 1, dit_step_ms.end());
+        std::sort(rest.begin(), rest.end());
+        float med_ms = rest.empty() ? dit_step0_ms : rest[rest.size() / 2];
+        FILE* jf = fopen(json_out.c_str(), "w");
+        if (jf) {
+            fprintf(jf, "{\n"
+                        "  \"width\": %d,\n"
+                        "  \"height\": %d,\n"
+                        "  \"fa_variant\": %d,\n"
+                        "  \"fa_i4_mode\": %d,\n"
+                        "  \"i4_mask\": %d,\n"
+                        "  \"te_run_ms\": %.3f,\n"
+                        "  \"dit_step0_ms\": %.3f,\n"
+                        "  \"dit_step_rest_median_ms\": %.3f,\n"
+                        "  \"dit_total_s\": %.4f,\n"
+                        "  \"vae_run_ms\": %.3f,\n"
+                        "  \"e2e_compute_s\": %.4f,\n"
+                        "  \"peak_gtt_gb\": %.3f,\n"
+                        "  \"peak_vram_gb\": %.3f,\n"
+                        "  \"peak_rss_gb\": %.3f\n"
+                        "}\n",
+                    width, height, fa_variant, fa_i4_mode, i4_mask, te_ms, dit_step0_ms, med_ms,
+                    dit_total_ms / 1000.0f, vae_ms,
+                    (te_ms + dit_total_ms + vae_ms) / 1000.0f,
+                    mem.peak_gtt_gb, mem.peak_vram_gb, mem.peak_rss_gb);
+            fclose(jf);
+        }
+    }
+    return 0;
+}
