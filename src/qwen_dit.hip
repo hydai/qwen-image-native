@@ -1,4 +1,7 @@
 #include "common.h"
+#ifdef QWEN_METAL
+#include <dispatch/dispatch.h>
+#endif
 #include "safetensors.h"
 #include "kernels.h"
 #ifdef QWEN_METAL_MLP_BENCH
@@ -451,12 +454,23 @@ struct QwenImage21DiT {
 
         auto matvec_bf16 = [](const std::vector<uint16_t>& W, const float* x, int N, int K, std::vector<float>& y) {
             y.resize(N);
-            for (int n = 0; n < N; ++n) {
+            auto row_dot = [&](int n) {
                 const uint16_t* row = W.data() + (size_t)n * K;
                 float acc = 0.0f;
                 for (int k = 0; k < K; ++k) acc += host_bf16_to_f32(row[k]) * x[k];
                 y[n] = host_bf16_to_f32(host_f32_to_bf16(acc));
+            };
+#ifdef QWEN_METAL
+            // Keep each row's dot product in the original accumulation order.
+            if (metal_latency_trial()) {
+                dispatch_apply((N + 127) / 128, DISPATCH_APPLY_AUTO, ^(size_t chunk) {
+                    int start = int(chunk) * 128;
+                    for (int n = start; n < std::min(start + 128, N); ++n) row_dot(n);
+                });
+                return;
             }
+#endif
+            for (int n = 0; n < N; ++n) row_dot(n);
         };
 
         std::vector<float> h1, temb, temb_silu, mod, last_s;

@@ -152,7 +152,7 @@ RDNA 3.5 has no mixed `iu8×iu4` WMMA instruction; only symmetric `iu4×iu4` (`s
 
 ### macOS with Apple silicon
 
-Before benchmarking a Metal change, check the six completed experiments for the closest measured variant, its result and the command to reproduce it. [Metal experiment register](docs/metal-performance.md)
+Before benchmarking a Metal change, check the completed experiments for the closest measured variant, its result and the command to reproduce it. [Metal experiment register](docs/metal-performance.md)
 
 Install the Xcode Command Line Tools and build from the repository root. The executable embeds its Metal shader source and compiles it through the system Metal framework on launch. The numerical tests run on the GPU and use generated inputs, so you can check the backend before downloading weights. Use `MTL_DEBUG_LAYER=1 make test-metal` to check Metal resource bindings as well.
 
@@ -189,6 +189,8 @@ python3 tools/prepare_prompt.py --tokenizer build/tokenizer \
 The default uses W8A8 projections and BF16 attention. On macOS 26.4 or later, a build with the macOS 26 SDK can use Metal 4 INT8 matrix multiplication. This path uploads row-major checkpoint weights directly and scales the INT32 dot products in the same kernel. The startup line reports the selected W8A8 kernel. GPUs without the tensor pipeline use SIMD-group matrix tiles. On Apple GPU family 9 or later with macOS 15 or later and a matching SDK, image tokens use MPSGraph scaled dot-product attention on the existing Metal buffers.
 
 On M5 Max, `--mode generate` automatically uses MPSGraph for all five VAE upsampling stages and the wide W8A8 MLP down projection when each pipeline is available. The startup line and metrics JSON report both settings. To reproduce the earlier generation path, pass `--vae-mps-stage none --no-dit-wide-down`. Verification and trace runs use the original defaults. Other Metal devices can select either optimization explicitly.
+
+For an opt-in M5 Max W8A8 experiment, add `--metal-latency-trial` to `--mode generate` with BF16 attention. Leave `--dit-mlp-row-quant` off. This option changes large weight uploads, CPU timestep modulation, image row quantization and native VAE matrix operations. Four pairs of fresh 1824×1216 Tokyo runs averaged 28.715 s with the defaults and 24.375 s with the trial. All eight PNGs matched byte for byte. [Measurements and reproduction](docs/metal-performance.md#experiment-7--single-image-latency)
 
 Metal `generate` runs the text encoder, eight scheduled DiT steps for this example, and one VAE decode. For warmed benchmarks, add `--warmup` to run an extra text encode, DiT step and VAE decode before their respective timers. The metrics JSON records the warmup setting.
 

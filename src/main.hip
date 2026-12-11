@@ -154,6 +154,7 @@ int RunOptions::run(int argc, char** argv) {
     auto image_start = std::chrono::steady_clock::now();
     std::vector<std::pair<std::string, std::string>> next_images;
     bool unload = false;
+    bool latency_trial = false;
     bool vae_stages_requested = false;
     std::optional<bool> wide_down;
 #endif
@@ -203,6 +204,8 @@ int RunOptions::run(int argc, char** argv) {
             }
             next_images.emplace_back(argv[i + 1], argv[i + 2]);
             i += 2;
+        } else if (a == "--metal-latency-trial") {
+            latency_trial = true;
         } else if (a == "--unload-between-images") {
             unload = true;
         } else if (a == "--vae-mid-attention") {
@@ -244,7 +247,7 @@ int RunOptions::run(int argc, char** argv) {
 #else
         else if (a == "--vae-mid-attention" || a == "--vae-mps-stage" || a == "--profile-dit" ||
                  a == "--dit-wide-down" || a == "--no-dit-wide-down" || a == "--dit-mlp-row-quant" || a == "--next-image" ||
-                 a == "--unload-between-images") {
+                 a == "--metal-latency-trial" || a == "--unload-between-images") {
             fprintf(stderr, "%s requires the Metal backend.\n", a.c_str());
             return 1;
         }
@@ -323,6 +326,14 @@ int RunOptions::run(int argc, char** argv) {
     }
     const char* device = metal_device_name();
     const bool m5_max_generation = mode == "generate" && std::strcmp(device, "Apple M5 Max") == 0;
+    if (latency_trial) {
+        if (!m5_max_generation || i4_mask || fa_i4_mode || mlp_row_quant || !metal_enable_latency_trial()) {
+            fprintf(stderr, "--metal-latency-trial requires M5 Max W8A8 generation with BF16 attention, "
+                            "the default quantizer and compatible Metal pipelines.\n");
+            return 1;
+        }
+        puts("[Metal] Latency trial enabled (weight copies, modulation, H256, VAE).");
+    }
     if (m5_max_generation && !vae_stages_requested && metal_has_bf16_graph())
         mps_up_mask = 0x1f;
     if (wide_down.value_or(m5_max_generation)) {
@@ -721,6 +732,8 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
 #ifdef QWEN_METAL_MLP_BENCH
                         "  \"mlp_experiment\": \"%s\",\n"
 #endif
+                        "  \"metal_latency_trial\": %s,\n"
+                        "  \"setup_s\": %.4f,\n"
                         "  \"dit_mlp_row_quant\": %s,\n"
                         "  \"dit_wide_down\": %s,\n"
                         "  \"dit_profile\": \"%s\",\n"
@@ -744,6 +757,7 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
 #ifdef QWEN_METAL_MLP_BENCH
                     mlp_experiment_name(),
 #endif
+                    metal_latency_trial() ? "true" : "false", std::chrono::duration<double>(setup).count(),
                     mlp_row_quant ? "true" : "false",
                     metal_uses_wide_down() ? "true" : "false",
                     dit_profile == MetalDiTProfile::Operators ? "ops" :

@@ -286,6 +286,94 @@ static void test_graph_conv(bool up) {
 }
 #endif
 
+#ifdef QWEN_METAL
+// Snapshot both paths on identical synthetic inputs. M=520 leaves a tail
+// on a 32-row tile, and M=4104 crosses the dense dispatch stripe.
+static std::vector<unsigned char> trial_snapshot() {
+    std::vector<unsigned char> bytes;
+    auto capture = [&](void* src, size_t count) {
+        size_t start = bytes.size();
+        bytes.resize(start + count);
+        hipMemcpy(bytes.data() + start, src, count, hipMemcpyDeviceToHost);
+    };
+    auto bf = [](size_t n, unsigned seed) {
+        std::vector<uint16_t> result(n);
+        for (size_t i = 0; i < n; ++i) {
+            seed = seed * 1664525u + 1013904223u;
+            float v = std::ldexp(float(int(seed >> 24) - 128), -int((seed >> 15) & 15));
+            result[i] = host_f32_to_bf16(v);
+        }
+        return upload(result);
+    };
+    constexpr int m = 520;
+    for (int k : {4096, 12288}) {
+        auto x = bf(m * k, 516);
+        // Check the scale floor and the final element of the last segment.
+        hipMemset(x, 0, k * 2);
+        x[m * k - 1] = host_f32_to_bf16(-20000.f);
+        int8_t* q;
+        float* scales;
+        hipMalloc(&q, m * k);
+        hipMalloc(&scales, m * sizeof(float));
+        launch_convrot256_quant_i8_bf16(x, q, scales, m, k);
+        capture(q, m * k);
+        capture(scales, m * sizeof(float));
+        if (k == 4096) {
+            std::vector<float> w(k);
+            for (int i = 0; i < k; ++i) w[i] = (i % 127 - 63) / 80.f;
+            auto mod = upload(w);
+            launch_adaln_convrot256_quant_i8(x, mod, q, scales, m, 1e-6f);
+            capture(q, m * k);
+            capture(scales, m * sizeof(float));
+            hipFree(mod);
+        }
+        hipFree(q); hipFree(scales); hipFree(x);
+    }
+    // Bias, residual, packed convolution weights and zero padding.
+    constexpr int c = 144;
+    auto pixels = bf(m * c, 1), kernels = bf(9 * c * c, 2);
+    auto bias = upload(std::vector<float>(c, 0.125f));
+    auto residual = bf(m * c, 3);
+    uint16_t* output;
+    hipMalloc(&output, m * c * 2);
+    launch_vae_conv3x3_144(pixels, kernels, bias, residual, output, 13, 40, c, c, false, true);
+    capture(output, m * c * 2);
+    hipFree(pixels); hipFree(kernels); hipFree(bias); hipFree(residual); hipFree(output);
+    for (bool transpose : {false, true}) {
+        constexpr int rows = 4104, k = 88, n = 72;
+        auto x = bf(rows * k, 100), w = bf(n * k, 101);
+        hipMalloc(&output, rows * n * 2);
+        launch_gemm_bf16(x, w, nullptr, nullptr, output, rows, n, k, 0.125f, transpose, false, false);
+        capture(output, rows * n * 2);
+        hipFree(x); hipFree(w); hipFree(output);
+    }
+    // Exercise direct concatenation and the large-copy path.
+    constexpr int bytes_per_part = 4096 * 4096;
+    std::vector<int8_t> qkv(bytes_per_part * 2);
+    for (size_t i = 0; i < qkv.size(); ++i) qkv[i] = int(i % 251) - 125;
+    auto weights = pack_and_upload_i8_cat_n({{qkv.data() + bytes_per_part, 4096}, {qkv.data(), 4096}}, 4096);
+    capture(weights, qkv.size());
+    hipFree(weights);
+    return bytes;
+}
+
+static void test_latency_trial() {
+    if (std::strcmp(metal_device_name(), "Apple M5 Max") || !metal_has_int8_matmul()) return;
+    auto baseline = trial_snapshot();
+    if (!metal_enable_latency_trial()) {
+        fprintf(stderr, "Latency trial kernels unavailable on M5 Max.\n");
+        exit(1);
+    }
+    auto trial = trial_snapshot();
+    if (baseline != trial) {
+        auto pos = std::mismatch(baseline.begin(), baseline.end(), trial.begin(), trial.end());
+        fprintf(stderr, "Latency trial differs at byte %td.\n", pos.first - baseline.begin());
+        exit(1);
+    }
+    puts("PASS latency trial H256, VAE and weight uploads against original Metal kernels");
+}
+#endif
+
 static void test_text_gelu() {
     std::vector<float> values{-80, -16, -10, -1, 0, 1, 10, 16, 65.5f};
     std::vector<uint16_t> bits;
@@ -318,5 +406,6 @@ int main() {
 #ifdef QWEN_METAL
     test_mlp_row_quant();
     test_wide_down();
+    test_latency_trial();
 #endif
 }

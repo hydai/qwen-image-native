@@ -4,7 +4,7 @@ This is the experiment register for the eight-step Qwen-Image-2.1-Turbo CLI. For
 
 On M5 Max, ordinary generation selects both control settings automatically when supported. Check `vae_mps_up_mask` (31 for all five stages) and `dit_wide_down` (true for the wide projection) in the metrics JSON. Use `--vae-mps-stage none` or `--no-dit-wide-down` to isolate either change in future comparisons.
 
-All six experiments below have M5 Max measurements. A matched M4 run is still open. Before starting a related trial, find the closest row and identify what changes in the hardware, kernel, layout, precision or workload. Add the new observation to that experiment with its control, timing boundary and output comparison. Give a distinct hypothesis a new ID.
+All experiments below have M5 Max measurements. A matched M4 run is still open. Before starting a related trial, find the closest row and identify what changes in the hardware, kernel, layout, precision or workload. Add the new observation to that experiment with its control, timing boundary and output comparison. Give a distinct hypothesis a new ID.
 
 | ID | Measured variants | M5 Max result and decision |
 | --- | --- | --- |
@@ -14,6 +14,7 @@ All six experiments below have M5 Max measurements. A matched M4 run is still op
 | [4 · DiT projection precision](#experiment-4--mixed-int4int8-mlp-projections) | W4A4 gate/up only and down only across three seeds, [all four W4A4 projections on Tokyo seed 42](#all-four-w4a4-projections-on-the-tokyo-control), and [packed INT4 TensorOps replay and generation](#packed-int4-weights-with-metal-tensorops). | Full W4A4 projections took 206.06 s versus 36.94 s. TensorOps sped up the matched W4A4 down replay by 3.30×. The fastest W4A8 down variant averaged 44.78 s in generation versus 36.53 s for W8A8 in the same session. Keep W8A8 for latency. |
 | [5 · Startup and repeated generation](#experiment-5--startup-and-repeat-generation) | Source vs. precompiled Metal library, fresh process, stage unloading, resident models and graphs | Precompilation won two of four process-time pairs. Residency avoided model setup, held about 24.8 GiB of Metal allocations and overlapped fresh-process timings. Keep residency opt-in. |
 | [6 · ANE projections](#experiment-6--ane-projections-with-gpu-attention) | Individual and combined W8A8 projections, plus [g128 W4A4 down with packed, expanded and split weights](#w4a4-down-projection-on-ane) | All four W8A8 projections on ANE took 263–275 ms per block versus 68–78 ms on GPU. The split g128 model ran on ANE and took 381.64 ms per block versus 196.79 ms on GPU. Keep the all-GPU block. |
+| [7 · Single-image latency](#experiment-7--single-image-latency) | Parallel uploads and modulation, SIMD H256 quantization and tiled native VAE operations | The trial saved 4.34 s per image on average across four pairs with identical Tokyo PNGs. Keep it opt-in pending wider validation. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -564,3 +565,37 @@ To reproduce the split model, use `--split-groups` in place of `--expanded` in t
 The four ANE hardware prediction intervals in the separate 2,176-token trace were 85.43, 85.55, 86.36 and 85.44 ms for expanded, and 76.02, 75.69, 75.51 and 75.59 ms for split. Totals above use the unrounded intervals.
 
 </details>
+
+## Experiment 7 · single-image latency
+
+The `--metal-latency-trial` option combines four changes for M5 Max W8A8 generation. It requires BF16 attention and is incompatible with `--dit-mlp-row-quant`. JSON records the switch in `metal_latency_trial` and model load and buffer setup time in `setup_s`.
+
+- Copy each QKV and gate/up weight directly into its final shared buffer. Split host uploads of 16 MiB or more across four CPU tasks.
+- Parallelize independent rows of the timestep modulation projections. Keep the accumulation order within each dot product.
+- Use 16 adjacent SIMD lanes per H256 segment. The first two transform stages use shuffles and the last two operate within each thread. The final stage preserves the scalar kernel's observed rounding on this system. A different association changed quantized values on live inputs.
+- Compute 32×32 output tiles for eligible native VAE matrix products and convolutions. Reuse BF16 inputs across 8×8 products and accumulate in FP32. Keep the existing path for upsampling convolutions and unsupported shapes.
+
+One executable ran the Tokyo control and trial on an M5 Max running macOS 26.7.3. Each image used a fresh process, the same prepared inputs, a shared OS file cache, no warm-up and no profiling. Wall time covers launch through PNG output and exit. A used the M5 Max defaults and B added only the trial flag.
+
+| Order | A wall (s) | B wall (s) | A DiT (s) | B DiT (s) |
+| --- | ---: | ---: | ---: | ---: |
+| AB | 24.98 | 21.21 | 18.606 | 17.883 |
+| BA | 27.92 | 23.02 | 21.593 | 19.724 |
+| BA | 29.84 | 24.49 | 23.067 | 20.993 |
+| AB | 32.12 | 28.78 | 25.127 | 24.831 |
+| Mean | 28.715 | 24.375 | 22.098 | 20.858 |
+
+Setup averaged 1.818 s for A and 0.835 s for B. VAE decode averaged 4.325 s and 2.362 s. Both series slowed over time. The trial saved 3.34–5.35 s per pair, with a 15.1% reduction in mean wall time. At the trial's mean non-DiT time of 3.517 s, a 10 s target leaves 6.483 s for eight DiT steps. All eight PNGs matched the control SHA-256 above. These comparisons cover the tested inputs and compiler. Check rounding again on other systems.
+
+To reproduce a pair, build with `make -j4` and prepare the Tokyo inputs described above. Use new output names for each pair and reverse the order as shown in the table.
+
+```bash
+common=(--mode generate --ref-dir build/tokyo-1824 --width 1824 --height 1216 --steps 8)
+/usr/bin/time -p ./build/qwen_image_native "${common[@]}" \
+  --out-png build/control.png --json-out build/control.json
+/usr/bin/time -p ./build/qwen_image_native "${common[@]}" --metal-latency-trial \
+  --out-png build/trial.png --json-out build/trial.json
+cmp build/control.png build/trial.png
+```
+
+`MTL_DEBUG_LAYER=1 make test-metal` compares the two paths on the M5 Max, including the INT8 codes and FP32 row scales, VAE convolution boundaries, matrix tails across a dispatch stripe and large concatenated weight uploads.

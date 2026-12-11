@@ -721,3 +721,170 @@ kernel void attention_i4(device const uchar* q BUF(0), device const float* qs BU
     for (int j = 0; j < 4; ++j)
         out[(pos.x * heads + pos.y) * 128 + lane * 4 + j] = pack(acc[j] / denom);
 }
+
+#ifdef QWEN_TENSOR_INT8
+// Preserve the tap and K reduction order of dense. Reuse each BF16 tile
+// across four neighboring 8x8 outputs before rounding the FP32 result.
+template <bool spatial>
+kernel void dense_block(device const bfloat* a BUF(0), device const bfloat* b BUF(1),
+                        device const float* bias BUF(2), device const ushort* resid BUF(3),
+                        device ushort* dst BUF(4), constant Dense& p BUF(5),
+                        constant int& has_bias BUF(6), constant int& add_resid BUF(7),
+                        uint2 tile GROUP, uint lane LANE) {
+    constexpr int blocks = 4, edge = 8 * blocks;
+    int m0 = p.row_start + int(tile.y) * edge, n0 = int(tile.x) * edge;
+    simdgroup_float8x8 acc[blocks][blocks];
+    for (int i = 0; i < blocks; ++i)
+        for (int j = 0; j < blocks; ++j)
+            acc[i][j] = simdgroup_float8x8(0.f);
+    threadgroup bfloat2 patch[edge * 4];
+    for (int tap = 0; tap < (spatial ? 9 : 1); ++tap) {
+        int pixels[blocks];
+        if constexpr (spatial) {
+            for (int i = 0; i < blocks; ++i) {
+                int m = m0 + i * 8 + int(lane) / 4;
+                int y = m / p.width + tap / 3 - 1, x = m % p.width + tap % 3 - 1;
+                pixels[i] = m < p.m && x >= 0 && x < p.width && y >= 0 && y < p.height
+                            ? (y * p.width + x) * p.k : -1;
+            }
+        }
+        for (int k = 0; k < p.k; k += 8) {
+            simdgroup_bfloat8x8 lhs[blocks], rhs[blocks];
+            if constexpr (spatial) {
+                for (int i = 0; i < blocks; ++i) {
+                    int index = pixels[i] + k + int(lane % 4) * 2;
+                    patch[i * 32 + lane] = pixels[i] >= 0 ? ((device const bfloat2*)a)[index / 2] : bfloat2(bfloat(0.f));
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            for (int i = 0; i < blocks; ++i) {
+                int m = min(m0 + 8 * i, p.m - 8), n = min(n0 + 8 * i, p.n - 8);
+                if constexpr (spatial) {
+                    simdgroup_load(lhs[i], (threadgroup bfloat*)patch + i * 64, 8);
+                    int idx = (((n / p.tile_n * (p.k / p.tile_k) + k / p.tile_k) * 9 + tap)
+                                * p.tile_n + n % p.tile_n) * p.tile_k + k % p.tile_k;
+                    simdgroup_load(rhs[i], b + idx, p.tile_k, ulong2(0), true);
+                } else {
+                    simdgroup_load(lhs[i], a + m * p.k + k, p.k);
+                    if (p.transpose_b)
+                        simdgroup_load(rhs[i], b + k * p.n + n, p.n);
+                    else
+                        simdgroup_load(rhs[i], b + n * p.k + k, p.k, ulong2(0), true);
+                }
+            }
+            if constexpr (spatial) simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (int i = 0; i < blocks; ++i)
+                for (int j = 0; j < blocks; ++j)
+                    simdgroup_multiply_accumulate(acc[i][j], lhs[i], rhs[j], acc[i][j]);
+        }
+    }
+    threadgroup float tile_out[edge * edge];
+    for (int i = 0; i < blocks; ++i)
+        for (int j = 0; j < blocks; ++j)
+            simdgroup_store(acc[i][j], tile_out + i * 8 * edge + j * 8, edge);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    int n = n0 + int(lane);
+    for (int r = 0; r < edge; ++r) {
+        int m = m0 + r;
+        if (m < p.m && n < p.n) {
+            float v = tile_out[r * edge + lane] * p.alpha;
+            if (has_bias) v += bias[n];
+            if (add_resid) v += unpack(resid[m * p.n + n]);
+            dst[m * p.n + n] = pack(v);
+        }
+    }
+}
+template [[host_name("dense_block_mm")]] kernel void dense_block<false>(
+    device const bfloat*, device const bfloat*, device const float*, device const ushort*,
+    device ushort*, constant Dense&, constant int&, constant int&, uint2, uint);
+template [[host_name("dense_block_conv")]] kernel void dense_block<true>(
+    device const bfloat*, device const bfloat*, device const float*, device const ushort*,
+    device ushort*, constant Dense&, constant int&, constant int&, uint2, uint);
+#endif
+
+#ifdef QWEN_TENSOR_INT8
+// 16 adjacent lanes hold a complete H256 segment. The first two stages
+// exchange values across lanes, the last two only use registers.
+inline void local_h4(thread float& a, thread float& b, thread float& c, thread float& d) {
+    #pragma clang fp reassociate(off)
+    float ab = a + b, cd = c + d;
+    float diff_ab = a - b, diff_cd = c - d;
+    a = ab + diff_cd;
+    b = ab - diff_cd;
+    c = cd + diff_ab;
+    d = cd - diff_ab;
+}
+// Match the observed final-stage rounding of the scalar Metal kernel on
+// M5 Max. Pairing the two sums here changed real row scales and INT8 codes.
+inline void final_h4(thread float& a, thread float& b, thread float& c, thread float& d) {
+    #pragma clang fp reassociate(off)
+    float ab = a + b, cd = c + d;
+    float x = (ab + c) - d;
+    float y = (ab + d) - c;
+    float z = (cd + a) - b;
+    float w = (cd + b) - a;
+    a = x; b = y; c = z; d = w;
+}
+template <int width, bool norm>
+kernel void rotate_row(device const ushort* x BUF(0), device const float* w BUF(1),
+                       device char* q BUF(2), device float* scales BUF(3), constant float& eps BUF(4),
+                       uint row GROUP, uint tid LANE) {
+    constexpr int threads = width / 16;
+    constexpr int warps = threads / 32;
+    threadgroup float peaks[warps];
+    float v[16];
+    uint base = row * width;
+    uint offset = (tid / 16) * 256 + tid % 16;
+    if constexpr (norm) {
+        // Match the reduction order of the original 256-thread AdaLN.
+        threadgroup float normalized[4096];
+        float sum = 0;
+        for (int i = 0; i < 16; ++i) {
+            v[i] = unpack(x[base + i * 256 + tid]);
+            sum += v[i];
+        }
+        float mean = group_sum(sum, tid, peaks) / width, ss = 0;
+        for (int i = 0; i < 16; ++i) {
+            v[i] -= mean;
+            ss += v[i] * v[i];
+        }
+        float inv = rsqrt(group_sum(ss, tid, peaks) / width + eps);
+        for (int i = 0; i < 16; ++i) {
+            uint k = i * 256 + tid;
+            normalized[k] = v[i] * (inv * (1 + w[k]));
+        }
+        SYNC;
+        for (int i = 0; i < 16; ++i) v[i] = normalized[offset + i * 16];
+    } else {
+        for (int i = 0; i < 16; ++i) v[i] = unpack(x[base + offset + i * 16]);
+    }
+    for (int i = 0; i < 16; ++i) {
+        for (ushort stride = 1; stride <= 4; stride *= 4) {
+            #pragma clang fp reassociate(off)
+            float a = simd_shuffle_xor(v[i], stride), b = simd_shuffle_xor(v[i], 2 * stride);
+            float c = simd_shuffle_xor(v[i], 3 * stride);
+            v[i] = (v[i] + a) + (b - c);
+        }
+    }
+    for (int i = 0; i < 16; i += 4) local_h4(v[i], v[i+1], v[i+2], v[i+3]);
+    for (int i = 0; i < 4; ++i) final_h4(v[i], v[i+4], v[i+8], v[i+12]);
+    float mx = 0;
+    for (int i = 0; i < 16; ++i) {
+        v[i] *= 0.0625f;
+        mx = max(mx, abs(v[i]));
+    }
+    mx = simd_max(mx);
+    if (!(tid % 32)) peaks[tid / 32] = mx;
+    SYNC;
+    float scale = max(simd_max(tid % 32 < warps ? peaks[tid % 32] : 0.f) / 127.f, 1e-12f);
+    if (!tid) scales[row] = scale;
+    for (int i = 0; i < 16; ++i)
+        q[base + offset + i * 16] = char(rint(clamp(v[i] / scale, -127.f, 127.f)));
+}
+template [[host_name("rotate_ada")]] kernel void rotate_row<4096, true>(
+    device const ushort*, device const float*, device char*, device float*, constant float&, uint, uint);
+template [[host_name("rotate_out")]] kernel void rotate_row<4096, false>(
+    device const ushort*, device const float*, device char*, device float*, constant float&, uint, uint);
+template [[host_name("rotate_mlp")]] kernel void rotate_row<12288, false>(
+    device const ushort*, device const float*, device char*, device float*, constant float&, uint, uint);
+#endif

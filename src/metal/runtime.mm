@@ -25,6 +25,7 @@ struct Context {
     id<MTLBuffer> unused_argument;
     unsigned count = 0;
     bool wide_down = false;
+    bool latency_trial = false;
     MetalDiTProfile profile = MetalDiTProfile::Off;
     id<MTLCommandBuffer> profile_first;
     const char* profile_label = nullptr;
@@ -186,6 +187,17 @@ static bool supports_threadgroup(NSString* name, NSUInteger threads) {
     c.pipelines[name] = p;
     return true;
 }
+bool metal_enable_latency_trial() {
+    if (!metal_has_int8_matmul() ||
+        !supports_threadgroup(@"rotate_ada", 256) ||
+        !supports_threadgroup(@"rotate_out", 256) ||
+        !supports_threadgroup(@"rotate_mlp", 768) ||
+        !supports_threadgroup(@"dense_block_mm", 32) ||
+        !supports_threadgroup(@"dense_block_conv", 32)) return false;
+    ctx().latency_trial = true;
+    return true;
+}
+bool metal_latency_trial() { return ctx().latency_trial; }
 bool metal_has_mlp_row_quant() { return supports_threadgroup(@"mlp_row512", 512); }
 bool metal_enable_wide_down() {
     auto& c = ctx();
@@ -228,7 +240,16 @@ void hipMemset(void* ptr, int value, size_t bytes) {
 void hipMemcpy(void* dst, const void* src, size_t bytes, hipMemcpyKind direction) {
     hipDeviceSynchronize();
     ctx().allocation(direction == hipMemcpyHostToDevice ? dst : src, bytes);
-    memcpy(dst, src, bytes);
+    if (metal_latency_trial() && direction == hipMemcpyHostToDevice && bytes >= 16 * 1024 * 1024) {
+        // Touch disjoint pages on multiple cores when uploading large weights.
+        size_t chunk = (bytes + 3) / 4;
+        dispatch_apply(4, DISPATCH_APPLY_AUTO, ^(size_t i) {
+            size_t offset = i * chunk;
+            memcpy((char*)dst + offset, (const char*)src + offset, std::min(chunk, bytes - offset));
+        });
+    } else {
+        memcpy(dst, src, bytes);
+    }
 }
 namespace metal {
 id<MTLComputeCommandEncoder> encoder(const char* name) {

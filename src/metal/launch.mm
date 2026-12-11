@@ -21,6 +21,13 @@ void launch_te_embed(const int32_t* ids, const int8_t* w, const float* sc, float
 }
 static void quantize(const void* x, const float* w, const float* smooth, void* q, float* scales,
                      uint16_t* smoothed, int rows, int k, QuantInput kind, int group, float eps) {
+    if (!group && rows > 512 && metal_latency_trial() &&
+        ((kind == AdaLN && k == 4096) ||
+         (kind == BF16 && (k == 4096 || k == 12288)))) {
+        groups(kind == AdaLN ? "rotate_ada" : k == 4096 ? "rotate_out" : "rotate_mlp",
+               rows, 1, k / 16, x, w, q, scales, eps);
+        return;
+    }
     groups("quantize", rows, 1, 256, x, w, smooth, q, scales, smoothed, k, int(kind), group, eps,
            int(smooth != nullptr), int(smoothed != nullptr));
 }
@@ -158,10 +165,14 @@ void launch_euler_step(float* x, const float* v, float dt, int n, hipStream_t) {
 
 static void dense(const uint16_t* x, const uint16_t* w, const float* bias, const uint16_t* resid,
                   uint16_t* out, Dense p) {
+    const bool blocked = !(p.m % 8 || p.n % 8 || p.k % 8 || p.up) &&
+                         p.m > 512 && metal_latency_trial();
     const int stripe = 4096;
     for (p.row_start = 0; p.row_start < p.m; p.row_start += stripe) {
         int count = std::min(stripe, p.m - p.row_start);
-        groups("dense", (p.n + 7) / 8, (count + 7) / 8, 32, x, w, bias, resid, out, p,
+        int edge = blocked ? 32 : 8;
+        const char* kernel = blocked ? (p.width ? "dense_block_conv" : "dense_block_mm") : "dense";
+        groups(kernel, (p.n + edge - 1) / edge, (count + edge - 1) / edge, 32, x, w, bias, resid, out, p,
                int(bias != nullptr), int(resid != nullptr));
     }
 }

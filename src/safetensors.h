@@ -252,6 +252,21 @@ inline int8_t* pack_and_upload_i8_tiles(const int8_t* src_rowmajor, int N, int K
 inline int8_t* pack_and_upload_i8_cat_n(const std::vector<std::pair<const int8_t*, int>>& parts, int K, int BN = 128, int BK = 64) {
     int N_tot = 0;
     for (auto& p : parts) N_tot += p.second;
+#ifdef QWEN_METAL
+    // The tensor path consumes row-major matrices directly. Copy each part
+    // once, straight into its place in the final shared buffer.
+    if (metal_latency_trial() && N_tot % BN == 0 && K % BK == 0) {
+        int8_t* weights;
+        HIP_CHECK(hipMalloc(&weights, (size_t)N_tot * K));
+        size_t position = 0;
+        for (const auto& part : parts) {
+            size_t bytes = (size_t)part.second * K;
+            HIP_CHECK(hipMemcpy(weights + position, part.first, bytes, hipMemcpyHostToDevice));
+            position += bytes;
+        }
+        return weights;
+    }
+#endif
     std::vector<int8_t> cat((size_t)N_tot * K);
     size_t off = 0;
     for (auto& p : parts) {
