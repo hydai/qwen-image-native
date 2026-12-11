@@ -431,9 +431,12 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
     printf("[NATIVE] Loaded tok_ids=%zu sigmas=%zu (steps=%d) noise=%zu\n", tok_ids.size(), sigmas.size(), steps, noise_h.size());
 
 #ifdef QWEN_METAL_ANE_BENCH
-    if (mode != "generate" || (!ane_apply && steps < 2) || warmup || i4_mask || fa_i4_mode ||
+    const int required_mask = ane_emulates_w4a4_down() ? 2 : 0;
+    if (mode != "generate" || (!ane_apply && steps < 2) || warmup || i4_mask != required_mask || fa_i4_mode ||
+        (required_mask && !i4_skip_blocks.empty()) ||
         dit_profile != MetalDiTProfile::Off || !metal_has_int8_matmul() || !getenv("QWEN_ANE_MODELS"))
-        throw std::runtime_error("Set QWEN_ANE_MODELS and use unwarmed W8A8 Metal tensor generation with BF16 attention. Replay requires two steps.");
+        throw std::runtime_error("Set QWEN_ANE_MODELS and use unwarmed Metal tensor generation with BF16 attention. "
+                                 "W4A4 down emulation requires --i4-mask 2 and a group-128 checkpoint. Replay requires two steps.");
 #endif
     if (tok_ids.empty() || tok_ids.size() > 512 || sigmas.size() < 2 || steps < 1 ||
         noise_h.size() != lat_elems || (mode == "trace" && sigmas.size() < 4)) {

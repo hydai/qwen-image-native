@@ -13,7 +13,7 @@ All six experiments below have M5 Max measurements. A matched M4 run is still op
 | [3 · SwiGLU and MLP down](#experiment-3--swiglu-to-mlp-down) | Row quantization at 256, 512 and 1,024 threads, striped execution, direct fusion | The 512-thread quantizer saved 0.98 ms per sampled block (2.1%) and preserved the PNG. It is opt-in. Balanced stripes reduced scratch to 69 MiB. Direct fusion was slower and changed BF16 results. |
 | [4 · DiT projection precision](#experiment-4--mixed-int4int8-mlp-projections) | W4A4 gate/up only and down only across three seeds, [all four W4A4 projections on Tokyo seed 42](#all-four-w4a4-projections-on-the-tokyo-control), and [packed INT4 TensorOps replay and generation](#packed-int4-weights-with-metal-tensorops). | Full W4A4 projections took 206.06 s versus 36.94 s. TensorOps sped up the matched W4A4 down replay by 3.30×. The fastest W4A8 down variant averaged 44.78 s in generation versus 36.53 s for W8A8 in the same session. Keep W8A8 for latency. |
 | [5 · Startup and repeated generation](#experiment-5--startup-and-repeat-generation) | Source vs. precompiled Metal library, fresh process, stage unloading, resident models and graphs | Precompilation won two of four process-time pairs. Residency avoided model setup, held about 24.8 GiB of Metal allocations and overlapped fresh-process timings. Keep residency opt-in. |
-| [6 · ANE projections](#experiment-6--ane-projections-with-gpu-attention) | Individual and combined projections, GPU attention, shared IOSurfaces, three W8A8 tile sizes and an FP16 control | All four W8A8 projections on ANE took 263–275 ms per block versus 68–78 ms on GPU. Instruments confirmed ANE execution. Keep the all-GPU block. |
+| [6 · ANE projections](#experiment-6--ane-projections-with-gpu-attention) | Individual and combined W8A8 projections, plus [g128 W4A4 down with packed, expanded and split weights](#w4a4-down-projection-on-ane) | All four W8A8 projections on ANE took 263–275 ms per block versus 68–78 ms on GPU. The split g128 model ran on ANE and took 381.64 ms per block versus 196.79 ms on GPU. Keep the all-GPU block. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -508,3 +508,59 @@ QWEN_ANE_MODELS=build/ane2176 ./build/bench_ane_block --ane-experiment replay \
 ```
 
 The replay log uses masks 1 (QKV), 2 (attention out), 4 (gate/up) and 8 (down), with 0 for GPU and 15 for all four. To measure image differences, switch to `--ane-experiment apply --steps 8` and use a separate output path. Generate the reference with the ordinary executable and identical inputs, then run `tools/eval_img_quality.py --reference` on the two PNGs. For the FP16 comparison export into a new directory without `--quantized`.
+
+### W4A4 down projection on ANE
+
+On M5 Max, Core ML Tools 9.0 accepted signed INT8 output from the MIL `quantize` operation, and rejected INT4 and UINT4 output for both the macOS 15 and macOS 26 targets. A model storing the existing g128 down weights as packed INT4 with `constexpr_blockwise_shift_scale` converted and compiled. With `CPUAndNeuralEngine`, the 2,176- and 8,672-token versions both listed CPU as the sole supported device for convolution. The benchmark aborted both runs at compute-plan inspection. [Core ML supported quantization formats](https://apple.github.io/coremltools/docs-guides/source/opt-overview.html)
+
+For the hardware control, the Metal pack kernel reads the original A4 codes and g128 activation scales and writes FP16 into the same IOSurface. The exporter expands the existing signed W4 codes and their g128 weight scales to FP16. Core ML runs the FP16 convolution. Metal converts the output to the BF16 gated residual using the same epilogue as the GPU control. Compiled weights occupied about 96 MiB with the FP16 model and 25 MiB with packed INT4.
+
+Replay used the same second-step Tokyo image block, BF16 attention and W4A4 g128 GPU down as the control. Each row has one warm-up and six order-rotated matched block timings per policy. The other three projections still used W8A8 on Metal. The wall timer includes the entire block. Prediction and transfer columns report the offloaded projection only, summed across its tiles per run before taking the median.
+
+| FP16 ANE tile | Predictions per block | GPU block (ms) | Hybrid block (ms) | Metal pack + wait (ms) | Core ML predictions (ms) | Metal unpack + wait (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 9 | 199.03 | 456.15 | 12.57 | 368.07 | 6.75 |
+| 2,176 | 4 | 192.36 | 413.01 | 5.29 | 345.36 | 2.82 |
+| 8,672 | 1 | 195.48 | 603.28 | 3.23 | 536.19 | 1.16 |
+
+Instruments captured four `mlp_down` ANE hardware prediction intervals for a separate 2,176-token application, totaling 342.78 ms. The matched hybrid block took 2.15× as long as the GPU block. Reducing the number of calls from four to one reduced handoff time and increased prediction time. All three tiles reproduced the same block-output metrics against the GPU control (0.03557% relative RMS, maximum BF16 difference 1.0). Each policy reproduced its own output across the timed repetitions. The current Core ML implementation favors keeping this projection on GPU.
+
+```sh
+make -j4 build/bench_ane_block
+int4=models/diffusion_models/qwen_image_2.1_turbo_w4a4_rtn_g128.safetensors
+model=build/ane-down-fp16-2176
+python3 tools/export_ane_w4a4_down.py "$int4" "$model" --tile 2176 --expanded
+xcrun coremlcompiler compile "$model/mlp_down.mlpackage" "$model"
+QWEN_ANE_W4A4_DOWN=1 QWEN_ANE_MODELS="$model" ./build/bench_ane_block \
+  --mode generate --ane-experiment replay --steps 2 --ref-dir build/tokyo-1824 \
+  --width 1824 --height 1216 --dit-wide-down --vae-mps-stage all \
+  --i4-mask 2 --i4-path "$int4"
+```
+
+For the packed weight placement check, omit `--expanded` and use a fresh model directory. For the ANE trace, use the Instruments Core ML template and launch the expanded model with `--ane-experiment apply --steps 1`. Export the `ane-hw-intervals` table and select the `mlp_down` prediction intervals.
+
+#### Re-express the packed g128 projection
+
+On the same M5 Max, a 4-bit palette with one LUT per original group and output channel preserved the dequantized FP16 weight values and still gave a CPU-only convolution. We checked both macOS 15 and macOS 26 deployment targets at the original 12,288-input, 4,096-output, 2,176-token shape. A per-output-channel palette supported ANE at the same shape. That layout control used a single scale per output channel and therefore changed the weight values.
+
+Splitting activations along the input dimension lets each 128-channel convolution use one palette per output channel. This preserves the original 4-bit codes and g128 weight scales, and sums the FP16 partial results. For the two-group subproblem, Core ML preferred ANE for both convolutions, the split, and the addition. Instruments recorded three hardware predictions (1.89–2.84 ms each), with repeatable outputs on synthetic inputs.
+
+The full 2,176-token model contains 96 such convolutions and a balanced tree of 95 additions. The compiled model occupies about 36 MiB. Core ML's `CPUAndNeuralEngine` compute plan preferred ANE for all 96 convolutions, all 95 additions, and the split. A Tokyo application recorded four hardware predictions for the complete down projection, totaling 302.80 ms. In that trace process, model loading and compute-plan inspection took 260.16 s combined. The subsequent untraced replay loaded the model and its plan in 172.91 ms combined, outside the block timer.
+
+The untraced replay used six rotated pairs on the same Tokyo block. Median wall time was 196.79 ms with GPU W4A4 down and 381.64 ms with the split ANE graph. The median for the four Core ML predictions was 303.48 ms. Metal handoff medians were 12.18 ms to pack and 3.91 ms to unpack. The block output relative RMS difference was 0.06043% against the GPU control. Both policies reproduced their respective outputs on all six timed repetitions.
+
+To reproduce the split model, use `--split-groups` in place of `--expanded` in the export command above and give it a fresh model directory. The same benchmark command validates the split, all 96 convolutions and all 95 additions against Core ML's compute plan before replay or application. For the CPU-only palette comparison, use `--group-palette` and select the deployment target via `--target macOS15` or `--target macOS26`.
+
+<details>
+<summary>Paired block timings in round order</summary>
+
+| Tile and weight format | GPU wall time (ms) | Hybrid wall time (ms) |
+| --- | --- | --- |
+| 1,024 expanded | 197.44, 199.59, 198.47, 196.59, 207.72, 200.10 | 446.21, 451.83, 457.34, 454.97, 458.46, 458.00 |
+| 2,176 expanded | 192.41, 192.32, 189.31, 199.70, 189.64, 194.45 | 411.72, 414.84, 412.89, 425.33, 413.13, 410.07 |
+| 8,672 expanded | 198.97, 194.85, 196.11, 192.29, 196.79, 191.25 | 603.02, 599.26, 605.78, 610.00, 603.54, 598.75 |
+| 2,176 split | 197.16, 196.76, 187.83, 197.26, 188.32, 196.83 | 377.48, 383.58, 379.69, 386.94, 377.51, 385.57 |
+
+The four ANE hardware prediction intervals in the separate 2,176-token trace were 85.43, 85.55, 86.36 and 85.44 ms for expanded, and 76.02, 75.69, 75.51 and 75.59 ms for split. Totals above use the unrounded intervals.
+
+</details>
