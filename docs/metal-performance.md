@@ -11,7 +11,7 @@ At commit `124df27`, the M5 Max control averaged 31.22 s in five fresh processes
 | 3 | SwiGLU to MLP down · measured, 512-thread quantizer opt-in | Use `--dit-mlp-row-quant` for the 512-thread quantizer. It sped up the complete MLP at all four sampled blocks. Balanced stripes reduced BF16 scratch to 69 MiB. Both preserved the original outputs. The direct fusion was slower and changed BF16 values. |
 | 4 | Mixed INT4/INT8 MLP · measured, retain W8A8 for latency on M5 Max | Switching either MLP projection to W4A4-g128 reduced DiT allocations and increased generation time. The VAE determined the peak Metal allocation at stage boundaries. [Three-seed comparison](#experiment-4--mixed-int4int8-mlp-projections) |
 | 5 | Startup and repeat generation · measured, resident generation opt-in | Keep the source build for single images. Use `--next-image` to amortize model setup across images on machines with room for about 24.8 GiB of Metal allocations. [Startup, batch latency and resident memory](#experiment-5--startup-and-repeat-generation) |
-| 6 | ANE projections with GPU attention · open | Time one real DiT block sharing IOSurface buffers across ANE and GPU, including layout conversion, synchronization and load costs. Compare against the all-GPU block before implementing the full model. |
+| 6 | ANE projections with GPU attention · measured, retain all-GPU on M5 Max | Moving all four projections to ANE took 263–275 ms per block with W8A8, versus 68–78 ms for the matched GPU controls. [Hardware trace, block timings and image comparison](#experiment-6--ane-projections-with-gpu-attention) |
 
 The ANE reference reports 39 s on an M4 mini at 1088×720 with a 4-bit model. Match the checkpoint, inputs, resolution, and timing boundary for a direct hardware comparison. [Qwen-Image ANE](https://github.com/AyaSakura-comp/qwen-image-ane#readme) · [maderix/ANE](https://github.com/maderix/ANE#readme)
 
@@ -353,3 +353,58 @@ To repeat the two rounds in forward and reverse mode order, run the script below
 ```sh
 tools/bench_metal_reuse.sh build/reuse-results build/tokyo-42 build/paris-101 build/apple-202
 ```
+
+## Experiment 6 · ANE projections with GPU attention
+
+On M5 Max (macOS 26.7.3), keep the image block on the GPU for latency. Across three W8A8 tile sizes, even the smallest increase in median time from offloading a single projection was 5.1 ms. Moving all four projections to ANE took 3.5–3.9× the wall time of the matched GPU block. A matched M4 measurement remains open.
+
+### Matched block replay
+
+The benchmark snapshots the input to image block 0 during the second denoising step of the 1824×1216 Tokyo generation (seed 42, 8,664 image tokens and 62 prefix tokens). Each policy runs the ordinary block code on identical activations, cached prefix K/V and modulation. BF16 attention, normalization, RoPE, ConvRot activation quantization and the projection epilogues run on Metal. The GPU control includes the wide INT8 down projection. There is one warm-up per policy, then six rounds rotating all six policies through each position. Each cell is the median synchronized wall time of six **complete blocks**. Compare policies within a row.
+
+| ANE graph and token tile | Predictions with all four offloaded | All GPU (ms) | QKV only (ms) | Attention out only (ms) | Gate/up only (ms) | Down only (ms) | All four on ANE (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| W8A8, 1,024 | 36 | 78.10 | 113.06 | 94.03 | 136.43 | 162.90 | 274.91 |
+| W8A8, 2,176 | 16 | 68.12 | 101.77 | 82.96 | 132.72 | 143.09 | **262.73** |
+| W8A8, 8,672 | 4 | 72.99 | 99.34 | 78.11 | 149.40 | 135.98 | 273.59 |
+| FP16, 1,024 | 36 | 88.24 | 178.80 | 118.25 | 265.00 | 457.96 | 801.32 |
+
+Each Core ML model performs a fixed-shape 1×1 convolution on the original block-0 checkpoint coefficients. The gate/up model has two outputs. Metal writes the already-quantized input as exact FP16 multiples of 1/128 into a channel-first IOSurface, zero-pads the tail and reads the result from a second shared surface. Core ML and Metal bind the same surfaces, with output identity checked after prediction. The W8A8 graph uses activation quantize/dequantize and stored INT8 weights. The FP16 graph uses the same numerical coefficients. Metal restores the checkpoint's activation and weight scales before applying each original epilogue. This is a serial handoff with an explicit wait in each direction. The reference project also describes a shared-IOSurface GPU/ANE design. [maderix/ANE](https://github.com/maderix/ANE#architecture) · [Core ML pixel-buffer-backed arrays](https://developer.apple.com/documentation/coreml/mlmultiarray/init(pixelbuffer:shape:))
+
+### Transfer, prediction and load costs
+
+| W8A8 tile | Metal pack + wait (ms) | Synchronous Core ML predictions (ms) | Metal unpack, epilogue + wait (ms) |
+| ---: | ---: | ---: | ---: |
+| 1,024 | 18.24 | 199.85 | 22.10 |
+| 2,176 | 13.68 | 201.78 | 14.83 |
+| 8,672 | 10.96 | 210.58 | 10.31 |
+
+These are component medians for the all-four policy. The block timer also includes the surrounding GPU work and synchronization. Cutting predictions from 36 to four roughly halved the time in pack and unpack. The predictions alone still took longer than the complete GPU block.
+
+The benchmark requires a compute plan assigning every convolution to the Neural Engine, with GPU execution disabled for the Core ML predictions. A separate Instruments Core ML trace of one live image block at tile 2,176 captured **16 ANE hardware prediction intervals** (four per model), totaling **185.77 ms**. QKV took about 8.51 ms per prediction, attention out 3.04 ms, gate/up 16.65 ms and down 18.24 ms. This trace is separate from the wall-time series. [Apple MLComputePlan](https://developer.apple.com/documentation/coreml/mlcomputeplan-1w21n)
+
+On the first observed 2,176-token run, loading the four compiled models took 834 ms, compute-plan inspection 790 ms and shared-surface creation 2.9 ms. A later process using the same assets measured 55 ms, 91 ms and 3.3 ms respectively. These setup costs are outside the block medians. Offline export of the four packages and conversion to compiled models are separate from runtime loading.
+
+### Output checks
+
+Replay compares all 35,487,744 BF16 values in the block output and checks each timed repeat byte for byte against its own warm-up. Offloading all four projections produced relative RMS error 0.1436%, cosine similarity 0.999998969 and maximum absolute error 1.0 against the GPU block. Replay restores the control output before continuing denoising. All four replay configurations reproduced the ordinary two-step PNG byte for byte.
+
+A separate eight-step run applied all four ANE projections in **block 0 on every denoising step**, keeping the other 31 blocks and the text prefix on the GPU. Against the matching W8A8 PNG, full-resolution RGB PSNR was 27.63 dB, luminance SSIM 0.9655, RGB MAE 2.58 levels (0–255) and alpha PSNR 72.00 dB. The single fresh-process pair took 25.54 s on GPU and 31.14 s with block 0 offloaded. The block replay provides the repeated latency comparison. Metal API Validation covered a single-tile handoff with the eight padding tokens at the tail.
+
+### Reproduce the comparison
+
+Use the register's W8A8 checkpoints and prepared Tokyo directory. Export only block 0; the measured host used coremltools 9.0 with Python 3.12. The benchmark needs macOS 14.4+ for compute-plan inspection and the same Metal 4 INT8 pipeline as the control.
+
+```sh
+make -j4 build/bench_ane_block
+dit=models/diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors
+python3 tools/export_ane_block.py "$dit" build/ane2176 --tile 2176 --quantized
+for package in build/ane2176/*.mlpackage; do
+  xcrun coremlcompiler compile "$package" build/ane2176
+done
+QWEN_ANE_MODELS=build/ane2176 ./build/bench_ane_block --ane-experiment replay \
+  --mode generate --steps 2 --ref-dir build/tokyo-1824 --width 1824 --height 1216 \
+  --dit-path "$dit" --dit-wide-down --vae-mps-stage all --out-png build/replay.png
+```
+
+The replay log uses masks 1 (QKV), 2 (attention out), 4 (gate/up) and 8 (down), with 0 for GPU and 15 for all four. To measure image differences, switch to `--ane-experiment apply --steps 8` and use a separate output path. Generate the reference with the ordinary executable and identical inputs, then run `tools/eval_img_quality.py --reference` on the two PNGs. For the FP16 comparison export into a new directory without `--quantized`.

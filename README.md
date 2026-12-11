@@ -242,6 +242,8 @@ At 1824×1216, the eight DiT steps took 22.29 s and 29.81 s in the two MPSGraph 
 
 [Metal optimization backlog and experiment results](docs/metal-performance.md)
 
+On M5 Max, the all-GPU INT8 path was faster than offloading any of the four image-block projections to ANE. The dedicated benchmark measures a complete block with shared IOSurfaces and GPU attention. [ANE hardware trace, timing and image quality](docs/metal-performance.md#experiment-6--ane-projections-with-gpu-attention)
+
 To generate several images at the same resolution on Metal, append `--next-image INPUT_DIR OUTPUT.png` for each additional request. The CLI retains the text encoder, DiT, VAE and reusable graphs between images. Each input directory supplies its own prompt, noise and schedule. Add `--unload-between-images` to release each model after its stage and reduce resident memory. The optional target `make build/qwen_image_native_metallib` embeds the precompiled Metal 4 tensor kernels. [Startup and repeat-generation measurements](docs/metal-performance.md#experiment-5--startup-and-repeat-generation)
 
 For Metal `--mode generate`, add `--profile-dit ops` or `--profile-dit batches` to an existing generation command. The profiler measures the second denoising step, or the first step for a one-step run. Use at least two steps to measure with the prefix KV cache filled. Operator mode synchronizes each dispatch and reports the median GPU time for each operator. Batch mode preserves the usual submission cadence and measures the interval from the first underlying Metal command buffer's GPU start to the last buffer's GPU end in each batch. It reports the gaps between consecutive batches separately. Use a fresh run with profiling disabled for end-to-end timings.

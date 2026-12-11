@@ -4,6 +4,9 @@
 #ifdef QWEN_METAL_MLP_BENCH
 #include "bench_dit_mlp.h"
 #endif
+#ifdef QWEN_METAL_ANE_BENCH
+#include "bench_ane_block.h"
+#endif
 #include <vector>
 #include <string>
 #include <cmath>
@@ -114,6 +117,10 @@ struct QwenImage21DiT {
 #endif
 #ifdef QWEN_METAL_MLP_BENCH
     int mlp_bench_step = 0;
+#endif
+#ifdef QWEN_METAL_ANE_BENCH
+    int ane_step = 0;
+    bool ane_apply = false;
 #endif
     bool prefix_cached = false;
 
@@ -263,6 +270,9 @@ struct QwenImage21DiT {
     }
 
     void prepare_geometry(int height, int width, int s_prefix, bool reuse = false) {
+#ifdef QWEN_METAL_ANE_BENCH
+        ane_step = 0;
+#endif
         // Text KV belongs to the new request, even if token count and resolution match.
         prefix_cached = false;
 #ifdef QWEN_METAL_ATTENTION_BENCH
@@ -578,6 +588,13 @@ struct QwenImage21DiT {
         launch_dit_img_in(d_latent_nchw, d_img_in_w, d_x, M_img, st);
 
         for (int i = 0; i < NUM_BLOCKS; ++i) {
+#ifdef QWEN_METAL_ANE_BENCH
+            if (i == 0) {
+                run_ane_block(d_x, M_img, ++ane_step, ane_apply,
+                              [&] { run_block(i, d_x, M_img, s1, g1, s2, g2, false, st); });
+                continue;
+            }
+#endif
             run_block(i, d_x, M_img, s1, g1, s2, g2, false, st);
         }
 

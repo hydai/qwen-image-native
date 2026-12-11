@@ -1,5 +1,8 @@
 #include "kernels.h"
 #include "parameters.h"
+#ifdef QWEN_METAL_ANE_BENCH
+#include "bench_ane_block.h"
+#endif
 #include <algorithm>
 #include <cmath>
 
@@ -61,6 +64,9 @@ static void project(const void* x, const float* xs, const void* w, const float* 
                         op == GatedResidual ? (k == 12288 ? "mlp_down" : "attention_out") : "projection";
     metal_label_projection(label);
     Projection p{m, n, k, group, (group && op == GateUp) ? 64 : 128, op, stride, offset, low_rank != nullptr};
+#ifdef QWEN_METAL_ANE_BENCH
+    if (ane_projection(label, x, xs, ws, out, second, third, p)) return;
+#endif
     if (!group && metal_has_int8_matmul()) {
         // Prefix length is at most 512. Only change the long image-token MLP down projection.
         bool wide = op == GatedResidual && k == 12288 && n == 4096 && m > 512 && metal_uses_wide_down();

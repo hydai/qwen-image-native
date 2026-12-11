@@ -137,6 +137,9 @@ struct RunOptions {
     MetalVAEAttention mid_attention = MetalVAEAttention::Native;
     std::string mid_name = "native";
     bool mlp_row_quant = false;
+#ifdef QWEN_METAL_ANE_BENCH
+    bool ane_apply = false;
+#endif
     bool warmup_requested = false;
     MetalDiTProfile dit_profile = MetalDiTProfile::Off;
 #endif
@@ -154,6 +157,17 @@ int RunOptions::run(int argc, char** argv) {
 #endif
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
+#ifdef QWEN_METAL_ANE_BENCH
+        if (a == "--ane-experiment") {
+            std::string value = ++i < argc ? argv[i] : "";
+            if (value != "replay" && value != "apply")
+                throw std::runtime_error("Expected --ane-experiment replay or apply");
+            ane_apply = value == "apply";
+            continue;
+        }
+#else
+        if (a == "--ane-experiment") throw std::runtime_error("--ane-experiment requires bench_ane_block");
+#endif
         if (a == "--mlp-experiment") {
 #ifdef QWEN_METAL_MLP_BENCH
             if (++i < argc && select_mlp_experiment(argv[i])) continue;
@@ -396,6 +410,11 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
 #endif
     printf("[NATIVE] Loaded tok_ids=%zu sigmas=%zu (steps=%d) noise=%zu\n", tok_ids.size(), sigmas.size(), steps, noise_h.size());
 
+#ifdef QWEN_METAL_ANE_BENCH
+    if (mode != "generate" || (!ane_apply && steps < 2) || warmup || i4_mask || fa_i4_mode ||
+        dit_profile != MetalDiTProfile::Off || !metal_has_int8_matmul() || !getenv("QWEN_ANE_MODELS"))
+        throw std::runtime_error("Set QWEN_ANE_MODELS and use unwarmed W8A8 Metal tensor generation with BF16 attention. Replay requires two steps.");
+#endif
     if (tok_ids.empty() || tok_ids.size() > 512 || sigmas.size() < 2 || steps < 1 ||
         noise_h.size() != lat_elems || (mode == "trace" && sigmas.size() < 4)) {
         fprintf(stderr, "Invalid prompt length, sigma schedule, or latent size for %dx%d.\n", width, height);
@@ -455,6 +474,9 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
             auto& dit = models.dit.emplace();
 #ifdef QWEN_METAL
             dit.mlp_row_quant = mlp_row_quant;
+#ifdef QWEN_METAL_ANE_BENCH
+            dit.ane_apply = ane_apply;
+#endif
 #endif
             dit.fa_variant = fa_variant;
             dit.fa_i4_mode = fa_i4_mode;

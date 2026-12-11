@@ -37,6 +37,12 @@ $(BUILD)/bench_dit_mlp.metal: $(METAL_SOURCE) tools/bench_dit_mlp.metal
 $(BUILD)/bench_dit_mlp: src/main.hip $(wildcard src/qwen_*.hip) src/safetensors.h src/png_writer.h $(METAL_DEPS) $(BUILD)/bench_dit_mlp.metal tools/bench_dit_mlp.h tools/bench_dit_mlp.mm
 	$(CXX) $(METAL_FLAGS) -Itools -DQWEN_METAL_MLP_BENCH -x objective-c++ src/main.hip $(METAL_HOST) tools/bench_dit_mlp.mm $(subst $(METAL_SOURCE),$(BUILD)/bench_dit_mlp.metal,$(METAL_LIBS)) -o $@
 
+$(BUILD)/bench_ane_block.metal: $(METAL_SOURCE) tools/bench_ane_block.metal
+	cat $^ > $@
+
+$(BUILD)/bench_ane_block: src/main.hip $(wildcard src/qwen_*.hip) src/safetensors.h src/png_writer.h $(METAL_DEPS) $(BUILD)/bench_ane_block.metal tools/bench_ane_block.h tools/bench_ane_block.mm
+	$(CXX) $(METAL_FLAGS) -Itools -DQWEN_METAL_ANE_BENCH -x objective-c++ src/main.hip $(METAL_HOST) tools/bench_ane_block.mm $(subst $(METAL_SOURCE),$(BUILD)/bench_ane_block.metal,$(METAL_LIBS)) -framework CoreML -framework CoreVideo -framework IOSurface -o $@
+
 $(BUILD)/bench_vae_attention: tools/bench_vae_attention.mm src/qwen_vae.hip src/safetensors.h src/png_writer.h $(METAL_DEPS) | $(BUILD)
 	$(CXX) $(METAL_FLAGS) -x objective-c++ $< $(METAL_HOST) $(METAL_LIBS) -o $@
 
