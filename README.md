@@ -188,11 +188,13 @@ python3 tools/prepare_prompt.py --tokenizer build/tokenizer \
 
 The default uses W8A8 projections and BF16 attention. On macOS 26.4 or later, a build with the macOS 26 SDK can use Metal 4 INT8 matrix multiplication. This path uploads row-major checkpoint weights directly and scales the INT32 dot products in the same kernel. The startup line reports the selected W8A8 kernel. GPUs without the tensor pipeline use SIMD-group matrix tiles. On Apple GPU family 9 or later with macOS 15 or later and a matching SDK, image tokens use MPSGraph scaled dot-product attention on the existing Metal buffers.
 
+On M5 Max, `--mode generate` automatically uses MPSGraph for all five VAE upsampling stages and the wide W8A8 MLP down projection when each pipeline is available. The startup line and metrics JSON report both settings. To reproduce the earlier generation path, pass `--vae-mps-stage none --no-dit-wide-down`. Verification and trace runs use the original defaults. Other Metal devices can select either optimization explicitly.
+
 Metal `generate` runs the text encoder, eight scheduled DiT steps for this example, and one VAE decode. For warmed benchmarks, add `--warmup` to run an extra text encode, DiT step and VAE decode before their respective timers. The metrics JSON records the warmup setting.
 
-On an M5 Max running macOS 26.7.3, two runs of the 768×768 apple example used the same prompt, noise, checkpoints and eight-step schedule for each version. Compute measures the text encoder, DiT and VAE. Process time measures startup through PNG output and includes checkpoint loading and any warmup.
+The initial W8A8 comparison on an M5 Max running macOS 26.7.3 predates the VAE and wide-down optimizations. Two runs of the 768×768 apple example used the same prompt, noise, checkpoints and eight-step schedule for each version. Compute measures the text encoder, DiT and VAE. Process time measures startup through PNG output and includes checkpoint loading and any warmup.
 
-| 768×768 W8A8 | Previous default (`6fe0ada`, with warmup) | Optimized default |
+| 768×768 W8A8 | Previous default (`6fe0ada`, with warmup) | Initial W8A8 optimization (`da1ab2d`) |
 | --- | ---: | ---: |
 | Eight DiT steps | 49.03–61.05 s | 3.97–3.99 s |
 | VAE decode | 9.98–11.99 s | 9.73–9.85 s |
@@ -211,9 +213,9 @@ Metal supports `generate`, `verify`, `te`, and `trace`. For a numerical comparis
 
 #### VAE convolution experiment
 
-Add `--vae-mps-stage up2` to run the 3×3 convolutions in that decoder stage on the GPU with MPSGraph. The selector accepts `up0` through `up4`, or `all` for all five stages. It requires Apple GPU family 9 or later and macOS 15 or later with a matching SDK. The graphs bind the existing NHWC buffers, take the checkpoint's BF16 weights in OIHW order, and accumulate bias and any residual in FP32 before rounding to BF16. The 2× upsampling convolution repeats each input pixel before applying zero padding.
+Use `--vae-mps-stage up2` to select only that decoder stage for MPSGraph 3×3 convolutions. The selector accepts `none` for native convolutions, `up0` through `up4` for a single stage, or `all` for all five stages. MPSGraph requires Apple GPU family 9 or later and macOS 15 or later with a matching SDK. The graphs bind the existing NHWC buffers, take the checkpoint's BF16 weights in OIHW order, and accumulate bias and any residual in FP32 before rounding to BF16. The 2× upsampling convolution repeats each input pixel before applying zero padding.
 
-For an A/B comparison, run the same prepared prompt directory with and without `--vae-mps-stage all`. Measure startup through PNG output with `/usr/bin/time -p`. Use `--profile-vae` in a separate run to synchronize the GPU at each stage boundary. The `mid` measurement includes the input projection and `up4` includes the RGBA output head.
+For an A/B comparison, run the same prepared prompt directory with `--vae-mps-stage none` and `--vae-mps-stage all`. Use `--no-dit-wide-down` in both runs to reproduce the convolution experiment below. Measure startup through PNG output with `/usr/bin/time -p`. Use `--profile-vae` in a separate run to synchronize the GPU at each stage boundary. The `mid` measurement includes the input projection and `up4` includes the RGBA output head.
 
 The separate `--vae-mid-attention native|sdpa|tiled` switch controls bottleneck attention. The default is `native`. Select `sdpa` for fused MPSGraph attention on Apple GPU family 9+ with macOS 15+, or `tiled` for query stripes on the Metal 4 tensor pipeline. Both alternatives reduce the score workspace and can change the PNG slightly. [Decode timings, memory and image comparisons](docs/metal-performance.md#experiment-2--vae-bottleneck-attention)
 
@@ -248,7 +250,7 @@ To generate several images at the same resolution on Metal, append `--next-image
 
 For Metal `--mode generate`, add `--profile-dit ops` or `--profile-dit batches` to an existing generation command. The profiler measures the second denoising step, or the first step for a one-step run. Use at least two steps to measure with the prefix KV cache filled. Operator mode synchronizes each dispatch and reports the median GPU time for each operator. Batch mode preserves the usual submission cadence and measures the interval from the first underlying Metal command buffer's GPU start to the last buffer's GPU end in each batch. It reports the gaps between consecutive batches separately. Use a fresh run with profiling disabled for end-to-end timings.
 
-The optional `--dit-wide-down` switch uses a 64×128 output tile in the W8A8 MLP down projection for sequences longer than 512 tokens. The GPU processes up to eight adjacent token tiles for each group of output channels. This reuses checkpoint weights in their existing layout. The switch requires the Metal 4 INT8 pipeline and 32 KiB of threadgroup memory. To reproduce the A/B, use the same prompt directory, eight-step schedule and `--vae-mps-stage all` for both runs, and enable `--dit-wide-down` in one.
+The wide W8A8 MLP down projection uses a 64×128 output tile for sequences longer than 512 tokens. The GPU processes up to eight adjacent token tiles for each group of output channels. This reuses checkpoint weights in their existing layout. The kernel requires the Metal 4 INT8 pipeline and 32 KiB of threadgroup memory. To reproduce the A/B, use the same prompt directory, eight-step schedule and `--vae-mps-stage all` for both runs. Select `--no-dit-wide-down` for the original projection and `--dit-wide-down` for the wide one.
 
 Add `--dit-mlp-row-quant` to select the 512-thread BF16-to-INT8 row quantizer between SwiGLU and the down projection in W8A8 image MLPs. It uses one scale across all 12,288 channels of each token. The option requires a Metal pipeline that supports 512 threads per group. [MLP timings, output checks and eight-step comparisons](docs/metal-performance.md#experiment-3--swiglu-to-mlp-down)
 

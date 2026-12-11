@@ -2,6 +2,8 @@
 
 This is the experiment register for the eight-step Qwen-Image-2.1-Turbo CLI. For single-image latency, time a fresh process from launch through PNG output. Use 1824×1216, the Tokyo prompt, seed 42, the W8A8 checkpoints, BF16 attention, and `--vae-mps-stage all --dit-wide-down` as the control. Interleave runs on the same GPU, record its model, compare outputs and report process and DiT times separately. Record operator profiles in separate runs.
 
+On M5 Max, ordinary generation selects both control settings automatically when supported. Check `vae_mps_up_mask` (31 for all five stages) and `dit_wide_down` (true for the wide projection) in the metrics JSON. Use `--vae-mps-stage none` or `--no-dit-wide-down` to isolate either change in future comparisons.
+
 All six experiments below have M5 Max measurements. A matched M4 run is still open. Before starting a related trial, find the closest row and identify what changes in the hardware, kernel, layout, precision or workload. Add the new observation to that experiment with its control, timing boundary and output comparison. Give a distinct hypothesis a new ID.
 
 | ID | Measured variants | M5 Max result and decision |
@@ -16,6 +18,8 @@ All six experiments below have M5 Max measurements. A matched M4 run is still op
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
 Use the Tokyo `DEFAULT_PROMPT` in `tools/baseline_profile_and_dump.py` with `tools/prepare_prompt.py` and seed 42 to recreate `build/tokyo-1824`. The prepared token IDs, noise and sigmas have SHA-256 prefixes `0010f2a15fdf5bc4`, `dd641c1cd125c6c4` and `fe5385494537d4b7`, respectively. The eight-step M5 Max W8A8 control with native bottleneck attention produced PNG SHA-256 `fea20ec05f4590dd56a8855ffadee709785e6ecfd814aa8042d4ded8f3b22b4f`.
+
+The M5 Max generation defaults reproduced that control PNG with both tuning flags omitted. Disabling both optimizations reproduced the previous CLI default at `52b2f63` (PNG SHA-256 `ff51fc295daaec4adc36678b9f60ed2a4b4e427232055648dcfc026ea1d53f57`).
 
 The ANE reference reports 39 s on an M4 mini at 1088×720 with a 4-bit model. Match the checkpoint, inputs, resolution, and timing boundary for a direct hardware comparison. [Qwen-Image ANE](https://github.com/AyaSakura-comp/qwen-image-ane#readme) · [maderix/ANE](https://github.com/maderix/ANE#readme)
 

@@ -154,6 +154,8 @@ int RunOptions::run(int argc, char** argv) {
     auto image_start = std::chrono::steady_clock::now();
     std::vector<std::pair<std::string, std::string>> next_images;
     bool unload = false;
+    bool vae_stages_requested = false;
+    std::optional<bool> wide_down;
 #endif
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -211,11 +213,8 @@ int RunOptions::run(int argc, char** argv) {
                 return 1;
             }
             mlp_row_quant = true;
-        } else if (a == "--dit-wide-down") {
-            if (!metal_enable_wide_down()) {
-                fprintf(stderr, "--dit-wide-down requires the Metal 4 INT8 tensor pipeline and 32 KiB threadgroup memory.\n");
-                return 1;
-            }
+        } else if (a == "--dit-wide-down" || a == "--no-dit-wide-down") {
+            wide_down = a == "--dit-wide-down";
         } else if (a == "--profile-dit") {
             std::string kind = i + 1 < argc ? argv[++i] : "";
             if (kind == "ops") dit_profile = MetalDiTProfile::Operators;
@@ -227,21 +226,23 @@ int RunOptions::run(int argc, char** argv) {
         } else if (a == "--warmup") warmup_requested = true;
         else if (a == "--vae-mps-stage") {
             std::string stage = i + 1 < argc ? argv[++i] : "";
-            if (stage == "all") mps_up_mask = 0x1f;
+            vae_stages_requested = true;
+            if (stage == "none") mps_up_mask = 0;
+            else if (stage == "all") mps_up_mask = 0x1f;
             else if (stage.size() == 3 && stage.substr(0, 2) == "up" && stage[2] >= '0' && stage[2] <= '4')
                 mps_up_mask = 1u << (stage[2] - '0');
             else {
-                fprintf(stderr, "Expected --vae-mps-stage up0..up4 or all.\n");
+                fprintf(stderr, "Expected --vae-mps-stage none, up0..up4 or all.\n");
                 return 1;
             }
-            if (!metal_has_bf16_graph()) {
+            if (mps_up_mask && !metal_has_bf16_graph()) {
                 fprintf(stderr, "MPSGraph BF16 VAE requires Apple GPU family 9 or later and macOS 15 or later.\n");
                 return 1;
             }
         }
 #else
         else if (a == "--vae-mid-attention" || a == "--vae-mps-stage" || a == "--profile-dit" ||
-                 a == "--dit-wide-down" || a == "--dit-mlp-row-quant" || a == "--next-image" ||
+                 a == "--dit-wide-down" || a == "--no-dit-wide-down" || a == "--dit-mlp-row-quant" || a == "--next-image" ||
                  a == "--unload-between-images") {
             fprintf(stderr, "%s requires the Metal backend.\n", a.c_str());
             return 1;
@@ -317,8 +318,20 @@ int RunOptions::run(int argc, char** argv) {
         fprintf(stderr, "PMC profiling and --fa-variant are specific to the RDNA backend.\n");
         return 1;
     }
-    printf("[NATIVE] Metal device: %s | %dx%d mode=%s | W8A8=%s\n", metal_device_name(), width, height,
-           mode.c_str(), metal_has_int8_matmul() ? "INT8 tensor matmul" : "SIMD-group matmul");
+    const char* device = metal_device_name();
+    const bool m5_max_generation = mode == "generate" && std::strcmp(device, "Apple M5 Max") == 0;
+    if (m5_max_generation && !vae_stages_requested && metal_has_bf16_graph())
+        mps_up_mask = 0x1f;
+    if (wide_down.value_or(m5_max_generation)) {
+        const bool enabled = metal_enable_wide_down();
+        if (!enabled && wide_down.has_value()) {
+            fprintf(stderr, "--dit-wide-down requires the Metal 4 INT8 tensor pipeline and 32 KiB threadgroup memory.\n");
+            return 1;
+        }
+    }
+    printf("[NATIVE] Metal device: %s | %dx%d mode=%s | W8A8=%s | wide down=%s | VAE MPS stage mask=0x%02x\n",
+           device, width, height, mode.c_str(), metal_has_int8_matmul() ? "INT8 tensor matmul" : "SIMD-group matmul",
+           metal_uses_wide_down() ? "on" : "off", mps_up_mask);
 #else
     constexpr bool warmup = true;
     hipDeviceProp_t prop{};
