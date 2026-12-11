@@ -32,6 +32,11 @@ void launch_adaln_convrot256_quant_i8(const uint16_t* x, const float* w, int8_t*
                                       float eps, hipStream_t) {
     quantize(x, w, nullptr, q, scales, nullptr, m, 4096, AdaLN, 0, eps);
 }
+#ifdef QWEN_METAL_ATTENTION_BENCH
+void metal_quantize_head_major(const uint16_t* x, int8_t* q, float* scales, int rows, int channels) {
+    quantize(x, nullptr, nullptr, q, scales, nullptr, rows, channels, HeadMajorBF16, 0, 0);
+}
+#endif
 void launch_convrot256_quant_i8_bf16(const uint16_t* x, int8_t* q, float* scales, int m, int k, hipStream_t) {
     quantize(x, nullptr, nullptr, q, scales, nullptr, m, k, BF16, 0, 0);
 }

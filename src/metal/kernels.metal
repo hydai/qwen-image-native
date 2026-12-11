@@ -63,13 +63,18 @@ kernel void quantize(device const void* input BUF(0), device const float* weight
                      device float* scales BUF(4), device ushort* smoothed BUF(5), constant int& K BUF(6),
                      constant int& kind BUF(7), constant int& group_size BUF(8), constant float& eps BUF(9),
                      constant int& smooth_input BUF(10), constant int& save_smoothed BUF(11),
-                     uint row GROUP, uint tid LANE) {
+                     uint row GROUP, uint tid LANE, uint grid_rows [[threadgroups_per_grid]]) {
     threadgroup float tile[256], sums[8];
     float values[48]; // max K = 12288
     float sum = 0.f;
     for (int k = tid; k < K; k += 256) {
         uint base = row * K;
         float v;
+#ifdef QWEN_METAL_ATTENTION_BENCH
+        if (kind == HeadMajorBF16)
+            v = unpack(((device const ushort*)input)[((k / 128) * grid_rows + row) * 128 + k % 128]);
+        else
+#endif
         if (kind == BF16 || kind == AdaLN)
             v = unpack(((device const ushort*)input)[base + k]);
         else {

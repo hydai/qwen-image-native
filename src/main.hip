@@ -130,6 +130,20 @@ static int run(int argc, char** argv) {
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
+#ifdef QWEN_METAL_ATTENTION_BENCH
+        if (a == "--attention-experiment") {
+            if (++i == argc || !select_attention_experiment(argv[i])) {
+                fprintf(stderr, "Unknown or missing attention experiment.\n");
+                return 1;
+            }
+            continue;
+        }
+#else
+        if (a == "--attention-experiment") {
+            fprintf(stderr, "Build the bench_dit_attention target for --attention-experiment.\n");
+            return 1;
+        }
+#endif
         if (a == "--mode" && i + 1 < argc) mode = argv[++i];
 #ifdef QWEN_METAL
         else if (a == "--dit-wide-down") {
@@ -196,6 +210,13 @@ static int run(int argc, char** argv) {
         }
     }
 
+#ifdef QWEN_METAL_ATTENTION_BENCH
+    if (mode != "generate" || i4_mask || fa_i4_mode || warmup_requested ||
+        dit_profile != MetalDiTProfile::Off || int64_t(width) * height < 32 * 256) {
+        fprintf(stderr, "The attention benchmark requires unprofiled, unwarmed W8A8 generation with at least 32 image tokens.\n");
+        return 1;
+    }
+#endif
     if (width <= 0 || height <= 0 || width % 16 || height % 16) {
         fprintf(stderr, "Expected positive image dimensions divisible by 16 within the supported index range.\n");
         return 1;
@@ -253,6 +274,12 @@ static int run(int argc, char** argv) {
         steps = (int)sigmas.size() - 1;
     }
     auto noise_h = read_bin<float>(ref_dir + "/noise.bin");
+#ifdef QWEN_METAL_ATTENTION_BENCH
+    if (!strcmp(attention_experiment_name(), "replay") && steps < 2) {
+        fprintf(stderr, "Attention replay samples the second denoising step. Use at least two steps.\n");
+        return 1;
+    }
+#endif
     printf("[NATIVE] Loaded tok_ids=%zu sigmas=%zu (steps=%d) noise=%zu\n", tok_ids.size(), sigmas.size(), steps, noise_h.size());
 
     if (tok_ids.empty() || tok_ids.size() > 512 || sigmas.size() < 2 || steps < 1 ||
@@ -502,6 +529,9 @@ static int run(int argc, char** argv) {
 #ifdef QWEN_METAL
                         "  \"backend\": \"metal\",\n"
                         "  \"warmup\": %s,\n"
+#ifdef QWEN_METAL_ATTENTION_BENCH
+                        "  \"attention_experiment\": \"%s\",\n"
+#endif
                         "  \"dit_wide_down\": %s,\n"
                         "  \"dit_profile\": \"%s\",\n"
                         "  \"vae_mps_up_mask\": %u,\n"
@@ -516,7 +546,11 @@ static int run(int argc, char** argv) {
                     dit_total_ms / 1000.0f, vae_ms,
                     (te_ms + dit_total_ms + vae_ms) / 1000.0f,
 #ifdef QWEN_METAL
-                    warmup ? "true" : "false", metal_uses_wide_down() ? "true" : "false",
+                    warmup ? "true" : "false",
+#ifdef QWEN_METAL_ATTENTION_BENCH
+                    attention_experiment_name(),
+#endif
+                    metal_uses_wide_down() ? "true" : "false",
                     dit_profile == MetalDiTProfile::Operators ? "ops" :
                     dit_profile == MetalDiTProfile::Batches ? "batches" : "off", mps_up_mask,
 #else

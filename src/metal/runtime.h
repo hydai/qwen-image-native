@@ -43,7 +43,14 @@ private:
 };
 
 bool metal_try_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out,
-                    int sq, int sk, int heads);
+                    int sq, int sk, int heads, bool head_major_output = false);
+#ifdef QWEN_METAL_ATTENTION_BENCH
+void metal_quantize_head_major(const uint16_t* x, int8_t* q, float* scales, int rows, int channels);
+bool select_attention_experiment(const char* name);
+const char* attention_experiment_name();
+bool run_attention_experiment(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out,
+                              int8_t* quant, float* scales, int rows, int keys, int heads, int block, int step);
+#endif
 size_t metal_allocated_bytes();
 
 struct GpuTimer {

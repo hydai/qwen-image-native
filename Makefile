@@ -19,6 +19,12 @@ $(BUILD)/qwen_image_native: src/main.hip $(wildcard src/qwen_*.hip) src/safetens
 $(BUILD)/metal_test_%: tools/test_%.hip $(METAL_DEPS) src/safetensors.h | $(BUILD)
 	$(CXX) $(METAL_FLAGS) -x objective-c++ $< $(METAL_HOST) $(METAL_LIBS) -o $@
 
+$(BUILD)/bench_dit_attention.metal: $(METAL_SOURCE) tools/bench_dit_attention.metal
+	(echo '#define QWEN_METAL_ATTENTION_BENCH 1'; cat $^) > $@
+
+$(BUILD)/bench_dit_attention: src/main.hip $(wildcard src/qwen_*.hip) src/safetensors.h src/png_writer.h $(METAL_DEPS) $(BUILD)/bench_dit_attention.metal tools/bench_dit_attention.mm
+	$(CXX) $(METAL_FLAGS) -DQWEN_METAL_ATTENTION_BENCH -x objective-c++ src/main.hip $(METAL_HOST) tools/bench_dit_attention.mm $(subst $(METAL_SOURCE),$(BUILD)/bench_dit_attention.metal,$(METAL_LIBS)) -o $@
+
 .PHONY: test-metal
 test-metal: $(BUILD)/metal_test_i4_kernels $(BUILD)/metal_test_fa_i4 $(BUILD)/metal_test_inference
 	$(BUILD)/metal_test_i4_kernels

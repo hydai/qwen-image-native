@@ -243,15 +243,19 @@ void end_encoding(id<MTLComputeCommandEncoder> enc, const char* name) {
 } // namespace metal
 
 bool metal_try_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out,
-                    int sq, int sk, int heads) {
+                    int sq, int sk, int heads, bool head_major_output) {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
     if (@available(macOS 15.0, *)) {
         @autoreleasepool {
             auto& c = ctx();
             if (![c.device supportsFamily:MTLGPUFamilyApple9])
                 return false;
-            static MPSGraph* graph;
-            static MPSGraphTensor *qt, *kt, *vt, *ot;
+            struct Graph {
+                MPSGraph* graph;
+                MPSGraphTensor *qt, *kt, *vt, *ot;
+            };
+            static Graph cache[2]{};
+            auto& [graph, qt, kt, vt, ot] = cache[head_major_output];
             MPSShape* qs = @[@1, @(heads), @(sq), @128];
             MPSShape* ks = @[@1, @(heads), @(sk), @128];
             auto data = [&](const uint16_t* ptr, MPSShape* shape) -> MPSGraphTensorData* {
@@ -262,7 +266,7 @@ bool metal_try_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, uin
                 return [[MPSGraphTensorData alloc] initWithMTLBuffer:it->second shape:shape dataType:MPSDataTypeBFloat16];
             };
             auto q_data = data(q, qs), k_data = data(k, ks), v_data = data(v, ks);
-            auto out_data = data(out, @[@1, @(sq), @(heads), @128]);
+            auto out_data = data(out, head_major_output ? qs : @[@1, @(sq), @(heads), @128]);
             if (!q_data || !k_data || !v_data || !out_data)
                 return false;
             if (![qt.shape isEqual:qs] || ![kt.shape isEqual:ks]) {
@@ -273,7 +277,7 @@ bool metal_try_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, uin
                 vt = [graph placeholderWithShape:ks dataType:MPSDataTypeBFloat16 name:nil];
                 auto attn = [graph scaledDotProductAttentionWithQueryTensor:qt keyTensor:kt valueTensor:vt
                                                                       scale:1.f / std::sqrt(128.f) name:nil];
-                ot = [graph transposeTensor:attn dimension:1 withDimension:2 name:nil];
+                ot = head_major_output ? attn : [graph transposeTensor:attn dimension:1 withDimension:2 name:nil];
             }
             // MPSGraph can commit and continue encoding. Keep the wrapper in
             // the context so subsequent shaders and waits use its current buffer.
@@ -282,7 +286,7 @@ bool metal_try_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, uin
                         targetOperations:nil
                        resultsDictionary:@{ot: out_data}
                      executionDescriptor:nil];
-            c.finish_dispatch("attention_sdpa");
+            c.finish_dispatch(head_major_output ? "attention_sdpa_head_major" : "attention_sdpa");
             return true;
         }
     }

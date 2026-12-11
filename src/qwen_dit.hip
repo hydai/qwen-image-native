@@ -103,6 +103,9 @@ struct QwenImage21DiT {
     // Prefix KV cache across 32 blocks: [32][S_prefix, 4096]
     uint16_t* d_pfx_k_cache = nullptr;
     uint16_t* d_pfx_v_cache = nullptr;
+#ifdef QWEN_METAL_ATTENTION_BENCH
+    int attention_bench_step = 0;
+#endif
     bool prefix_cached = false;
 
     void free_all() {
@@ -447,11 +450,18 @@ struct QwenImage21DiT {
 
         // 1b. QK RMSNorm + 3D RoPE + FlashAttention-2 (BF16 or Native RDNA 3.5 INT4!)
         launch_rms_rope_qk_dit(d_q, k_dst, B.d_norm_q, B.d_norm_k, rcos, rsin, M, HEADS, EPS, kv_stride, kv_off, st);
+#ifdef QWEN_METAL_ATTENTION_BENCH
+        if (!is_prefix && i == 0) ++attention_bench_step;
+        const bool attention_quantized = !is_prefix && run_attention_experiment(d_q, k_dst, v_dst, d_attn_o,
+            d_x_q8, d_x_sc, M, Sk, HEADS, i, attention_bench_step);
+#else
+        constexpr bool attention_quantized = false;
+#endif
         if (!is_prefix && fa_i4_mode > 0) {
             launch_fa_dit_i4(d_q, k_dst, v_dst, d_attn_o,
                              d_fa_q4, d_fa_qsc, d_fa_k4, d_fa_ksc, d_fa_v4, d_fa_vsc,
                              d_fa_kpartial, d_fa_kmean, M, Sk, HEADS, fa_i4_mode, st);
-        } else {
+        } else if (!attention_quantized) {
             launch_fa_dit_bf16(d_q, k_dst, v_dst, d_attn_o, M, Sk, HEADS, HEAD_DIM, is_prefix, is_prefix ? 0 : fa_variant, true, st);
         }
 
@@ -464,7 +474,8 @@ struct QwenImage21DiT {
             launch_gemm_i4_gate_resid(d_x_q4, d_x_gsc, P.d_w_pk, P.d_w_sc, P.d_lora_up ? d_t_lora : nullptr, P.d_lora_dn,
                                       d_act, g1, M, DIM, DIM, i4_group_size, st);
         } else {
-            launch_convrot256_quant_i8_bf16(d_attn_o, d_x_q8, d_x_sc, M, DIM, st);
+            if (!attention_quantized)
+                launch_convrot256_quant_i8_bf16(d_attn_o, d_x_q8, d_x_sc, M, DIM, st);
             launch_gemm_i8_gate_resid(d_x_q8, d_x_sc, B.d_w_out, B.d_s_out, d_act, g1, M, DIM, DIM, st);
         }
 
