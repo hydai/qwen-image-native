@@ -6,6 +6,7 @@
 #include "qwen_dit.hip"
 #include "qwen_vae.hip"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,8 +16,11 @@
 #include <unistd.h>
 #include <algorithm>
 #include <filesystem>
+#include <optional>
 #ifdef QWEN_METAL
 #include <sys/resource.h>
+#include <mach/mach.h>
+#include <set>
 #endif
 
 #ifdef QWEN_METAL
@@ -98,7 +102,13 @@ struct MemTracker {
     }
 };
 
-static int run(int argc, char** argv) {
+struct Models {
+    std::optional<Qwen3VLTextEncoder> te;
+    std::optional<QwenImage21DiT> dit;
+    std::optional<QwenImage21VAE> vae;
+};
+
+struct RunOptions {
     std::string mode = "verify";
 #ifdef QWEN_METAL
     std::string ref_dir = "ref_dump";
@@ -118,13 +128,126 @@ static int run(int argc, char** argv) {
     std::string json_out = "";
     int width = 1824;
     int height = 1216;
-    int steps = 25;
+    int max_steps = 25;
     int fa_variant = 0;
     int fa_i4_mode = 0;
+    bool profile_vae = false;
+    unsigned mps_up_mask = 0;
+#ifdef QWEN_METAL
+    MetalVAEAttention mid_attention = MetalVAEAttention::Native;
+    std::string mid_name = "native";
+    bool mlp_row_quant = false;
+#ifdef QWEN_METAL_ANE_BENCH
+    bool ane_apply = false;
+#endif
+    bool warmup_requested = false;
+    MetalDiTProfile dit_profile = MetalDiTProfile::Off;
+#endif
 
+    std::vector<int> i4_skip_blocks;
+    int run(int argc, char** argv);
+    int run_image(Models& models, bool retain, bool warmup) const;
+};
+
+int RunOptions::run(int argc, char** argv) {
+#ifdef QWEN_METAL
+    auto image_start = std::chrono::steady_clock::now();
+    std::vector<std::pair<std::string, std::string>> next_images;
+    bool unload = false;
+#endif
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
+#ifdef QWEN_METAL_ANE_BENCH
+        if (a == "--ane-experiment") {
+            std::string value = ++i < argc ? argv[i] : "";
+            if (value != "replay" && value != "apply")
+                throw std::runtime_error("Expected --ane-experiment replay or apply");
+            ane_apply = value == "apply";
+            continue;
+        }
+#else
+        if (a == "--ane-experiment") throw std::runtime_error("--ane-experiment requires bench_ane_block");
+#endif
+        if (a == "--mlp-experiment") {
+#ifdef QWEN_METAL_MLP_BENCH
+            if (++i < argc && select_mlp_experiment(argv[i])) continue;
+            fprintf(stderr, "Expected --mlp-experiment replay, base, row, row512, row1024, stripe, compact or fused.\n");
+#else
+            fprintf(stderr, "--mlp-experiment requires the Metal bench_dit_mlp target.\n");
+#endif
+            return 1;
+        }
+#ifdef QWEN_METAL_ATTENTION_BENCH
+        if (a == "--attention-experiment") {
+            if (++i == argc || !select_attention_experiment(argv[i])) {
+                fprintf(stderr, "Unknown or missing attention experiment.\n");
+                return 1;
+            }
+            continue;
+        }
+#else
+        if (a == "--attention-experiment") {
+            fprintf(stderr, "Build the bench_dit_attention target for --attention-experiment.\n");
+            return 1;
+        }
+#endif
         if (a == "--mode" && i + 1 < argc) mode = argv[++i];
+#ifdef QWEN_METAL
+        else if (a == "--next-image") {
+            if (i + 2 >= argc) {
+                fprintf(stderr, "--next-image requires an input directory and output PNG.\n");
+                return 1;
+            }
+            next_images.emplace_back(argv[i + 1], argv[i + 2]);
+            i += 2;
+        } else if (a == "--unload-between-images") {
+            unload = true;
+        } else if (a == "--vae-mid-attention") {
+            mid_name = i + 1 < argc ? argv[++i] : "";
+            if (!metal_select_vae_attention(mid_name, mid_attention)) return 1;
+        } else if (a == "--dit-mlp-row-quant") {
+            if (!metal_has_mlp_row_quant()) {
+                fprintf(stderr, "--dit-mlp-row-quant requires the 512-thread Metal quantization pipeline.\n");
+                return 1;
+            }
+            mlp_row_quant = true;
+        } else if (a == "--dit-wide-down") {
+            if (!metal_enable_wide_down()) {
+                fprintf(stderr, "--dit-wide-down requires the Metal 4 INT8 tensor pipeline and 32 KiB threadgroup memory.\n");
+                return 1;
+            }
+        } else if (a == "--profile-dit") {
+            std::string kind = i + 1 < argc ? argv[++i] : "";
+            if (kind == "ops") dit_profile = MetalDiTProfile::Operators;
+            else if (kind == "batches") dit_profile = MetalDiTProfile::Batches;
+            else {
+                fprintf(stderr, "Expected --profile-dit ops or batches.\n");
+                return 1;
+            }
+        } else if (a == "--warmup") warmup_requested = true;
+        else if (a == "--vae-mps-stage") {
+            std::string stage = i + 1 < argc ? argv[++i] : "";
+            if (stage == "all") mps_up_mask = 0x1f;
+            else if (stage.size() == 3 && stage.substr(0, 2) == "up" && stage[2] >= '0' && stage[2] <= '4')
+                mps_up_mask = 1u << (stage[2] - '0');
+            else {
+                fprintf(stderr, "Expected --vae-mps-stage up0..up4 or all.\n");
+                return 1;
+            }
+            if (!metal_has_bf16_graph()) {
+                fprintf(stderr, "MPSGraph BF16 VAE requires Apple GPU family 9 or later and macOS 15 or later.\n");
+                return 1;
+            }
+        }
+#else
+        else if (a == "--vae-mid-attention" || a == "--vae-mps-stage" || a == "--profile-dit" ||
+                 a == "--dit-wide-down" || a == "--dit-mlp-row-quant" || a == "--next-image" ||
+                 a == "--unload-between-images") {
+            fprintf(stderr, "%s requires the Metal backend.\n", a.c_str());
+            return 1;
+        }
+#endif
+        else if (a == "--profile-vae") profile_vae = true;
         else if (a == "--ref-dir" && i + 1 < argc) ref_dir = argv[++i];
         else if (a == "--out-dir" && i + 1 < argc) out_dir = argv[++i];
         else if (a == "--dit-path" && i + 1 < argc) dit_path = argv[++i];
@@ -138,11 +261,10 @@ static int run(int argc, char** argv) {
         else if (a == "--json-out" && i + 1 < argc) json_out = argv[++i];
         else if (a == "--width" && i + 1 < argc) width = atoi(argv[++i]);
         else if (a == "--height" && i + 1 < argc) height = atoi(argv[++i]);
-        else if (a == "--steps" && i + 1 < argc) steps = atoi(argv[++i]);
+        else if (a == "--steps" && i + 1 < argc) max_steps = atoi(argv[++i]);
         else if (a == "--fa-variant" && i + 1 < argc) fa_variant = atoi(argv[++i]);
         else if (a == "--fa-i4" && i + 1 < argc) fa_i4_mode = atoi(argv[++i]);
     }
-    std::vector<int> i4_skip_blocks;
     if (!i4_skip_csv.empty()) {
         size_t pos = 0;
         while (pos < i4_skip_csv.size()) {
@@ -154,11 +276,34 @@ static int run(int argc, char** argv) {
         }
     }
 
+#ifdef QWEN_METAL_ATTENTION_BENCH
+    if (mode != "generate" || i4_mask || fa_i4_mode || warmup_requested ||
+        dit_profile != MetalDiTProfile::Off || int64_t(width) * height < 32 * 256) {
+        fprintf(stderr, "The attention benchmark requires unprofiled, unwarmed W8A8 generation with at least 32 image tokens.\n");
+        return 1;
+    }
+#endif
+#ifdef QWEN_METAL_MLP_BENCH
+    if (mlp_row_quant) {
+        fprintf(stderr, "Select --mlp-experiment row512 in bench_dit_mlp.\n");
+        return 1;
+    }
+    if (mode != "generate" || i4_mask || fa_i4_mode || warmup_requested ||
+        dit_profile != MetalDiTProfile::Off || (mlp_replaying() && max_steps < 2) || !metal_has_int8_matmul()) {
+        fprintf(stderr, "The MLP experiment requires unwarmed W8A8 generation on the Metal 4 tensor pipeline. Replay needs two steps.\n");
+        return 1;
+    }
+#endif
     if (width <= 0 || height <= 0 || width % 16 || height % 16) {
         fprintf(stderr, "Expected positive image dimensions divisible by 16 within the supported index range.\n");
         return 1;
     }
 #ifdef QWEN_METAL
+    if (dit_profile != MetalDiTProfile::Off && mode != "generate") {
+        fprintf(stderr, "--profile-dit requires --mode generate.\n");
+        return 1;
+    }
+    const bool warmup = mode != "generate" || warmup_requested;
     if (int64_t(width) * height > INT32_MAX / 288) {
         fprintf(stderr, "Image dimensions exceed the Metal VAE index range.\n");
         return 1;
@@ -172,13 +317,66 @@ static int run(int argc, char** argv) {
         fprintf(stderr, "PMC profiling and --fa-variant are specific to the RDNA backend.\n");
         return 1;
     }
-    printf("[NATIVE] Metal device: %s | %dx%d mode=%s\n", metal_device_name(), width, height, mode.c_str());
+    printf("[NATIVE] Metal device: %s | %dx%d mode=%s | W8A8=%s\n", metal_device_name(), width, height,
+           mode.c_str(), metal_has_int8_matmul() ? "INT8 tensor matmul" : "SIMD-group matmul");
 #else
+    constexpr bool warmup = true;
     hipDeviceProp_t prop{};
     HIP_CHECK(hipGetDeviceProperties(&prop, 0));
     printf("[NATIVE] Device: %s | arch=%s | WGP(nsm)=%d | width=%d height=%d mode=%s fa_var=%d fa_i4=%d\n",
            prop.name, prop.gcnArchName, prop.multiProcessorCount, width, height, mode.c_str(), fa_variant, fa_i4_mode);
 #endif
+    Models models;
+#ifdef QWEN_METAL
+    if (unload && next_images.empty()) {
+        fprintf(stderr, "--unload-between-images requires --next-image.\n");
+        return 1;
+    }
+    if (!next_images.empty()) {
+        if (mode != "generate") {
+            fprintf(stderr, "--next-image requires --mode generate.\n");
+            return 1;
+        }
+        next_images.insert(next_images.begin(), {ref_dir, out_png});
+        std::set<std::filesystem::path> outputs;
+        auto output_path = [](const std::string& p) {
+            return std::filesystem::weakly_canonical(std::filesystem::absolute(p));
+        };
+        if (!json_out.empty()) outputs.insert(output_path(json_out));
+        for (const auto& job : next_images) {
+            if (!job.second.empty() && !outputs.insert(output_path(job.second)).second) {
+                fprintf(stderr, "Duplicate image output: %s\n", job.second.c_str());
+                return 1;
+            }
+        }
+        for (size_t i = 0; i < next_images.size(); ++i) {
+            ref_dir = next_images[i].first;
+            out_png = next_images[i].second;
+            if (i) json_out.clear();
+            @autoreleasepool {
+                if (int status = run_image(models, !unload, warmup)) return status;
+            }
+            mach_task_basic_info_data_t info{};
+            mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+            auto end = std::chrono::steady_clock::now();
+            printf("[IMAGE] %zu/%zu wall=%.3f s | Metal=%.3f GiB",
+                   i + 1, next_images.size(), std::chrono::duration<double>(end - image_start).count(),
+                   metal_allocated_bytes() / 1073741824.0);
+            if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) == KERN_SUCCESS)
+                printf(" | current RSS=%.3f GiB", info.resident_size / 1073741824.0);
+            putchar('\n');
+            image_start = end;
+        }
+        return 0;
+    }
+#endif
+    return run_image(models, false, warmup);
+}
+
+int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
+    using Clock = std::chrono::steady_clock;
+    Clock::duration setup{};
+    int steps = max_steps;
     MemTracker mem;
     mem.log("startup");
 
@@ -204,8 +402,19 @@ static int run(int argc, char** argv) {
         steps = (int)sigmas.size() - 1;
     }
     auto noise_h = read_bin<float>(ref_dir + "/noise.bin");
+#ifdef QWEN_METAL_ATTENTION_BENCH
+    if (!strcmp(attention_experiment_name(), "replay") && steps < 2) {
+        fprintf(stderr, "Attention replay samples the second denoising step. Use at least two steps.\n");
+        return 1;
+    }
+#endif
     printf("[NATIVE] Loaded tok_ids=%zu sigmas=%zu (steps=%d) noise=%zu\n", tok_ids.size(), sigmas.size(), steps, noise_h.size());
 
+#ifdef QWEN_METAL_ANE_BENCH
+    if (mode != "generate" || (!ane_apply && steps < 2) || warmup || i4_mask || fa_i4_mode ||
+        dit_profile != MetalDiTProfile::Off || !metal_has_int8_matmul() || !getenv("QWEN_ANE_MODELS"))
+        throw std::runtime_error("Set QWEN_ANE_MODELS and use unwarmed W8A8 Metal tensor generation with BF16 attention. Replay requires two steps.");
+#endif
     if (tok_ids.empty() || tok_ids.size() > 512 || sigmas.size() < 2 || steps < 1 ||
         noise_h.size() != lat_elems || (mode == "trace" && sigmas.size() < 4)) {
         fprintf(stderr, "Invalid prompt length, sigma schedule, or latent size for %dx%d.\n", width, height);
@@ -223,12 +432,15 @@ static int run(int argc, char** argv) {
     std::vector<float> te_out_h;
     int S_keep = 62;
     if (mode != "pmc") {
-        Qwen3VLTextEncoder te;
-        te.load(te_path, 512);
+        auto start = Clock::now();
+        if (!models.te) models.te.emplace().load(te_path, 512);
+        setup += Clock::now() - start;
+        auto& te = *models.te;
         mem.log("after_te_load");
-        // Warmup
-        (void)te.encode(tok_ids, st);
-        HIP_CHECK(hipDeviceSynchronize());
+        if (warmup) {
+            (void)te.encode(tok_ids, st);
+            HIP_CHECK(hipDeviceSynchronize());
+        }
         if (mode == "trace") usleep(1000000);
 
         timer.start(st);
@@ -242,8 +454,10 @@ static int run(int argc, char** argv) {
         if (mode == "verify") {
             write_bin(out_dir + "/native_te_out.bin", te_out_h.data(), te_out_h.size());
         }
-        te.free_all();
-        mem.log("after_te_free");
+        if (!retain) {
+            models.te.reset();
+            mem.log("after_te_free");
+        }
         if (mode == "te") return 0;
     }
 
@@ -255,11 +469,22 @@ static int run(int argc, char** argv) {
     float dit_total_ms = 0.0f;
     std::vector<float> final_lat_h(lat_elems);
     {
-        QwenImage21DiT dit;
-        dit.fa_variant = fa_variant;
-        dit.fa_i4_mode = fa_i4_mode;
-        dit.load(dit_path, i4_path, i4_mask, i4_skip_blocks);
-        dit.prepare_geometry(height, width, S_keep);
+        auto start = Clock::now();
+        if (!models.dit) {
+            auto& dit = models.dit.emplace();
+#ifdef QWEN_METAL
+            dit.mlp_row_quant = mlp_row_quant;
+#ifdef QWEN_METAL_ANE_BENCH
+            dit.ane_apply = ane_apply;
+#endif
+#endif
+            dit.fa_variant = fa_variant;
+            dit.fa_i4_mode = fa_i4_mode;
+            dit.load(dit_path, i4_path, i4_mask, i4_skip_blocks);
+        }
+        auto& dit = *models.dit;
+        dit.prepare_geometry(height, width, S_keep, retain);
+        setup += Clock::now() - start;
         mem.log("after_dit_load");
 
         float *d_te_out = nullptr, *d_lat = nullptr, *d_v = nullptr;
@@ -332,13 +557,12 @@ static int run(int argc, char** argv) {
             HIP_CHECK(hipMemcpy(d_te_out, te_out_h.data(), te_out_h.size() * sizeof(float), hipMemcpyHostToDevice));
             HIP_CHECK(hipMemcpy(d_lat, noise_h.data(), lat_elems * sizeof(float), hipMemcpyHostToDevice));
 
-            // Warmup 1 step so hip runtime/clocks are settled
-            dit.forward_step(d_lat, sigmas[0], d_te_out, d_v, st);
-            HIP_CHECK(hipDeviceSynchronize());
-
-            // Reset prefix cache & latent for clean timed run
-            dit.prefix_cached = false;
-            HIP_CHECK(hipMemcpy(d_lat, noise_h.data(), lat_elems * sizeof(float), hipMemcpyHostToDevice));
+            if (warmup) {
+                dit.forward_step(d_lat, sigmas[0], d_te_out, d_v, st);
+                HIP_CHECK(hipDeviceSynchronize());
+                dit.prefix_cached = false;
+                HIP_CHECK(hipMemcpy(d_lat, noise_h.data(), lat_elems * sizeof(float), hipMemcpyHostToDevice));
+            }
             if (mode == "trace") usleep(1000000);
 
             int run_steps = (mode == "trace") ? 3 : steps;
@@ -348,9 +572,16 @@ static int run(int argc, char** argv) {
                 float sigma = sigmas[s];
                 float sigma_next = (s + 1 < (int)sigmas.size()) ? sigmas[s + 1] : 0.0f;
                 timer.start(st);
+#ifdef QWEN_METAL
+                bool profile_step = dit_profile != MetalDiTProfile::Off && s == std::min(1, run_steps - 1);
+                if (profile_step) metal_begin_dit_profile(dit_profile);
+#endif
                 dit.forward_step(d_lat, sigma, d_te_out, d_v, st);
                 launch_euler_step(d_lat, d_v, sigma_next - sigma, (int)lat_elems, st);
                 float ms = timer.stop_ms(st);
+#ifdef QWEN_METAL
+                if (profile_step) metal_end_dit_profile();
+#endif
                 dit_step_ms.push_back(ms);
                 if (s == 0) dit_step0_ms = ms;
             }
@@ -366,18 +597,29 @@ static int run(int argc, char** argv) {
 
         mem.log("after_dit_run");
         hipFree(d_te_out); hipFree(d_lat); hipFree(d_v);
-        dit.free_all();
+        if (!retain) {
+            models.dit.reset();
+            mem.log("after_dit_free");
+        }
     }
-    mem.log("after_dit_free");
 
     // =========================================================================
     // 3. VAE Decoder (WanVAE 64-ch RGBA BF16 NHWC)
     // =========================================================================
     float vae_ms = 0.0f;
     {
-        QwenImage21VAE vae;
-        vae.load(vae_path);
-        vae.prepare_buffers(height, width);
+        auto start = Clock::now();
+        if (!models.vae) {
+#ifdef QWEN_METAL
+            models.vae.emplace(mid_attention);
+#else
+            models.vae.emplace();
+#endif
+            models.vae->load(vae_path, mps_up_mask);
+            models.vae->prepare_buffers(height, width);
+        }
+        setup += Clock::now() - start;
+        auto& vae = *models.vae;
         mem.log("after_vae_load");
 
         float* d_lat = nullptr;
@@ -392,13 +634,14 @@ static int run(int argc, char** argv) {
             need_unscale = true;
         }
 
-        // Warmup
-        vae.decode(d_lat, height, width, need_unscale, st);
-        HIP_CHECK(hipDeviceSynchronize());
+        if (warmup) {
+            vae.decode(d_lat, height, width, need_unscale, st);
+            HIP_CHECK(hipDeviceSynchronize());
+        }
         if (mode == "trace") usleep(1000000);
 
         timer.start(st);
-        vae.decode(d_lat, height, width, need_unscale, st);
+        vae.decode(d_lat, height, width, need_unscale, st, profile_vae);
         vae_ms = timer.stop_ms(st);
         printf("[TIME] Native VAE decode (%dx%d): %.2f ms\n", width, height, vae_ms);
 
@@ -419,9 +662,13 @@ static int run(int argc, char** argv) {
         }
         mem.log("after_vae_run");
         hipFree(d_lat);
-        vae.free_all();
+        if (!retain) {
+            models.vae.reset();
+            mem.log("after_vae_free");
+        }
     }
-    mem.log("after_vae_free");
+
+    printf("[TIME] Model load and buffer preparation: %.4f s\n", std::chrono::duration<double>(setup).count());
 
     if (!json_out.empty()) {
         std::vector<float> rest;
@@ -444,6 +691,18 @@ static int run(int argc, char** argv) {
                         "  \"e2e_compute_s\": %.4f,\n"
 #ifdef QWEN_METAL
                         "  \"backend\": \"metal\",\n"
+                        "  \"warmup\": %s,\n"
+#ifdef QWEN_METAL_ATTENTION_BENCH
+                        "  \"attention_experiment\": \"%s\",\n"
+#endif
+#ifdef QWEN_METAL_MLP_BENCH
+                        "  \"mlp_experiment\": \"%s\",\n"
+#endif
+                        "  \"dit_mlp_row_quant\": %s,\n"
+                        "  \"dit_wide_down\": %s,\n"
+                        "  \"dit_profile\": \"%s\",\n"
+                        "  \"vae_mid_attention\": \"%s\",\n"
+                        "  \"vae_mps_up_mask\": %u,\n"
                         "  \"peak_metal_gb\": %.3f,\n"
 #else
                         "  \"peak_gtt_gb\": %.3f,\n"
@@ -454,7 +713,19 @@ static int run(int argc, char** argv) {
                     width, height, fa_variant, fa_i4_mode, i4_mask, te_ms, dit_step0_ms, med_ms,
                     dit_total_ms / 1000.0f, vae_ms,
                     (te_ms + dit_total_ms + vae_ms) / 1000.0f,
-#ifndef QWEN_METAL
+#ifdef QWEN_METAL
+                    warmup ? "true" : "false",
+#ifdef QWEN_METAL_ATTENTION_BENCH
+                    attention_experiment_name(),
+#endif
+#ifdef QWEN_METAL_MLP_BENCH
+                    mlp_experiment_name(),
+#endif
+                    mlp_row_quant ? "true" : "false",
+                    metal_uses_wide_down() ? "true" : "false",
+                    dit_profile == MetalDiTProfile::Operators ? "ops" :
+                    dit_profile == MetalDiTProfile::Batches ? "batches" : "off", mid_name.c_str(), mps_up_mask,
+#else
                     mem.peak_gtt_gb,
 #endif
                     mem.peak_vram_gb, mem.peak_rss_gb);
@@ -466,7 +737,7 @@ static int run(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     try {
-        return run(argc, argv);
+        return RunOptions{}.run(argc, argv);
     } catch (const std::exception& error) {
         fprintf(stderr, "[ERROR] %s\n", error.what());
         return 1;

@@ -160,8 +160,8 @@ struct Qwen3VLTextEncoder {
     }
 
     void free_all() {
-        if (d_emb_w) hipFree(d_emb_w);
-        if (d_emb_s) hipFree(d_emb_s);
+        auto release = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
+        release(d_emb_w); release(d_emb_s);
         for (auto& L : layers) {
             hipFree(L.d_in_norm); hipFree(L.d_post_norm);
             hipFree(L.d_q_norm);  hipFree(L.d_k_norm);
@@ -171,9 +171,12 @@ struct Qwen3VLTextEncoder {
             hipFree(L.d_w_down);  hipFree(L.d_s_down);
         }
         layers.clear();
-        hipFree(d_tok_ids); hipFree(d_x); hipFree(d_x_q8); hipFree(d_x_sc);
-        hipFree(d_qkv); hipFree(d_q); hipFree(d_k); hipFree(d_v);
-        hipFree(d_attn_o); hipFree(d_gu); hipFree(d_splitk);
-        d_emb_w = nullptr;
+        release(d_tok_ids); release(d_x); release(d_x_q8); release(d_x_sc);
+        release(d_qkv); release(d_q); release(d_k); release(d_v);
+        release(d_attn_o); release(d_gu); release(d_splitk);
     }
+    Qwen3VLTextEncoder() = default;
+    Qwen3VLTextEncoder(const Qwen3VLTextEncoder&) = delete;
+    Qwen3VLTextEncoder& operator=(const Qwen3VLTextEncoder&) = delete;
+    ~Qwen3VLTextEncoder() { free_all(); }
 };

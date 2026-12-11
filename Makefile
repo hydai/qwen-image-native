@@ -5,7 +5,7 @@ ifeq ($(HOST_OS),Darwin)
 METAL_FLAGS = -std=c++17 -O3 -Wall -Wextra -Wno-unused-parameter -fobjc-arc -DQWEN_METAL -Isrc
 METAL_SOURCE = $(BUILD)/qwen_kernels.metal
 METAL_HOST = src/metal/runtime.mm src/metal/launch.mm
-METAL_LIBS = -framework Foundation -framework Metal -lz -Wl,-sectcreate,__TEXT,__qwen_kernels,$(METAL_SOURCE)
+METAL_LIBS = -framework Foundation -framework Metal -framework MetalPerformanceShaders -framework MetalPerformanceShadersGraph -lz -Wl,-sectcreate,__TEXT,__qwen_kernels,$(METAL_SOURCE)
 METAL_DEPS = $(METAL_HOST) $(METAL_SOURCE) src/metal/runtime.h src/common.h src/kernels.h
 
 all: $(BUILD)/qwen_image_native
@@ -16,7 +16,34 @@ $(METAL_SOURCE): src/metal/parameters.h src/metal/kernels.metal | $(BUILD)
 $(BUILD)/qwen_image_native: src/main.hip $(wildcard src/qwen_*.hip) src/safetensors.h src/png_writer.h $(METAL_DEPS) | $(BUILD)
 	$(CXX) $(METAL_FLAGS) -x objective-c++ src/main.hip $(METAL_HOST) $(METAL_LIBS) -o $@
 
+$(BUILD)/qwen_kernels.metallib: $(METAL_SOURCE)
+	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_TENSOR_INT8=1 -fmodules-cache-path=$(BUILD)/metal-modules $< -o $@
+
+$(BUILD)/qwen_image_native_metallib: src/main.hip $(wildcard src/qwen_*.hip) src/safetensors.h src/png_writer.h $(METAL_DEPS) $(BUILD)/qwen_kernels.metallib | $(BUILD)
+	$(CXX) $(METAL_FLAGS) -DQWEN_PRECOMPILED_METAL -x objective-c++ src/main.hip $(METAL_HOST) $(METAL_LIBS) -Wl,-sectcreate,__TEXT,__qwen_metallib,$(BUILD)/qwen_kernels.metallib -o $@
+
 $(BUILD)/metal_test_%: tools/test_%.hip $(METAL_DEPS) src/safetensors.h | $(BUILD)
+	$(CXX) $(METAL_FLAGS) -x objective-c++ $< $(METAL_HOST) $(METAL_LIBS) -o $@
+
+$(BUILD)/bench_dit_attention.metal: $(METAL_SOURCE) tools/bench_dit_attention.metal
+	(echo '#define QWEN_METAL_ATTENTION_BENCH 1'; cat $^) > $@
+
+$(BUILD)/bench_dit_attention: src/main.hip $(wildcard src/qwen_*.hip) src/safetensors.h src/png_writer.h $(METAL_DEPS) $(BUILD)/bench_dit_attention.metal tools/bench_dit_attention.mm
+	$(CXX) $(METAL_FLAGS) -DQWEN_METAL_ATTENTION_BENCH -x objective-c++ src/main.hip $(METAL_HOST) tools/bench_dit_attention.mm $(subst $(METAL_SOURCE),$(BUILD)/bench_dit_attention.metal,$(METAL_LIBS)) -o $@
+
+$(BUILD)/bench_dit_mlp.metal: $(METAL_SOURCE) tools/bench_dit_mlp.metal
+	cat $^ > $@
+
+$(BUILD)/bench_dit_mlp: src/main.hip $(wildcard src/qwen_*.hip) src/safetensors.h src/png_writer.h $(METAL_DEPS) $(BUILD)/bench_dit_mlp.metal tools/bench_dit_mlp.h tools/bench_dit_mlp.mm
+	$(CXX) $(METAL_FLAGS) -Itools -DQWEN_METAL_MLP_BENCH -x objective-c++ src/main.hip $(METAL_HOST) tools/bench_dit_mlp.mm $(subst $(METAL_SOURCE),$(BUILD)/bench_dit_mlp.metal,$(METAL_LIBS)) -o $@
+
+$(BUILD)/bench_ane_block.metal: $(METAL_SOURCE) tools/bench_ane_block.metal
+	cat $^ > $@
+
+$(BUILD)/bench_ane_block: src/main.hip $(wildcard src/qwen_*.hip) src/safetensors.h src/png_writer.h $(METAL_DEPS) $(BUILD)/bench_ane_block.metal tools/bench_ane_block.h tools/bench_ane_block.mm
+	$(CXX) $(METAL_FLAGS) -Itools -DQWEN_METAL_ANE_BENCH -x objective-c++ src/main.hip $(METAL_HOST) tools/bench_ane_block.mm $(subst $(METAL_SOURCE),$(BUILD)/bench_ane_block.metal,$(METAL_LIBS)) -framework CoreML -framework CoreVideo -framework IOSurface -o $@
+
+$(BUILD)/bench_vae_attention: tools/bench_vae_attention.mm src/qwen_vae.hip src/safetensors.h src/png_writer.h $(METAL_DEPS) | $(BUILD)
 	$(CXX) $(METAL_FLAGS) -x objective-c++ $< $(METAL_HOST) $(METAL_LIBS) -o $@
 
 .PHONY: test-metal

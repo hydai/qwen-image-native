@@ -1,9 +1,16 @@
 #import <Foundation/Foundation.h>
+#import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
 #import <mach-o/getsect.h>
 #import <mach-o/ldsyms.h>
 #include "runtime.h"
-#include <map>
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
 #include <cstring>
+#include <map>
+#include <string>
+#include <vector>
 
 namespace {
 [[noreturn]] void fail(NSString* message) {
@@ -14,9 +21,16 @@ struct Context {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     id<MTLCommandQueue> queue;
     id<MTLLibrary> library;
-    id<MTLCommandBuffer> pending;
+    MPSCommandBuffer* pending;
     id<MTLBuffer> unused_argument;
     unsigned count = 0;
+    bool wide_down = false;
+    MetalDiTProfile profile = MetalDiTProfile::Off;
+    id<MTLCommandBuffer> profile_first;
+    const char* profile_label = nullptr;
+    std::map<std::string, std::vector<double>> op_ms;
+    unsigned batches = 0;
+    double previous_end = 0, gap_ms = 0, span_ms = 0;
     std::map<uintptr_t, id<MTLBuffer>> buffers;
     NSMutableDictionary<NSString*, id<MTLComputePipelineState>>* pipelines = [NSMutableDictionary new];
 
@@ -30,22 +44,86 @@ struct Context {
         // flags tell kernels which optional arguments they may access.
         unused_argument = [device newBufferWithLength:16 options:MTLResourceStorageModeShared];
         unsigned long size = 0;
+        auto start = std::chrono::steady_clock::now();
+        bool precompiled = false;
         auto section = getsectiondata(&_mh_execute_header, "__TEXT", "__qwen_kernels", &size);
         NSString* source = [[NSString alloc] initWithBytes:section length:size encoding:NSUTF8StringEncoding];
         NSError* error = nil;
-        library = [device newLibraryWithSource:source options:nil error:&error];
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+        if (@available(macOS 26.4, *)) {
+            if ([device supportsFamily:MTLGPUFamilyMetal4]) {
+#ifdef QWEN_PRECOMPILED_METAL
+                unsigned long bytes = 0;
+                auto binary = getsectiondata(&_mh_execute_header, "__TEXT", "__qwen_metallib", &bytes);
+                if (binary && bytes) {
+                    auto data = dispatch_data_create(binary, bytes, nullptr, ^{});
+                    library = [device newLibraryWithData:data error:&error];
+                    precompiled = library != nil;
+                }
+#endif
+                if (!library) {
+                    MTLCompileOptions* options = [MTLCompileOptions new];
+                    options.languageVersion = MTLLanguageVersion4_0;
+                    options.preprocessorMacros = @{@"QWEN_TENSOR_INT8": @1};
+                    library = [device newLibraryWithSource:source options:options error:&error];
+                }
+                id<MTLFunction> fn = [library newFunctionWithName:@"project_int8"];
+                id<MTLComputePipelineState> pipeline =
+                    fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                if (pipeline.threadExecutionWidth == 32 && pipeline.maxTotalThreadsPerThreadgroup >= 128)
+                    pipelines[@"project_int8"] = pipeline;
+                if (!pipelines[@"project_int8"]) {
+                    NSString* reason = error.localizedDescription ?: @"unsupported pipeline";
+                    fprintf(stderr, "[Metal] INT8 tensor kernel unavailable: %s\n", reason.UTF8String);
+                    library = nil;
+                    precompiled = false;
+                }
+            }
+        }
+#endif
+        if (!library)
+            library = [device newLibraryWithSource:source options:nil error:&error];
         if (!library)
             fail(error.localizedDescription);
         if (!queue || !unused_argument)
             fail(@"Could not initialize Metal command resources.");
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        printf("[Metal] Kernel library=%s, library and initial pipeline %.3f ms\n",
+               precompiled ? "metallib" : "source", ms);
+    }
+    MPSCommandBuffer* command_buffer() {
+        if (!pending) {
+            pending = [MPSCommandBuffer commandBufferFromCommandQueue:queue];
+            // MPSGraph can commit internal buffers. Keep the first buffer of the batch.
+            if (profile != MetalDiTProfile::Off) profile_first = pending.rootCommandBuffer;
+        }
+        return pending;
+    }
+    void finish_dispatch(const char* name) {
+        if (profile == MetalDiTProfile::Operators && !profile_label) profile_label = name;
+        if (++count >= 16 || profile == MetalDiTProfile::Operators)
+            sync();
     }
     void sync() {
         if (!pending)
             return;
+        id<MTLCommandBuffer> last = profile_first ? pending.rootCommandBuffer : nil;
         [pending commit];
         [pending waitUntilCompleted];
         if (pending.status == MTLCommandBufferStatusError)
             fail(pending.error.localizedDescription);
+        if (profile_first) {
+            double start = profile_first.GPUStartTime, end = last.GPUEndTime;
+            if (start <= 0 || end < start) fail(@"Missing Metal GPU timestamps.");
+            if (previous_end) gap_ms += std::max(0., start - previous_end) * 1000.;
+            double elapsed = (end - start) * 1000.;
+            span_ms += elapsed;
+            previous_end = end;
+            ++batches;
+            if (profile_label) op_ms[profile_label].push_back(elapsed);
+            profile_first = nil;
+            profile_label = nullptr;
+        }
         pending = nil;
         count = 0;
     }
@@ -67,7 +145,56 @@ Context& ctx() {
 }
 } // namespace
 
+void metal_begin_dit_profile(MetalDiTProfile mode) {
+    auto& c = ctx();
+    c.sync();
+    c.profile = mode;
+    c.batches = 0;
+    c.previous_end = c.gap_ms = c.span_ms = 0;
+    c.op_ms.clear();
+}
+void metal_end_dit_profile() {
+    auto& c = ctx();
+    c.sync();
+    if (c.profile == MetalDiTProfile::Batches) {
+        printf("[DiT profile] %u batches, %.3f ms in batch spans, %.3f ms between batches\n",
+               c.batches, c.span_ms, c.gap_ms);
+    } else {
+        for (auto& [name, times] : c.op_ms) {
+            std::sort(times.begin(), times.end());
+            const size_t n = times.size();
+            printf("[DiT profile] %s: %zu dispatches, median %.3f ms\n", name.c_str(), n,
+                   (times[(n - 1) / 2] + times[n / 2]) * 0.5);
+        }
+    }
+    c.profile = MetalDiTProfile::Off;
+}
+void metal_label_projection(const char* name) {
+    auto& c = ctx();
+    if (c.profile == MetalDiTProfile::Operators) c.profile_label = name;
+}
 const char* metal_device_name() { return ctx().device.name.UTF8String; }
+bool metal_has_int8_matmul() { return ctx().pipelines[@"project_int8"] != nil; }
+static bool supports_threadgroup(NSString* name, NSUInteger threads) {
+    auto& c = ctx();
+    id<MTLComputePipelineState> p = c.pipelines[name];
+    if (!p) {
+        id<MTLFunction> fn = [c.library newFunctionWithName:name];
+        p = fn ? [c.device newComputePipelineStateWithFunction:fn error:nullptr] : nil;
+    }
+    if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < threads) return false;
+    c.pipelines[name] = p;
+    return true;
+}
+bool metal_has_mlp_row_quant() { return supports_threadgroup(@"mlp_row512", 512); }
+bool metal_enable_wide_down() {
+    auto& c = ctx();
+    if (!metal_has_int8_matmul() || c.device.maxThreadgroupMemoryLength < 64 * 128 * sizeof(int) ||
+        !supports_threadgroup(@"project_int8_wide_down", 128)) return false;
+    c.wide_down = true;
+    return true;
+}
+bool metal_uses_wide_down() { return ctx().wide_down; }
 size_t metal_allocated_bytes() { return ctx().device.currentAllocatedSize; }
 void hipDeviceSynchronize() {
     @autoreleasepool {
@@ -120,9 +247,7 @@ id<MTLComputeCommandEncoder> encoder(const char* name) {
             fail([@"Expected a 32-lane SIMD group for " stringByAppendingString:key]);
         c.pipelines[key] = pipeline;
     }
-    if (!c.pending)
-        c.pending = [c.queue commandBuffer];
-    id<MTLComputeCommandEncoder> enc = [c.pending computeCommandEncoder];
+    id<MTLComputeCommandEncoder> enc = [c.command_buffer() computeCommandEncoder];
     if (!enc)
         fail([@"Could not encode " stringByAppendingString:key]);
     enc.label = key;
@@ -137,9 +262,149 @@ void bind(id<MTLComputeCommandEncoder> enc, unsigned index, const void* ptr) {
     auto it = ctx().allocation(ptr, 1);
     [enc setBuffer:it->second offset:reinterpret_cast<uintptr_t>(ptr) - it->first atIndex:index];
 }
-void end_encoding(id<MTLComputeCommandEncoder> enc) {
+void end_encoding(id<MTLComputeCommandEncoder> enc, const char* name) {
     [enc endEncoding];
-    if (++ctx().count >= 16)
-        ctx().sync();
+    ctx().finish_dispatch(name);
 }
 } // namespace metal
+
+bool metal_try_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out,
+                    int sq, int sk, int heads, bool head_major_output, int head_dim) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+    if (@available(macOS 15.0, *)) {
+        @autoreleasepool {
+            auto& c = ctx();
+            if (!metal_has_bf16_graph())
+                return false;
+            struct Graph {
+                MPSGraph* graph;
+                MPSGraphTensor *qt, *kt, *vt, *ot;
+            };
+            static Graph cache[2]{};
+            auto& [graph, qt, kt, vt, ot] = cache[head_major_output];
+            MPSShape* qs = @[@1, @(heads), @(sq), @(head_dim)];
+            MPSShape* ks = @[@1, @(heads), @(sk), @(head_dim)];
+            auto data = [&](const uint16_t* ptr, MPSShape* shape) -> MPSGraphTensorData* {
+                // TensorData starts at the buffer base. Use the shader for offset views.
+                auto it = c.buffers.find(reinterpret_cast<uintptr_t>(ptr));
+                if (it == c.buffers.end())
+                    return nil;
+                return [[MPSGraphTensorData alloc] initWithMTLBuffer:it->second shape:shape dataType:MPSDataTypeBFloat16];
+            };
+            auto q_data = data(q, qs), k_data = data(k, ks), v_data = data(v, ks);
+            auto out_data = data(out, head_major_output ? qs : @[@1, @(sq), @(heads), @(head_dim)]);
+            if (!q_data || !k_data || !v_data || !out_data)
+                return false;
+            if (![qt.shape isEqual:qs] || ![kt.shape isEqual:ks]) {
+                graph = [MPSGraph new];
+                graph.options = MPSGraphOptionsNone;
+                qt = [graph placeholderWithShape:qs dataType:MPSDataTypeBFloat16 name:nil];
+                kt = [graph placeholderWithShape:ks dataType:MPSDataTypeBFloat16 name:nil];
+                vt = [graph placeholderWithShape:ks dataType:MPSDataTypeBFloat16 name:nil];
+                auto attn = [graph scaledDotProductAttentionWithQueryTensor:qt keyTensor:kt valueTensor:vt
+                                                                      scale:1.f / std::sqrt(float(head_dim)) name:nil];
+                ot = head_major_output ? attn : [graph transposeTensor:attn dimension:1 withDimension:2 name:nil];
+            }
+            // MPSGraph can commit and continue encoding. Keep the wrapper in
+            // the context so subsequent shaders and waits use its current buffer.
+            [graph encodeToCommandBuffer:c.command_buffer()
+                                   feeds:@{qt: q_data, kt: k_data, vt: v_data}
+                        targetOperations:nil
+                       resultsDictionary:@{ot: out_data}
+                     executionDescriptor:nil];
+            c.finish_dispatch(head_major_output ? "attention_sdpa_head_major" : "attention_sdpa");
+            return true;
+        }
+    }
+#endif
+    return false;
+}
+
+bool metal_has_bf16_graph() {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+    if (@available(macOS 15.0, *))
+        return [ctx().device supportsFamily:MTLGPUFamilyApple9];
+#endif
+    return false;
+}
+
+bool metal_select_vae_attention(std::string_view name, MetalVAEAttention& mode) {
+    if (name == "native") mode = MetalVAEAttention::Native;
+    else if (name == "sdpa" && metal_has_bf16_graph()) mode = MetalVAEAttention::SDPA;
+    else if (name == "tiled" && metal_has_int8_matmul()) mode = MetalVAEAttention::Tiled;
+    else {
+        fprintf(stderr, "Expected native, sdpa (Apple GPU family 9+, macOS 15+), or tiled (Metal 4 tensor pipeline).\n");
+        return false;
+    }
+    return true;
+}
+
+struct MetalVAEConvolutions::Cache {
+    struct Conv {
+        MPSGraph* graph;
+        MPSGraphTensor *x, *weight, *bias, *residual, *out;
+    };
+    std::map<std::array<int, 6>, Conv> graphs;
+};
+
+MetalVAEConvolutions::MetalVAEConvolutions() = default;
+MetalVAEConvolutions::~MetalVAEConvolutions() = default;
+
+void MetalVAEConvolutions::run(const uint16_t* x, const uint16_t* weights, const float* bias,
+                               const uint16_t* residual, uint16_t* out, int h, int w, int ci, int co, bool up) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+    if (@available(macOS 15.0, *)) {
+        @autoreleasepool {
+            auto& c = ctx();
+            MPSShape* xs = @[@1, @(h), @(w), @(ci)];
+            MPSShape* ws = @[@(co), @(ci), @3, @3];
+            MPSShape* os = @[@1, @(up ? 2 * h : h), @(up ? 2 * w : w), @(co)];
+            MPSShape* bs = @[@(co)];
+            // Weights are model inputs so blocks of the same shape share one graph.
+            if (!cache) cache = std::make_unique<Cache>();
+            auto& cv = cache->graphs[{h, w, ci, co, up, residual != nullptr}];
+            if (!cv.graph) {
+                MPSGraph* g = [MPSGraph new];
+                cv.graph = g;
+                g.options = MPSGraphOptionsNone;
+                cv.x = [g placeholderWithShape:xs dataType:MPSDataTypeBFloat16 name:nil];
+                cv.weight = [g placeholderWithShape:ws dataType:MPSDataTypeBFloat16 name:nil];
+                cv.bias = [g placeholderWithShape:bs dataType:MPSDataTypeFloat32 name:nil];
+                auto input = cv.x;
+                if (up) {
+                    // Repeat pixels on integer coordinates before zero-padded convolution.
+                    input = [g reshapeTensor:input withShape:@[@1, @(h), @1, @(w), @1, @(ci)] name:nil];
+                    input = [g broadcastTensor:input toShape:@[@1, @(h), @2, @(w), @2, @(ci)] name:nil];
+                    input = [g reshapeTensor:input withShape:@[@1, @(2 * h), @(2 * w), @(ci)] name:nil];
+                }
+                auto desc = [MPSGraphConvolution2DOpDescriptor descriptorWithStrideInX:1 strideInY:1
+                    dilationRateInX:1 dilationRateInY:1 groups:1 paddingLeft:1 paddingRight:1
+                    paddingTop:1 paddingBottom:1 paddingStyle:MPSGraphPaddingStyleExplicit
+                    dataLayout:MPSGraphTensorNamedDataLayoutNHWC weightsLayout:MPSGraphTensorNamedDataLayoutOIHW];
+                auto toFloat = [&](MPSGraphTensor* t) { return [g castTensor:t toType:MPSDataTypeFloat32 name:nil]; };
+                auto y = [g convolution2DWithSourceTensor:toFloat(input) weightsTensor:toFloat(cv.weight)
+                                               descriptor:desc name:nil];
+                y = [g additionWithPrimaryTensor:y secondaryTensor:cv.bias name:nil];
+                if (residual) {
+                    cv.residual = [g placeholderWithShape:os dataType:MPSDataTypeBFloat16 name:nil];
+                    y = [g additionWithPrimaryTensor:y secondaryTensor:toFloat(cv.residual) name:nil];
+                }
+                cv.out = [g castTensor:y toType:MPSDataTypeBFloat16 name:nil];
+            }
+            auto data = [&](const void* ptr, MPSGraphTensor* tensor) {
+                auto buf = c.buffers.at(reinterpret_cast<uintptr_t>(ptr));
+                return [[MPSGraphTensorData alloc] initWithMTLBuffer:buf shape:tensor.shape dataType:tensor.dataType];
+            };
+            NSMutableDictionary* feeds = [@{cv.x: data(x, cv.x), cv.weight: data(weights, cv.weight),
+                                            cv.bias: data(bias, cv.bias)} mutableCopy];
+            if (residual)
+                feeds[cv.residual] = data(residual, cv.residual);
+            [cv.graph encodeToCommandBuffer:c.command_buffer() feeds:feeds targetOperations:nil
+                          resultsDictionary:@{cv.out: data(out, cv.out)} executionDescriptor:nil];
+            c.finish_dispatch("vae_conv");
+            return;
+        }
+    }
+#endif
+    fail(@"MPSGraph VAE convolution is unavailable on this device.");
+}

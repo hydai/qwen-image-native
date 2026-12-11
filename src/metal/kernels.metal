@@ -63,13 +63,18 @@ kernel void quantize(device const void* input BUF(0), device const float* weight
                      device float* scales BUF(4), device ushort* smoothed BUF(5), constant int& K BUF(6),
                      constant int& kind BUF(7), constant int& group_size BUF(8), constant float& eps BUF(9),
                      constant int& smooth_input BUF(10), constant int& save_smoothed BUF(11),
-                     uint row GROUP, uint tid LANE) {
+                     uint row GROUP, uint tid LANE, uint grid_rows [[threadgroups_per_grid]]) {
     threadgroup float tile[256], sums[8];
     float values[48]; // max K = 12288
     float sum = 0.f;
     for (int k = tid; k < K; k += 256) {
         uint base = row * K;
         float v;
+#ifdef QWEN_METAL_ATTENTION_BENCH
+        if (kind == HeadMajorBF16)
+            v = unpack(((device const ushort*)input)[((k / 128) * grid_rows + row) * 128 + k % 128]);
+        else
+#endif
         if (kind == BF16 || kind == AdaLN)
             v = unpack(((device const ushort*)input)[base + k]);
         else {
@@ -134,6 +139,66 @@ kernel void quantize(device const void* input BUF(0), device const float* weight
             scales[row] = scale;
         for (int k = tid; k < K; k += 256)
             ((device char*)output)[row * K + k] = char(rint(clamp(values[k / 256] / scale, -127.f, 127.f)));
+    }
+}
+
+// Specialize the BF16 row quantizer for the image MLP. Rotate each 256-value
+// segment as it is read, then apply the maximum across the full 12288 channels.
+template <int threads>
+kernel void mlp_rotate_quant(device const ushort* gated BUF(0), device char* q BUF(1),
+                             device float* scales BUF(2), uint row GROUP, uint tid LANE) {
+    constexpr int width = 12288, chunks = width / threads, warps = threads / 32;
+    threadgroup float tile[threads], peaks[warps];
+    float values[chunks], mx = 0.f;
+    for (int i = 0; i < chunks; ++i) {
+        float v = convrot(unpack(gated[row * width + i * threads + tid]), tid % 256, tile + tid / 256 * 256);
+        values[i] = v;
+        mx = max(mx, abs(v));
+    }
+    mx = simd_max(mx);
+    if (!(tid % 32)) peaks[tid / 32] = mx;
+    SYNC;
+    float scale = max(simd_max(tid % 32 < warps ? peaks[tid % 32] : 0.f) / 127.f, 1e-12f);
+    if (!tid) scales[row] = scale;
+    for (int i = 0; i < chunks; ++i)
+        q[row * width + i * threads + tid] = char(rint(clamp(values[i] / scale, -127.f, 127.f)));
+}
+template [[host_name("mlp_row512")]] kernel void mlp_rotate_quant<512>(
+    device const ushort*, device char*, device float*, uint, uint);
+
+inline void store_projection(device void* out, device void* second, device ushort* third,
+                             constant Projection& p, int m, int n, float v, int part, thread float& gate) {
+    int idx = m * p.n + n;
+    switch (p.epilogue) {
+    case StoreF32:
+        ((device float*)out)[idx] = v;
+        break;
+    case ResidualF32:
+        ((device float*)out)[idx] += v;
+        break;
+    case GatedResidual: {
+        device ushort* dst = (device ushort*)out;
+        dst[idx] = pack(unpack(dst[idx]) + v * ((device const float*)second)[n]);
+        break;
+    }
+    case SplitQKV: {
+        int dim = p.n / 3, which = n / dim, c = n % dim;
+        device ushort* dst =
+            which == 0 ? (device ushort*)out : (which == 1 ? (device ushort*)second : third);
+        int stride = which == 0 ? p.m : p.kv_stride;
+        int row = m + (which == 0 ? 0 : p.kv_offset);
+        int off = p.kv_stride ? (c / 128 * stride + row) * 128 + c % 128 : m * dim + c;
+        dst[off] = pack(v);
+        break;
+    }
+    case GateUp:
+        if (!part)
+            gate = silu(v);
+        else
+            ((device ushort*)out)[idx - p.n] = pack(gate * v);
+        break;
+    case StoreBF16:
+        ((device ushort*)out)[idx] = pack(v);
     }
 }
 
@@ -218,41 +283,95 @@ kernel void project(device const uchar* x BUF(0), device const float* xs BUF(1),
                 for (int k = 0; k < 32; ++k)
                     v += unpack(low_rank[m * 32 + k]) * unpack(down[n * 32 + k]);
             }
-            int idx = m * p.n + n;
-            switch (p.epilogue) {
-            case StoreF32:
-                ((device float*)out)[idx] = v;
-                break;
-            case ResidualF32:
-                ((device float*)out)[idx] += v;
-                break;
-            case GatedResidual: {
-                device ushort* dst = (device ushort*)out;
-                dst[idx] = pack(unpack(dst[idx]) + v * ((device const float*)second)[n]);
-                break;
-            }
-            case SplitQKV: {
-                int dim = p.n / 3, which = n / dim, c = n % dim;
-                device ushort* dst =
-                    which == 0 ? (device ushort*)out : (which == 1 ? (device ushort*)second : third);
-                int stride = which == 0 ? p.m : p.kv_stride;
-                int row = m + (which == 0 ? 0 : p.kv_offset);
-                int off = p.kv_stride ? (c / 128 * stride + row) * 128 + c % 128 : m * dim + c;
-                dst[off] = pack(v);
-                break;
-            }
-            case GateUp:
-                if (!part)
-                    gate[j] = silu(v);
-                else
-                    ((device ushort*)out)[idx - p.n] = pack(gate[j] * v);
-                break;
-            case StoreBF16:
-                ((device ushort*)out)[idx] = pack(v);
-            }
+            store_projection(out, second, third, p, m, n, v, part, gate[j]);
         }
     }
 }
+
+#ifdef QWEN_TENSOR_INT8
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+
+// Keep both operands in checkpoint precision all the way to the integer dot
+// product. The cooperative tile feeds the same epilogues as the SIMD path.
+template <int BN>
+kernel void project_int8_tile(device int8_t* x BUF(0), device const float* xs BUF(1),
+                         device int8_t* w BUF(2), device const float* ws BUF(3),
+                         device void* out BUF(4), device void* second BUF(5), device ushort* third BUF(6),
+                         constant Projection& p BUF(7), uint2 tile GROUP, uint lane LANE) {
+    constexpr int BM = 64;
+    if constexpr (BN == 128) {
+        // Visit adjacent token tiles before moving along the weight matrix.
+        constexpr uint group_rows = 8;
+        uint cols = (p.n + BN - 1) / BN, rows = (p.m + BM - 1) / BM;
+        uint linear = tile.y * cols + tile.x;
+        uint first = linear / (group_rows * cols) * group_rows;
+        uint height = min(group_rows, rows - first);
+        uint local_index = linear % (group_rows * cols);
+        tile = uint2(local_index / height, first + local_index % height);
+    }
+    using Matrix = tensor<device int8_t, dextents<int, 2>, tensor_inline>;
+    auto lhs = Matrix(x, dextents<int, 2>(p.k, p.m)).slice(0, int(tile.y) * BM);
+    matmul2d<matmul2d_descriptor(BM, BN, dynamic_extent, false, true, false,
+                                 matmul2d_descriptor::mode::multiply), execution_simdgroups<4>> op;
+    int parts = p.epilogue == GateUp ? 2 : 1;
+    auto weights = Matrix(w, dextents<int, 2>(p.k, p.n * parts));
+    threadgroup int sums[BM * BN];
+    auto result = tensor<threadgroup int, extents<int, BN, BM>, tensor_inline>(sums, extents<int, BN, BM>());
+    float gate[BM * BN / 128];
+    for (int part = 0; part < parts; ++part) {
+        int n0 = int(tile.x) * BN + part * p.n;
+        auto rhs = weights.slice(0, n0);
+        op.run(lhs, rhs, result);
+        SYNC;
+        for (int i = lane; i < BM * BN; i += 128) {
+            int m = int(tile.y) * BM + i / BN, n = n0 + i % BN;
+            if (m < p.m && n < (part + 1) * p.n)
+                store_projection(out, second, third, p, m, n, float(sums[i]) * (xs[m] * ws[n]), part, gate[i / 128]);
+        }
+        SYNC;
+    }
+}
+template [[host_name("project_int8")]]
+kernel void project_int8_tile<64>(device int8_t*, device const float*, device int8_t*, device const float*,
+                                  device void*, device void*, device ushort*, constant Projection&, uint2, uint);
+template [[host_name("project_int8_wide_down")]]
+kernel void project_int8_tile<128>(device int8_t*, device const float*, device int8_t*, device const float*,
+                                   device void*, device void*, device ushort*, constant Projection&, uint2, uint);
+
+// Materialize at most one stripe of BF16 scores. QK and PV round to BF16 at
+// the same boundaries as the native VAE. PV reads V in token-major order.
+template <bool QK>
+kernel void vae_attention_product(device bfloat* lhs BUF(0), device bfloat* rhs BUF(1),
+                                  device ushort* output BUF(2), constant int& m BUF(3),
+                                  constant int& n BUF(4), constant int& k BUF(5),
+                                  constant float& scale BUF(6), uint2 tile GROUP, uint lane LANE) {
+    constexpr int rows = 32, cols = 64;
+    using Matrix = tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    int row = int(tile.y) * rows, col = int(tile.x) * cols;
+    auto a = Matrix(lhs, dextents<int, 2>(k, m)).slice(0, row);
+    auto b = Matrix(rhs, dextents<int, 2>(QK ? k : n, QK ? n : k)).slice(QK ? 0 : col, QK ? col : 0);
+    matmul2d<matmul2d_descriptor(rows, cols, dynamic_extent, false, QK, false,
+                                 matmul2d_descriptor::mode::multiply), execution_simdgroups<4>> op;
+    threadgroup float sums[rows * cols];
+    using Shape = extents<int, cols, rows>;
+    auto result = tensor<threadgroup float, Shape, tensor_inline>(sums, Shape());
+    op.run(a, b, result);
+    SYNC;
+    for (int i = lane; i < rows * cols; i += 128) {
+        int y = row + i / cols, x = col + i % cols;
+        if (y < m && x < n) output[y * n + x] = pack(sums[i] * scale);
+    }
+}
+template [[host_name("vae_attention_qk")]]
+kernel void vae_attention_product<true>(device bfloat*, device bfloat*, device ushort*,
+    constant int&, constant int&, constant int&, constant float&, uint2, uint);
+template [[host_name("vae_attention_pv")]]
+kernel void vae_attention_product<false>(device bfloat*, device bfloat*, device ushort*,
+    constant int&, constant int&, constant int&, constant float&, uint2, uint);
+
+#endif
 
 kernel void te_rope(device const float* qkv BUF(0), device const float* qn BUF(1),
                     device const float* kn BUF(2), device float* q BUF(3), device float* k BUF(4),

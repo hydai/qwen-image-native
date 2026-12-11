@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 // Exercise the default W8A8 path and NHWC convolution on non-tile-aligned
@@ -23,7 +24,7 @@ static void check(float actual, float expected, float tolerance) {
 }
 
 static void test_text_projection() {
-    constexpr int M = 9, N = 128, K = 4096;
+    constexpr int M = 65, N = 256, K = 4096;
     std::vector<int8_t> weights(N * K);
     std::vector<float> activations(M * K), scales(N), initial(M * N, 0.25f);
     for (int i = 0; i < M * K; ++i)
@@ -44,6 +45,14 @@ static void test_text_projection() {
     launch_gemm_i8_f32(q, xs, w, ws, out, M, N, K, true);
     std::vector<float> received(M * N);
     HIP_CHECK(hipMemcpy(received.data(), out, received.size() * sizeof(float), hipMemcpyDeviceToHost));
+
+    // Gate and up occupy consecutive halves of the weight matrix. Exercise
+    // both halves across tile boundaries and the single-row final tile.
+    uint16_t* gate_up;
+    HIP_CHECK(hipMalloc(&gate_up, M * (N / 2) * sizeof(uint16_t)));
+    launch_gemm_i8_swiglu(q, xs, w, ws, gate_up, M, N / 2, K);
+    std::vector<uint16_t> gated(M * (N / 2));
+    HIP_CHECK(hipMemcpy(gated.data(), gate_up, gated.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
 
     std::vector<int8_t> quantized(M * K);
     std::vector<float> row_scales(M);
@@ -71,20 +80,30 @@ static void test_text_projection() {
         // value. Check the quantizer and the integer dot product separately.
         for (int k = 0; k < K; ++k)
             check(quantized[m * K + k], row[k] / scale, 0.50003f);
+        float gates[N / 2];
         for (int n = 0; n < N; ++n) {
             int sum = 0;
             for (int k = 0; k < K; ++k)
                 sum += int(quantized[m * K + k]) * weights[n * K + k];
-            check(received[m * N + n], initial[m * N + n] + sum * scale * scales[n], 5e-4f);
+            float v = sum * (row_scales[m] * scales[n]);
+            check(received[m * N + n], initial[m * N + n] + v, 5e-4f);
+            if (n < N / 2) {
+                gates[n] = v / (1.f + std::exp(-v));
+            } else {
+                int i = n - N / 2;
+                float expected = gates[i] * v;
+                check(host_bf16_to_f32(gated[m * (N / 2) + i]), expected, std::abs(expected) / 256.f + 1e-6f);
+            }
         }
     }
     hipFree(x);
     hipFree(w);
     hipFree(ws);
     hipFree(out);
+    hipFree(gate_up);
     hipFree(q);
     hipFree(xs);
-    puts("PASS W8A8 text projection with ConvRot and residual");
+    puts("PASS W8A8 projections with ConvRot, residual and SwiGLU");
 }
 
 static void test_upsampling_conv() {
@@ -124,6 +143,149 @@ static void test_upsampling_conv() {
     puts("PASS VAE upsampling convolution at odd dimensions and image borders");
 }
 
+#ifdef QWEN_METAL
+// The MLP uses one scale across 48 H256 segments. Cover the scale floor,
+// a maximum in the last segment and values on both sides of zero.
+static void test_mlp_row_quant() {
+    if (!metal_has_mlp_row_quant()) return;
+    constexpr int rows = 5, width = 12288;
+    std::vector<uint16_t> input(rows * width);
+    for (int c = 0; c < width; ++c) {
+        input[width + c] = host_f32_to_bf16(c == width - 1 ? -1000.f : 0.f);
+        input[2 * width + c] = host_f32_to_bf16(c % 2 ? 1e-18f : -1e-18f);
+        input[3 * width + c] = host_f32_to_bf16((c * 13 % 81 - 40) / 32.f);
+        input[4 * width + c] = host_f32_to_bf16(c % 256 == 255 ? float(c / 256 - 24) : 0.f);
+    }
+    auto x = upload(input);
+    int8_t *expected, *actual;
+    float *expected_scales, *actual_scales;
+    hipMalloc(&expected, input.size());
+    hipMalloc(&actual, input.size());
+    hipMalloc(&expected_scales, rows * sizeof(float));
+    hipMalloc(&actual_scales, rows * sizeof(float));
+    launch_convrot256_quant_i8_bf16(x, expected, expected_scales, rows, width);
+    metal_quantize_mlp_row(x, actual, actual_scales, rows);
+    hipDeviceSynchronize();
+    if (memcmp(expected, actual, input.size()) || memcmp(expected_scales, actual_scales, rows * sizeof(float))) {
+        fprintf(stderr, "MLP row quantization differs from the generic BF16 quantizer.\n");
+        exit(1);
+    }
+    check(actual_scales[0], 1e-12f, 0.f);
+    check(actual_scales[2], 1e-12f, 0.f);
+    hipFree(x); hipFree(expected); hipFree(actual); hipFree(expected_scales); hipFree(actual_scales);
+    puts("PASS image MLP row quantization including scale floor and outliers");
+}
+
+// Ten token tiles exercise a full group of eight, a shorter group, and a one-row tail.
+static void test_wide_down() {
+    if (!metal_enable_wide_down()) return;
+    constexpr int M = 577, N = 4096, K = 12288;
+    std::vector<int8_t> x(M * K), w(N * K);
+    for (int m = 0; m < M; ++m)
+        x[m * K + m % 64] = 1 + m % 7;
+    for (int n = 0; n < N; ++n)
+        for (int k = 0; k < 64; ++k)
+            w[n * K + k] = (n * 3 + k * 5) % 29 - 14;
+    auto dx = upload(x);
+    auto dw = pack_and_upload_i8_tiles(w.data(), N, K);
+    auto xs = upload(std::vector<float>(M, 0.125f));
+    auto ws = upload(std::vector<float>(N, 0.25f));
+    auto gate = upload(std::vector<float>(N, 0.5f));
+    std::vector<uint16_t> output(M * N, host_f32_to_bf16(0.25f));
+    auto dst = upload(output);
+    launch_gemm_i8_gate_resid(dx, xs, dw, ws, dst, gate, M, N, K);
+    HIP_CHECK(hipMemcpy(output.data(), dst, output.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
+    for (int m = 0; m < M; ++m) {
+        for (int n = 0; n < N; ++n) {
+            int dot = (1 + m % 7) * w[n * K + m % 64];
+            float expected = host_bf16_to_f32(host_f32_to_bf16(0.25f + dot / 64.f));
+            check(host_bf16_to_f32(output[m * N + n]), expected, 0);
+        }
+    }
+    hipFree(dx); hipFree(dw); hipFree(xs); hipFree(ws); hipFree(gate); hipFree(dst);
+    puts("PASS wide MLP down projection including the final partial tile group");
+}
+
+// A single VAE head spans 1152 channels. The final three queries exercise
+// both a partial matrix tile and a second query stripe.
+static void test_vae_attention(MetalVAEAttention mode, int tokens) {
+    constexpr int channels = 1152;
+    std::vector<uint16_t> q(tokens * channels), k(q.size()), v(q.size());
+    for (int i = 0; i < tokens; ++i) {
+        q[i * channels] = host_f32_to_bf16(float(i % 9 - 4));
+        q[(i + 1) * channels - 1] = host_f32_to_bf16(float(i % 5 - 2));
+        k[i * channels] = host_f32_to_bf16(float(i % 13 - 6));
+        k[(i + 1) * channels - 1] = host_f32_to_bf16(float(i % 7 - 3));
+        for (int c = 0; c < channels; ++c)
+            v[i * channels + c] = host_f32_to_bf16((i % 13 - 6) / 8.f + ((i + c) % 11 - 5) / 16.f);
+    }
+    auto dq = upload(q), dk = upload(k), dv = upload(v), out = upload(q);
+    if (mode == MetalVAEAttention::Tiled) {
+        uint16_t* scratch;
+        HIP_CHECK(hipMalloc(&scratch, std::min(tokens, metal_vae_attention_rows) * tokens * sizeof(uint16_t)));
+        metal_vae_tiled_attention(dq, dk, dv, scratch, out, tokens, channels);
+        HIP_CHECK(hipDeviceSynchronize());
+        hipFree(scratch);
+    } else if (!metal_try_sdpa(dq, dk, dv, out, tokens, tokens, 1, true, channels)) {
+        fprintf(stderr, "Failed to encode VAE graph attention.\n");
+        exit(1);
+    }
+    std::vector<uint16_t> actual(q.size());
+    HIP_CHECK(hipMemcpy(actual.data(), out, actual.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
+    std::vector<float> weights(tokens);
+    for (int i = 0; i < tokens; ++i) {
+        float sum = 0;
+        for (int j = 0; j < tokens; ++j) {
+            int dot = (i % 9 - 4) * (j % 13 - 6) + (i % 5 - 2) * (j % 7 - 3);
+            weights[j] = std::exp(dot / std::sqrt(float(channels)));
+            sum += weights[j];
+        }
+        for (int c : {0, 31, 63, 64, 127, 511, channels - 1}) {
+            float expected = 0;
+            for (int j = 0; j < tokens; ++j)
+                expected += weights[j] * host_bf16_to_f32(v[j * channels + c]);
+            check(host_bf16_to_f32(actual[i * channels + c]), expected / sum, 0.002f);
+        }
+    }
+    hipFree(dq); hipFree(dk); hipFree(dv); hipFree(out);
+    printf("PASS %s VAE attention with %d tokens\n", mode == MetalVAEAttention::Tiled ? "tiled" : "graph", tokens);
+}
+
+// Compare raw OIHW weights, NHWC image layout, zero padding, nearest 2x,
+// bias and residual against an FP32 cross-correlation on a non-square image.
+static void test_graph_conv(bool up) {
+    if (!metal_has_bf16_graph()) return;
+    constexpr int H = 3, W = 5, CI = 32, CO = 16;
+    const int scale = up ? 2 : 1, oh = H * scale, ow = W * scale;
+    std::vector<uint16_t> x(H * W * CI), w(CO * CI * 9), resid(oh * ow * CO);
+    std::vector<float> bias(CO);
+    for (size_t i = 0; i < x.size(); ++i) x[i] = host_f32_to_bf16((int(i % 89) - 42) / 32.f);
+    for (size_t i = 0; i < w.size(); ++i) w[i] = host_f32_to_bf16((int((i / 7 + i % 11) % 19) - 9) / 32.f);
+    for (size_t i = 0; i < resid.size(); ++i) resid[i] = host_f32_to_bf16(int(i % 13) / 16.f);
+    for (int n = 0; n < CO; ++n) bias[n] = (n - 3) / 16.f;
+    auto dx = upload(x), dw = upload(w), dr = upload(resid), out = upload(resid);
+    auto db = upload(bias);
+    MetalVAEConvolutions conv;
+    conv.run(dx, dw, db, up ? nullptr : dr, out, H, W, CI, CO, up);
+    std::vector<uint16_t> actual(resid.size());
+    hipMemcpy(actual.data(), out, 2 * actual.size(), hipMemcpyDeviceToHost);
+    for (int i = 0; i < oh * ow * CO; ++i) {
+        const int y = i / (ow * CO), col = (i / CO) % ow, n = i % CO;
+        float sum = bias[n] + (up ? 0.f : host_bf16_to_f32(resid[i]));
+        for (int tap = 0; tap < 9; ++tap) {
+            int sy = y + tap / 3 - 1, sx = col + tap % 3 - 1;
+            if (sy < 0 || sy >= oh || sx < 0 || sx >= ow) continue;
+            for (int c = 0; c < CI; ++c)
+                sum += host_bf16_to_f32(x[((sy / scale) * W + sx / scale) * CI + c]) *
+                       host_bf16_to_f32(w[(n * CI + c) * 9 + tap]);
+        }
+        check(host_bf16_to_f32(actual[i]), host_bf16_to_f32(host_f32_to_bf16(sum)), 0.f);
+    }
+    hipFree(dx); hipFree(dw); hipFree(dr); hipFree(out); hipFree(db);
+    puts(up ? "PASS graph upsampling convolution" : "PASS graph residual convolution");
+}
+#endif
+
 static void test_text_gelu() {
     std::vector<float> values{-80, -16, -10, -1, 0, 1, 10, 16, 65.5f};
     std::vector<uint16_t> bits;
@@ -142,7 +304,19 @@ static void test_text_gelu() {
 }
 
 int main() {
+#ifdef QWEN_METAL
+    for (int tokens : {1, 259}) {
+        if (metal_has_bf16_graph()) test_vae_attention(MetalVAEAttention::SDPA, tokens);
+        if (metal_has_int8_matmul()) test_vae_attention(MetalVAEAttention::Tiled, tokens);
+    }
+    test_graph_conv(false);
+    test_graph_conv(true);
+#endif
     test_text_gelu();
     test_text_projection();
     test_upsampling_conv();
+#ifdef QWEN_METAL
+    test_mlp_row_quant();
+    test_wide_down();
+#endif
 }

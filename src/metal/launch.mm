@@ -1,6 +1,10 @@
 #include "kernels.h"
 #include "parameters.h"
+#ifdef QWEN_METAL_ANE_BENCH
+#include "bench_ane_block.h"
+#endif
 #include <algorithm>
+#include <cmath>
 
 // One-dimensional kernels dispatch an exact number of elements. Matrix and
 // reduction kernels own their threadgroup shape and handle their own tails.
@@ -32,6 +36,14 @@ void launch_adaln_convrot256_quant_i8(const uint16_t* x, const float* w, int8_t*
                                       float eps, hipStream_t) {
     quantize(x, w, nullptr, q, scales, nullptr, m, 4096, AdaLN, 0, eps);
 }
+#ifdef QWEN_METAL_ATTENTION_BENCH
+void metal_quantize_head_major(const uint16_t* x, int8_t* q, float* scales, int rows, int channels) {
+    quantize(x, nullptr, nullptr, q, scales, nullptr, rows, channels, HeadMajorBF16, 0, 0);
+}
+#endif
+void metal_quantize_mlp_row(const uint16_t* gated, int8_t* q, float* scales, int rows) {
+    groups("mlp_row512", rows, 1, 512, gated, q, scales);
+}
 void launch_convrot256_quant_i8_bf16(const uint16_t* x, int8_t* q, float* scales, int m, int k, hipStream_t) {
     quantize(x, nullptr, nullptr, q, scales, nullptr, m, k, BF16, 0, 0);
 }
@@ -48,7 +60,21 @@ void launch_convrot256_quant_i4_bf16(const uint16_t* x, const float* smooth, uin
 static void project(const void* x, const float* xs, const void* w, const float* ws, void* out,
                     const void* second, uint16_t* third, const uint16_t* low_rank, const uint16_t* down,
                     int m, int n, int k, int group, Epilogue op, int stride = 0, int offset = 0) {
+    const char* label = op == SplitQKV ? "qkv" : op == GateUp ? "gate_up" :
+                        op == GatedResidual ? (k == 12288 ? "mlp_down" : "attention_out") : "projection";
+    metal_label_projection(label);
     Projection p{m, n, k, group, (group && op == GateUp) ? 64 : 128, op, stride, offset, low_rank != nullptr};
+#ifdef QWEN_METAL_ANE_BENCH
+    if (ane_projection(label, x, xs, ws, out, second, third, p)) return;
+#endif
+    if (!group && metal_has_int8_matmul()) {
+        // Prefix length is at most 512. Only change the long image-token MLP down projection.
+        bool wide = op == GatedResidual && k == 12288 && n == 4096 && m > 512 && metal_uses_wide_down();
+        int width = wide ? 128 : 64;
+        groups(wide ? "project_int8_wide_down" : "project_int8", (n + width - 1) / width,
+               (m + 63) / 64, 128, x, xs, w, ws, out, second, third, p);
+        return;
+    }
     groups("project", n / 32, (m + 31) / 32, 128, x, xs, w, ws, out, second, third, low_rank, down, p);
 }
 void launch_gemm_i8_f32(const int8_t* x, const float* xs, const int8_t* w, const float* ws, float* dst, int m,
@@ -102,6 +128,8 @@ void launch_fa_te_gqa_causal_f32(const float* q, const float* k, const float* v,
 }
 void launch_fa_dit_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out, int sq,
                         int sk, int h, int d, bool causal, int variant, bool major, hipStream_t) {
+    if (major && !causal && d == 128 && sq >= 32 && metal_try_sdpa(q, k, v, out, sq, sk, h))
+        return;
     groups("attention", sq, h, 32, q, k, v, out, sq, sk, h, h, int(causal), int(major), 0);
 }
 void launch_rms_rope_qk_dit(uint16_t* q, uint16_t* k, const float* qn, const float* kn, const float* cs,
@@ -167,6 +195,20 @@ void launch_vae_rmsnorm(const uint16_t* x, const float* gamma, uint16_t* out, in
 void launch_vae_dupup_add(uint16_t* out, const uint16_t* x, int h, int width, int ci, int co, int mode,
                           hipStream_t) {
     elements("shortcut", size_t(4) * h * width * co, out, x, width, ci, co, mode);
+}
+void metal_vae_tiled_attention(const uint16_t* q, const uint16_t* k, const uint16_t* v,
+                               uint16_t* scores, uint16_t* out, int tokens, int channels) {
+    const float scale = 1.f / std::sqrt(float(channels));
+    for (int start = 0; start < tokens; start += metal_vae_attention_rows) {
+        int rows = std::min(metal_vae_attention_rows, tokens - start);
+        int groups_y = (rows + 31) / 32;
+        size_t offset = size_t(start) * channels;
+        groups("vae_attention_qk", (tokens + 63) / 64, groups_y, 128,
+               q + offset, k, scores, rows, tokens, channels, scale);
+        groups("softmax_rows", rows, 1, 32, scores, tokens);
+        groups("vae_attention_pv", (channels + 63) / 64, groups_y, 128,
+               scores, v, out + offset, rows, channels, tokens, 1.f);
+    }
 }
 void launch_vae_row_softmax(uint16_t* x, int size, hipStream_t) {
     groups("softmax_rows", size, 1, 32, x, size);

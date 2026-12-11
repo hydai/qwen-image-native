@@ -2,7 +2,7 @@
 #define QWEN_METAL_PARAMETERS_H
 
 // Shared by the Objective-C++ dispatchers and the embedded Metal library.
-enum QuantInput { BF16, AdaLN, FP32, RMSNorm, SwiGLU };
+enum QuantInput { BF16, AdaLN, FP32, RMSNorm, SwiGLU, HeadMajorBF16 };
 
 enum Epilogue { StoreF32, ResidualF32, GatedResidual, SplitQKV, GateUp, StoreBF16 };
 

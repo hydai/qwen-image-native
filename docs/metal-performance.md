@@ -1,0 +1,416 @@
+# Metal image-generation experiments
+
+This is the experiment register for the eight-step Qwen-Image-2.1-Turbo CLI. For single-image latency, time a fresh process from launch through PNG output. Use 1824×1216, the Tokyo prompt, seed 42, the W8A8 checkpoints, BF16 attention, and `--vae-mps-stage all --dit-wide-down` as the control. Interleave runs on the same GPU, record its model, compare outputs and report process and DiT times separately. Record operator profiles in separate runs.
+
+All six experiments below have M5 Max measurements. A matched M4 run is still open. Before starting a related trial, find the closest row and identify what changes in the hardware, kernel, layout, precision or workload. Add the new observation to that experiment with its control, timing boundary and output comparison. Give a distinct hypothesis a new ID.
+
+| ID | Measured variants | M5 Max result and decision |
+| --- | --- | --- |
+| [1 · DiT attention](#experiment-1--full-sequence-dit-attention) | MPSGraph token-major and head-major output, six custom streaming K/V tiles | The two layouts averaged 37.01 and 36.97 s per image. The fastest custom tile added 15.40 s in its paired comparison. Keep token-major MPSGraph. |
+| [2 · VAE bottleneck attention](#experiment-2--vae-bottleneck-attention) | Native scores, MPSGraph SDPA, Metal query stripes | Both alternatives reduced fixed-latent decode time and peak allocation, with small pixel changes. Keep native for reference-identical output. SDPA and stripes are opt-in. |
+| [3 · SwiGLU and MLP down](#experiment-3--swiglu-to-mlp-down) | Row quantization at 256, 512 and 1,024 threads, striped execution, direct fusion | The 512-thread quantizer saved 0.98 ms per sampled block (2.1%) and preserved the PNG. It is opt-in. Balanced stripes reduced scratch to 69 MiB. Direct fusion was slower and changed BF16 results. |
+| [4 · Mixed INT4/INT8 MLP](#experiment-4--mixed-int4int8-mlp-projections) | W4A4 gate/up only and down only, BF16 attention, three seeds | The candidates took 105.39 and 74.83 s per image versus 30.91 s for W8A8. They reduced DiT allocation. The VAE still determined the stage-boundary peak. Keep W8A8 for latency. |
+| [5 · Startup and repeated generation](#experiment-5--startup-and-repeat-generation) | Source vs. precompiled Metal library, fresh process, stage unloading, resident models and graphs | Precompilation won two of four process-time pairs. Residency avoided model setup, held about 24.8 GiB of Metal allocations and overlapped fresh-process timings. Keep residency opt-in. |
+| [6 · ANE projections](#experiment-6--ane-projections-with-gpu-attention) | Individual and combined projections, GPU attention, shared IOSurfaces, three W8A8 tile sizes and an FP16 control | All four W8A8 projections on ANE took 263–275 ms per block versus 68–78 ms on GPU. Instruments confirmed ANE execution. Keep the all-GPU block. |
+
+Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
+
+Use the Tokyo `DEFAULT_PROMPT` in `tools/baseline_profile_and_dump.py` with `tools/prepare_prompt.py` and seed 42 to recreate `build/tokyo-1824`. The prepared token IDs, noise and sigmas have SHA-256 prefixes `0010f2a15fdf5bc4`, `dd641c1cd125c6c4` and `fe5385494537d4b7`, respectively. The eight-step M5 Max W8A8 control with native bottleneck attention produced PNG SHA-256 `fea20ec05f4590dd56a8855ffadee709785e6ecfd814aa8042d4ded8f3b22b4f`.
+
+The ANE reference reports 39 s on an M4 mini at 1088×720 with a 4-bit model. Match the checkpoint, inputs, resolution, and timing boundary for a direct hardware comparison. [Qwen-Image ANE](https://github.com/AyaSakura-comp/qwen-image-ane#readme) · [maderix/ANE](https://github.com/maderix/ANE#readme)
+
+## Experiment 1 · full-sequence DiT attention
+
+The benchmark runs after Q/K normalization and RoPE, using the model's actual head-major BF16 Q/K/V, including the text prefix. Replay samples blocks 0 and 16 of the second step. The GPU timer covers attention and the following ConvRot/INT8 quantization in a single batch. Each candidate gets one untimed warm-up per block and rotates through each position in the timed order. The benchmark checks every BF16 element in token order, every INT8 result and all row scales against the full-length MPSGraph control.
+
+Build the dedicated experimental executable on macOS with the Metal 4 tensor pipeline. Use the same model path overrides as for normal generation if the checkpoints are outside this checkout.
+
+```sh
+make -j4 build/bench_dit_attention
+./build/bench_dit_attention --mode generate --ref-dir build/tokyo-1824 \
+  --width 1824 --height 1216 --steps 2 --vae-mps-stage all --dit-wide-down \
+  --attention-experiment replay
+```
+
+For a fresh-process run, set `--steps 8`, add `--out-png` and `--json-out` paths, and measure with `/usr/bin/time -p`. Select `mps_token` for the control, `mps_head` for head-major output, or a tiled kernel name from the results. The selected variant applies to image blocks. Prefix attention keeps its original causal computation.
+
+### MPSGraph output layout
+
+On the M5 Max (macOS 26.7.3), the initial layout A/B interleaved four fresh eight-step processes per setting. Each row gives the process time in seconds, including checkpoint load and PNG writing. The control and candidate shared the same binary and OS file cache.
+
+| Pair | Run order | Token-major | Head-major |
+| --- | --- | ---: | ---: |
+| 1 | control first | 28.33 | 31.91 |
+| 2 | candidate first | 41.88 | 37.55 |
+| 3 | candidate first | 38.94 | 40.48 |
+| 4 | control first | 38.87 | 37.95 |
+| Mean | | 37.01 | 36.97 |
+
+The eight DiT steps averaged 29.64 s and 29.55 s respectively. Head-major won two pairs and lost two. All eight Tokyo PNGs matched the existing W8A8 reference byte for byte. Both layouts also reproduced the 768×768 apple reference.
+
+### K/V tile sweep
+
+The Metal 4 candidates compute Q×Kᵀ with tensor matrix multiplication, update online softmax over all keys, and multiply each probability tile by V. The first three retain FP32 scores and round probabilities to BF16 for P×V. The striped versions also store the score tile in BF16 and split P×V along the output channels to fit threadgroup memory.
+
+| Attention + ConvRot, GPU ms | Block 0 | Block 16 |
+| --- | ---: | ---: |
+| MPSGraph token-major | 36.30 | 35.92 |
+| MPSGraph head-major | 38.25 | 36.84 |
+| `tiled_sdpa_16x64` | 130.15 | 129.73 |
+| `tiled_sdpa_32x64` | 115.67 | 112.55 |
+| `tiled_sdpa_32x128` | 78.31 | 85.01 |
+| `tiled_stripe_64x64` | 130.90 | 140.22 |
+| `tiled_stripe_64x128` | 105.77 | 112.03 |
+| `tiled_stripe_128x64` | 138.98 | 145.93 |
+
+These are medians over eight rotated runs per variant per block. Head-major reproduced all 35,487,744 BF16 attention values, all quantized INT8 values, and every scale in each block. All six tiled variants had relative L2 error below 1% on both attention outputs. The fastest tiled candidate, 32×128, had relative L2 errors of 0.133% and 0.147%. An earlier register-accumulation prototype produced large numerical errors and was excluded from the sweep and generation results.
+
+Two additional eight-step pairs tested the fastest custom tile in the final benchmark binary. The first pair ran the tile first, the second the control first.
+
+| M5 Max, 1824×1216 | MPSGraph token-major | Custom 32×128 |
+| --- | ---: | ---: |
+| Process times | 36.72, 37.40 s | 52.70, 52.22 s |
+| Mean process time | 37.06 s | 52.46 s |
+| Mean eight-step DiT | 29.53 s | 44.72 s |
+
+The custom kernel added 15.40 s per image on average. Against the control PNG, full-resolution RGB PSNR was 28.09 dB and mean absolute RGB error was 2.41 levels on a 0–255 scale. Alpha PSNR was 71.89 dB. Each setting reproduced its own PNG exactly. The generation default remains the full-length MPSGraph path with token-major output.
+
+## Experiment 2 · VAE bottleneck attention
+
+The 1824×1216 decoder attends over 8,664 spatial positions with a single 1,152-channel head. The native path materializes 143.17 MiB of BF16 scores, applies row softmax in place, then multiplies by V. The MPSGraph scaled dot-product attention (SDPA) path binds the same Q, K, V and output buffers directly. It omits the explicit score allocation. Graph compilation on first use is included in first-decode timings.
+
+### M5 Max measurements
+
+The first comparison used the same Tokyo latent (SHA-256 prefix `829e899683367f14`), BF16 VAE and all five MPSGraph upsampling stages on macOS 26.7.3. A synchronized operator profile measured 345.83 ms for native attention in a 1,364.94 ms mid stage (25.3%). SDPA took 136.82 ms on its first call and 18.45 ms on its second. Native attention took 343.82 ms on its second call.
+
+In four interleaved pairs of fresh replay processes, native decode averaged 3.796 s and SDPA averaged 3.460 s, saving 0.336 s (8.8%). SDPA won all four pairs. After VAE preparation, Metal allocations decreased from 5,951,455,232 to 5,801,312,256 bytes.
+
+Eight-step generation used the register's W8A8 Tokyo control. Each process started without warm-up. Wall time includes checkpoint load and PNG output. VAE and DiT columns show the mean time spent in those stages.
+
+| Attention | Process time, pairs 1–4 (s) | Mean process (s) | Mean VAE (s) | Mean DiT (s) | Max Metal at stage boundaries (GiB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Native | 25.64, 38.16, 37.68, 41.08 | 35.64 | 5.159 | 28.293 | 10.354 |
+| SDPA | 29.84, 33.45, 36.07, 41.16 | 35.13 | 4.839 | 28.154 | 10.222 |
+
+Pairs 1 and 4 ran native first. SDPA won two of the four whole-process comparisons. The mean difference of 0.51 s sits within the observed variation, including changes in the preceding DiT stage. Both modes reached 14.245 GiB peak process RSS in these runs.
+
+### Query stripes with Metal 4 tensor matmul
+
+The `tiled` variant processes up to 256 queries at once. Each stripe attends over every key. It stores 4.23 MiB of scores at 1824×1216, rounds scaled scores to BF16, uses the native softmax and rounds probabilities to BF16 before multiplying by V. The Metal 4 matrix multiply can accumulate in a different order from the native SIMD-group kernel. A separate two-decode profile measured 16.19 ms on first use and 24.40 ms on reuse for this attention path.
+
+A second replay series rotated all three modes through each position over three rounds. Every decode started a fresh process with the same Tokyo latent. Decode times varied between series, so compare within each series. Peak allocations come from one separate replay per mode with 1 ms polling.
+
+| Mode | First-decode times (s) | Mean decode (s) | Peak sampled Metal (GiB) | Peak saving vs. native (MiB) |
+| --- | --- | ---: | ---: | ---: |
+| Native | 5.673, 5.699, 5.826 | 5.733 | 10.371 | — |
+| SDPA | 4.959, 4.768, 4.928 | 4.885 | 10.239 | 135.2 |
+| Tiled | 4.789, 5.676, 4.809 | 5.091 | 10.236 | 139.0 |
+
+A second eight-step generation series used one executable for all three modes and rotated their order across rounds. The order was native/tiled/SDPA, SDPA/native/tiled, then tiled/SDPA/native.
+
+| Mode | Process time, rounds 1–3 (s) | Mean process (s) | Mean VAE (s) | Mean DiT (s) |
+| --- | --- | ---: | ---: | ---: |
+| Native | 36.80, 39.70, 38.94 | 38.48 | 5.270 | 30.967 |
+| SDPA | 40.14, 36.93, 38.66 | 38.58 | 5.215 | 30.653 |
+| Tiled | 37.03, 35.90, 36.22 | 36.38 | 5.143 | 28.974 |
+
+Tiled averaged 2.10 s less wall time than native in this series. The DiT stage preceding the VAE was already 1.99 s faster in those runs. The measured VAE difference was 0.127 s for tiled and 0.055 s for SDPA. The fixed-latent tests isolate the decoder speedup for both modes. Variation in the DiT stage accounts for most of the observed whole-process difference.
+
+### RGBA output
+
+Each native replay reproduced the existing W8A8 PNG byte for byte. All seven Tokyo replays per mode for native and SDPA, and all three for tiled, produced identical FP32 outputs across repetitions of the same mode. Both alternatives produced small pixel differences against native. The table compares decoded PNG samples with native. MAE and maximum error use 8-bit channel levels. The final column compares RGB values in the FP32 RGBA output before PNG quantization, with a unit peak for PSNR.
+
+| Image | Mode | RGB PSNR (dB) | RGB MAE | Max RGB error | Alpha PSNR (dB) | Max alpha error | FP32 RGB PSNR (dB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Tokyo 1824×1216 | SDPA | 61.53 | 0.045 | 9 | 84.42 | 1 | 64.83 |
+| Tokyo 1824×1216 | Tiled | 61.94 | 0.041 | 12 | 84.70 | 1 | 65.33 |
+| Apple 768×768 | SDPA | 61.30 | 0.048 | 5 | 81.04 | 1 | 64.80 |
+| Apple 768×768 | Tiled | 61.68 | 0.044 | 3 | 81.02 | 1 | 65.26 |
+
+Every eight-step PNG matched its mode's replay on both inputs. All three full-resolution replays also reproduced their FP32 and PNG outputs under Metal API Validation. The single-head GPU tests check a single token and an odd 259-token sequence against a CPU reference. Native remains the default for reference-identical output. Select `sdpa` or `tiled` to trade small output differences for lower decoder latency and memory use on the tested M5 Max.
+
+### Reproduce the decoder comparison
+
+Build the replay driver on macOS. It reads a flat FP32 NCHW latent with 64 channels at 1/16 the output height and width and uses MPSGraph in all five upsampling stages. For a ComfyUI reference bundle, export the latent with `tools/export_ref_bin.py` and select `unscaled`. For a denoised latent captured before the native decoder applies its channel means and standard deviations, select `normalized`. Use the same file for every mode. The driver writes the decoded RGBA channels as both FP32 and an 8-bit PNG.
+
+```sh
+make -j4 build/bench_vae_attention
+for mode in native sdpa tiled; do
+  ./build/bench_vae_attention 1824 1216 models/vae/qwen_image_2.1_vae_bf16.safetensors \
+    ref_dump_1824x1216/final_latent.bin unscaled "$mode" time 1 "build/vae-$mode"
+done
+```
+
+Use `profile 2` to see the first and second attention calls in one process. The `mid` timer includes the nested `mid.attention` measurement. Use `memory 1` in a separate process to sample `MTLDevice.currentAllocatedSize` at 1 ms intervals during decode. Shorter-lived allocations can fall between samples.
+
+For an eight-step Tokyo run, prepare the same prompt, noise and sigma schedule as in the register. Change the attention selector and output filenames between runs. Add checkpoint path overrides if needed.
+
+```sh
+/usr/bin/time -p ./build/qwen_image_native --mode generate --ref-dir build/tokyo-1824 \
+  --width 1824 --height 1216 --steps 8 --dit-wide-down --vae-mps-stage all \
+  --vae-mid-attention sdpa --out-png build/tokyo-sdpa.png --json-out build/tokyo-sdpa.json
+```
+
+## Experiment 3 · SwiGLU to MLP down
+
+At 1824×1216 the image MLP produces 106,463,232 BF16 SwiGLU values per block. The gate/up projection writes 203.06 MiB and the quantizer reads it back. This is the logical buffer traffic. Cache hits affect how much reaches DRAM. W8A8 down projection uses one FP32 scale across all 12,288 intermediate channels of a token, including all 48 independent 256-channel ConvRot transforms.
+
+The replay uses the actual residual immediately after attention output in blocks 0, 8, 16 and 24 of denoising step two. It restores the same residual before each sample, then times AdaLN/INT8 quantization, gate/up and SwiGLU, ConvRot/INT8 quantization, and the wide gated residual down projection together. Each complete-MLP sample uses a synchronized wall clock and normal Metal batching. Separate operator profiles report GPU dispatch time. The input restore and numerical checks are outside the timer. Prefix blocks use the regular path.
+
+| Mode | Implementation | Intermediate scratch at 8,664 tokens |
+| --- | --- | ---: |
+| `base` | Existing BF16 SwiGLU and generic quantizer | 203.06 MiB |
+| `row`, `row512`, `row1024` | A dedicated quantizer rotates each segment immediately after loading it. Each threadgroup owns all channels of one token and shares one row scale. The three sizes process one, two or four segments concurrently. | 203.06 MiB |
+| `stripe` | Run the existing MLP on up to 1,024 tokens before advancing to the next stripe. Reuse the same BF16 buffer. | 24.00 MiB |
+| `compact` | Balance the tokens across stripes of up to 4,096 rows and use the 256-thread row quantizer. The Tokyo stripes contain 2,944, 2,944 and 2,776 rows. | 69.00 MiB |
+| `fused` | A 16×256 Metal tensor kernel computes gate and up, rounds SwiGLU to BF16, rotates in threadgroup memory, and writes FP32 rotated values and 48 partial maxima per row. A second dispatch applies the row scale. Use the same 1,024-row stripe. | 48.19 MiB |
+
+An initial M5 Max replay (macOS 26.7.3) rotated four variants across eight measurements per variant per block. The control's standalone post-SwiGLU quantization took 2.66–2.75 ms. The table gives median **complete MLP** times in milliseconds.
+
+| Mode | Block 0 | Block 8 | Block 16 | Block 24 |
+| --- | ---: | ---: | ---: | ---: |
+| Base | 28.63 | 28.72 | 28.52 | 29.28 |
+| Row, 256 threads | 27.85 | 27.89 | 27.84 | 28.56 |
+| Stripe | 30.43 | 30.54 | 30.51 | 31.58 |
+| Fused | 36.36 | 36.44 | 36.37 | 37.50 |
+
+The 256-thread row quantizer and original-kernel stripe matched every INT8 code, FP32 row scale and BF16 residual at all four blocks. The fused path changed 1,058–1,173 of 106,463,232 rounded SwiGLU values per block and ran slower. It is retained in the experimental replay. An earlier SIMD-shuffle prototype changed row scales even when its INT8 codes matched at block 0. The row kernels use the existing threadgroup ConvRot arithmetic.
+
+The first fresh-process series rotated base/row/stripe, stripe/base/row, then row/stripe/base. All settings used the same executable. For the 472-row final stripe the down projection uses the existing short-sequence tile. The 1,024-row stripe reduced the Metal allocation after DiT load from 7.23 to 7.06 GiB. The full-process stage-sampled peak was 10.354 GiB for all three, reached during VAE decoding.
+
+| Mode | Process time, rounds 1–3 (s) | Mean process (s) | Mean eight-step DiT (s) |
+| --- | --- | ---: | ---: |
+| Base | 26.96, 38.25, 37.54 | 34.25 | 27.018 |
+| Row, 256 threads | 28.80, 37.61, 39.07 | 35.16 | 27.900 |
+| Stripe | 32.32, 37.05, 39.62 | 36.33 | 28.739 |
+
+### Row width and balanced stripes
+
+A second run rotated all seven variants over 14 samples each per block. Complete-MLP times varied between sessions. Compare variants within the same run. The last column is the median of the four complete-MLP block medians.
+
+| Mode, ms | Block 0 | Block 8 | Block 16 | Block 24 | Median of blocks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Base | 46.01 | 45.40 | 44.98 | 47.73 | 45.71 |
+| Row, 256 threads | 44.60 | 45.21 | 43.22 | 47.92 | 44.91 |
+| Row, 512 threads | 44.82 | 44.32 | 44.64 | 46.94 | 44.73 |
+| Row, 1,024 threads | 45.60 | 47.77 | 43.90 | 47.38 | 46.49 |
+| Stripe | 48.70 | 50.53 | 47.76 | 49.85 | 49.28 |
+| Compact | 45.40 | 45.29 | 44.22 | 46.12 | 45.34 |
+| Fused | 57.33 | 57.59 | 57.34 | 59.05 | 57.47 |
+
+With per-operator synchronization, the 256-thread quantizer took 2.51–3.04 ms against 3.40–4.32 ms for the generic control. It won the standalone quantization comparison at every sampled block. The 512-thread kernel won the complete MLP comparison against base in all four blocks. All three widths and both stripe variants preserved the INT8 codes, row scales and BF16 residuals at all four blocks.
+
+In a fresh-process comparison of balanced stripes, the rounds ran compact/row/base, base/compact/row, then row/base/compact. Each setting shared the same executable and eight-step inputs.
+
+| Mode | Process time, rounds 1–3 (s) | Mean process (s) | Mean eight-step DiT (s) |
+| --- | --- | ---: | ---: |
+| Base | 39.29, 37.75, 36.46 | 37.83 | 30.075 |
+| Row, 256 threads | 37.25, 39.57, 38.37 | 38.40 | 30.866 |
+| Compact | 36.77, 39.18, 36.03 | 37.33 | 29.742 |
+
+Compact won two of the three whole-process comparisons. Its 0.51 s lower mean is small relative to the variation between runs. DiT allocation after loading fell from 7.23 to 7.10 GiB, and the full-process stage-sampled Metal peak was 10.354 GiB in both settings.
+
+### 512-thread option in the generation CLI
+
+Two additional eight-step pairs in the benchmark executable measured 37.87 and 37.07 s for base (mean 37.47 s) and 36.04 and 34.94 s for `row512` (mean 35.49 s). The first pair ran the candidate first and the second ran base first. Mean DiT times were 29.862 s and 27.921 s respectively. Two pairs are an initial estimate in light of the process-time variation above.
+
+The normal `qwen_image_native` executable accepts `--dit-mlp-row-quant` for W8A8 image MLPs. Prefix MLPs and blocks using INT4 gate/up or down projections use their existing quantizers. This switch requires a 32-lane Metal pipeline that supports 512 threads per group. Generation JSON records `dit_mlp_row_quant`. The benchmark executable selects the same shader with `--mlp-experiment row512`.
+
+Two further pairs exercised the normal generation CLI with the new switch. The runs used the same executable in the order base/row512, then row512/base. They produced the following startup-through-PNG times.
+
+| CLI setting | Pair 1 (s) | Pair 2 (s) | Mean process (s) | Mean eight-step DiT (s) |
+| --- | ---: | ---: | ---: | ---: |
+| Control | 27.73 | 36.95 | 32.34 | 25.244 |
+| `--dit-mlp-row-quant` | 28.37 | 31.19 | 29.78 | 22.778 |
+
+The switch added 0.64 s in pair 1 and saved 5.76 s in pair 2. The 2.56 s difference between means is sensitive to run order. The same-input MLP comparison measured about 0.98 ms saved per block (2.1%). The process results support keeping the quantizer opt-in while collecting additional hardware measurements.
+
+Every measured eight-step Tokyo and apple PNG from the bit-identical candidates matched the corresponding W8A8 reference byte for byte. Metal API Validation covered the row-scale floor, last-segment outliers, and the live MLP tensors. The M4 comparison remains open.
+
+### Reproduce the comparison
+
+```sh
+make -j4 build/bench_dit_mlp
+./build/bench_dit_mlp --mode generate --ref-dir build/tokyo-1824 \
+  --width 1824 --height 1216 --steps 2 --dit-wide-down --vae-mps-stage all \
+  --mlp-experiment replay
+```
+
+Use the register's W8A8 checkpoints and seed-42 input directory. For full generation, select a mode, run eight steps with `--out-png` and `--json-out`, and use `/usr/bin/time -p` to include process startup and PNG output. All measurements here use native VAE bottleneck attention.
+
+To try the 512-thread quantizer in the ordinary eight-step generation CLI, add `--dit-mlp-row-quant` to the register's control command. Omit the switch for a matched baseline.
+
+## Experiment 4 · mixed INT4/INT8 MLP projections
+
+On the M5 Max (macOS 26.7.3), each of the 32 DiT blocks used W4A4 for either gate/up (mask 1) or down (mask 2). Mask 0 used W8A8 throughout. The two mixed modes used the RTN group-128 checkpoint, with per-group INT4 weights and activations in the selected projection. The 73 tensors common to the two DiT checkpoints, including normalization and shared weights, matched byte for byte. Every run used BF16 attention, the same INT8 text encoder, the native VAE bottleneck, all five MPSGraph VAE upsampling stages and `--dit-wide-down`. The latter applies to the W8A8 image down projection.
+
+The RTN test weights came from the rotated INT8 Turbo checkpoint. For each group of 128 input channels in a weight row, set `m = max(1, max(abs(w8)))`, round `w8 * (7 / m)` to nearest-even, and pack two signed nibbles per byte with the even input channel in the low nibble. Store `(m / 7) * row_scale` as the FP32 group scale. Q, K and V rows are concatenated in that order. Shared BF16 tensors are copied unchanged.
+
+Each timing covers a fresh process from launch through 1824×1216 PNG output, including checkpoint loading. We used the same executable at `b60493e`, no warm-up and a shared OS file cache. Each seed used identical token IDs and eight-step sigmas. Only the initial noise changed between seeds. The seed-42 control reproduced the preceding W8A8 experiment's PNG byte for byte.
+
+| Projection choice | Seed 42 (s) | Seed 101 (s) | Seed 202 (s) | Mean process (s) | Mean eight-step DiT (s) | Metal after DiT load (GiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| W8A8 | 25.48 | 32.92 | 34.33 | 30.91 | 23.95 | 7.23 |
+| W4A4 gate/up | 94.75 | 111.02 | 110.40 | 105.39 | 98.40 | 5.88 |
+| W4A4 down | 76.50 | 73.65 | 74.33 | 74.83 | 67.62 | 6.59 |
+
+Gate/up took 3.41× the mean W8A8 process time and down took 2.42×. Each mode ran once in each of the three positions. Using W4A4 saved 1.35 GiB after DiT load for gate/up and 0.64 GiB for down. The largest Metal allocation recorded at stage boundaries was 10.354 GiB after VAE decode in all nine runs. Peak process RSS was 14.245 GiB in each run and was already reached during text encoder loading to the precision of the stage log.
+
+Separate seed-42 GPU profiles measured each projection across the 32 image blocks in step two. The W8A8 path uses Metal 4 INT8 tensor matmul. The current W4A4 kernel unpacks 4-bit weights and activations into half-precision tiles, runs SIMD-group matmul, and applies scales to each group of 128 channels. The slowdown was concentrated in the projection switched to W4A4.
+
+| Median GPU time per dispatch | W8A8 | W4A4 gate/up | W4A4 down |
+| --- | ---: | ---: | ---: |
+| Gate/up (ms) | 26.73 | 357.61 | 23.54 |
+| Down (ms) | 12.44 | 11.21 | 189.00 |
+
+Each image was compared with its own seed's full-resolution W8A8 output. PSNR and MAE use straight 8-bit RGB values. SSIM uses non-overlapping 8×8 luminance blocks. Alpha is measured separately.
+
+| Seed | W4A4 projection | RGB PSNR (dB) | Luma SSIM | RGB MAE (0–255) | Alpha PSNR (dB) |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 42 | gate/up | 19.47 | 0.8001 | 11.26 | 68.88 |
+| 42 | down | 24.78 | 0.9150 | 5.11 | 72.10 |
+| 101 | gate/up | 22.10 | 0.8896 | 7.16 | 61.77 |
+| 101 | down | 24.01 | 0.9169 | 5.68 | 66.78 |
+| 202 | gate/up | 19.65 | 0.8284 | 11.49 | 65.94 |
+| 202 | down | 22.71 | 0.8902 | 7.00 | 67.14 |
+
+W4A4 down stayed closer to the W8A8 reference on all three seeds. Keep W8A8 for single-image latency with the current M5 Max kernels. A matched M4 run remains open.
+
+### Reproduce the mixed-precision comparison
+
+Use the default macOS W8A8 and VAE checkpoint paths and place the matching W4A4 checkpoint at the path below. Prepare input directories with `tools/prepare_prompt.py`, the Tokyo text in `DEFAULT_PROMPT` in `tools/baseline_profile_and_dump.py`, size 1824×1216 and seeds 42, 101 and 202. The SHA-256 prefixes for the three `noise.bin` files in that order were `dd641c1cd125c6c4`, `4ccfb3752683b6d3` and `0a2d496218917296`.
+
+```sh
+make -j4 all
+int4=models/diffusion_models/qwen_image_2.1_turbo_w4a4_rtn_g128.safetensors
+for pair in 42-0 42-1 42-2 101-2 101-0 101-1 202-1 202-2 202-0; do
+  seed=${pair%-*}
+  mask=${pair#*-}
+  /usr/bin/time -p -o "build/$pair.time" ./build/qwen_image_native \
+    --mode generate --ref-dir "build/seed-$seed" --width 1824 --height 1216 --steps 8 \
+    --fa-i4 0 --dit-wide-down --vae-mps-stage all --i4-path "$int4" --i4-mask "$mask" \
+    --out-png "build/$pair.png" --json-out "build/$pair.json" > "build/$pair.log"
+done
+for seed in 42 101 202; do
+  python3 tools/eval_img_quality.py --reference "build/$seed-0.png" \
+    "build/$seed-1.png" "build/$seed-2.png"
+done
+```
+
+For per-operator GPU medians, repeat seed 42 separately for each mask with `--steps 2 --profile-dit ops` and separate output paths. The profile covers the second denoising step.
+
+## Experiment 5 · startup and repeat generation
+
+### First image with a precompiled library
+
+The optional `build/qwen_image_native_metallib` executable embeds the Metal 4 tensor library compiled by Xcode. On a compatible GPU it loads the binary library and creates the same initial INT8 compute pipeline as the source build. Both executables create the remaining pipelines on demand. The startup log identifies which library the process actually used.
+
+Four pairs of fresh processes generated the eight-step W8A8 Tokyo image at 1824×1216 on the M5 Max (128 GB, macOS 26.7.3). Both variants used the register's wide-down and VAE settings. The library timer covers loading or compiling the library and creating the initial pipeline. The external process timer ends after PNG output and process exit. The runs shared the normal OS and driver caches.
+
+| Pair | First executable | Source library + pipeline (ms) | Metallib + pipeline (ms) | Source process (s) | Metallib process (s) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | Source | 156.947 | 86.580 | 25.02 | 27.55 |
+| 2 | Metallib | 1.144 | 0.919 | 30.42 | 28.59 |
+| 3 | Metallib | 2.423 | 0.848 | 37.61 | 34.91 |
+| 4 | Source | 1.115 | 0.692 | 38.23 | 38.33 |
+
+Precompilation saved 70.4 ms on the first observed pair and 0.74 ms on average in pairs 2–4. The first pair reflects the cache state on this machine at the start of the trial. Whole-process means were 32.82 s for source and 32.35 s for metallib, with each winning two pairs. All eight PNGs matched the existing W8A8 reference byte for byte. The source build remains the default for single-image generation.
+
+### Three requests in one process
+
+Each process used the same models and 1824×1216 geometry. Image 1 used the Tokyo prompt and seed 42. Image 2 replaced Tokyo with Paris and used seed 101, keeping the 62-token prefix length. Image 3 used the README's apple prompt and seed 202 with a 27-token prefix. Each request rereads its inputs, runs the text encoder, rebuilds text KV, runs all eight denoising steps and writes its own PNG.
+
+The resident mode retains all three models, their work buffers and shape-compatible graphs across requests. A changed prefix length reallocates DiT geometry. The unload control uses the same process and releases each model and its associated buffers after the stage, including the VAE convolution graphs. Process-wide Metal pipelines can be reused in either mode.
+
+| Run | Image 1 (s) | Image 2 (s) | Image 3 (s) | Mean images 2–3 (s) | Mean setup, images 2–3 (s) | Three-image process total (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fresh 1 | 43.70 | 43.64 | 45.17 | 44.41 | 1.955 | 132.51 |
+| Unload 1 | 39.32 | 42.71 | 41.62 | 42.16 | 1.781 | 123.67 |
+| Resident 1, after idle interval | 24.31 | 25.20 | 27.79 | 26.50 | 0.003 | 77.47 |
+| Resident 2 | 40.09 | 36.52 | 39.78 | 38.15 | 0.002 | 116.54 |
+| Unload 2 | 39.11 | 40.45 | 38.46 | 39.45 | 2.306 | 118.05 |
+| Fresh 2 | 35.89 | 36.73 | 37.49 | 37.11 | 1.793 | 110.11 |
+| Resident 3, final-build repeat | 38.65 | 38.71 | 36.06 | 37.39 | 0.003 | 113.58 |
+
+The table follows execution order. Fresh rows time each command through exit and sum all three commands. Batch rows time each image through PNG write and per-image cleanup. A separate process timer includes final teardown. Setup measures checkpoint loading and buffer preparation, including a resize when the text length changes. Graph execution and on-demand compilation are included in stage timings.
+
+A five-minute interruption preceded Resident 1. Its DiT averaged 22.22 s for images 2–3, compared with 32.19 s in Resident 2 using the same prompts and executable. In the uninterrupted second round, retaining the models saved 1.30 s per repeat image compared with unloading in the same process. Separate fresh processes averaged 1.04 s faster than resident in that round. Outside the timed DiT, repeat images averaged 5.96 s resident, 8.60 s with unloading and 7.54 s fresh.
+
+After the second round and the validation tests, a final-build resident repeat averaged 37.39 s per repeat image, including 5.61 s outside the DiT. Across the resident batches, reusing the same geometry reduced model setup below the timer's 0.1 ms reporting precision. Changing the prefix length took 4.6–5.3 ms of preparation. Model residency consistently avoided checkpoint setup, while full-image timings overlapped the fresh-process results. Keep residency opt-in for multi-image workloads.
+
+After each PNG, resident mode held 24.762–24.780 GiB in Metal allocations and about 14.54 GiB of current process RSS. Unload mode held 4.811 GiB in Metal allocations and 0.44–0.45 GiB of current RSS at the same point. These counters describe different views of unified memory. All modes produced the same PNG for each input (SHA-256 prefixes `fea20ec05f4590dd`, `d877a144dbba004e`, `98e213cf4bbd4b1c`).
+
+Metal API Validation also covered a 768×768 resident batch using the precompiled library. Its three requests used one, two and two denoising steps, with a growing prefix and then a different prompt of equal length. Each PNG matched its corresponding fresh source-build output. A matched M4 measurement remains open. Experiment 6 compares ANE projections and GPU attention in one real DiT block.
+
+### Reproduce on Metal
+
+Build both executables with `make -j4 all build/qwen_image_native_metallib`. Use the ordinary W8A8 checkpoints and prepare three same-resolution input directories using `tools/prepare_prompt.py`. For the first-image comparison, use only the first input and run each executable through `/usr/bin/time -p`.
+
+```sh
+./build/qwen_image_native --mode generate --width 1824 --height 1216 --steps 8 \
+  --dit-wide-down --vae-mps-stage all --ref-dir build/tokyo-42 --out-png build/image-1.png \
+  --next-image build/paris-101 build/image-2.png --next-image build/apple-202 build/image-3.png
+```
+
+Add `--unload-between-images` for the low-memory control. For fresh-process timing, run each input separately with `--ref-dir` and `--out-png`. Give each mode its own output paths and use `cmp` on each corresponding pair. The batch prints per-image wall time, Metal allocation and current process RSS after each PNG. In batch mode, `--json-out` describes the first image.
+
+To repeat the two rounds in forward and reverse mode order, run the script below with a new results directory. It times each process, saves logs and PNGs, and compares every output byte for byte against the first round's fresh processes. Extra generation arguments may follow the three input directories.
+
+```sh
+tools/bench_metal_reuse.sh build/reuse-results build/tokyo-42 build/paris-101 build/apple-202
+```
+
+## Experiment 6 · ANE projections with GPU attention
+
+On M5 Max (macOS 26.7.3), keep the image block on the GPU for latency. Across three W8A8 tile sizes, even the smallest increase in median time from offloading a single projection was 5.1 ms. Moving all four projections to ANE took 3.5–3.9× the wall time of the matched GPU block. A matched M4 measurement remains open.
+
+### Matched block replay
+
+The benchmark snapshots the input to image block 0 during the second denoising step of the 1824×1216 Tokyo generation (seed 42, 8,664 image tokens and 62 prefix tokens). Each policy runs the ordinary block code on identical activations, cached prefix K/V and modulation. BF16 attention, normalization, RoPE, ConvRot activation quantization and the projection epilogues run on Metal. The GPU control includes the wide INT8 down projection. There is one warm-up per policy, then six rounds rotating all six policies through each position. Each cell is the median synchronized wall time of six **complete blocks**. Compare policies within a row.
+
+| ANE graph and token tile | Predictions with all four offloaded | All GPU (ms) | QKV only (ms) | Attention out only (ms) | Gate/up only (ms) | Down only (ms) | All four on ANE (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| W8A8, 1,024 | 36 | 78.10 | 113.06 | 94.03 | 136.43 | 162.90 | 274.91 |
+| W8A8, 2,176 | 16 | 68.12 | 101.77 | 82.96 | 132.72 | 143.09 | **262.73** |
+| W8A8, 8,672 | 4 | 72.99 | 99.34 | 78.11 | 149.40 | 135.98 | 273.59 |
+| FP16, 1,024 | 36 | 88.24 | 178.80 | 118.25 | 265.00 | 457.96 | 801.32 |
+
+Each Core ML model performs a fixed-shape 1×1 convolution on the original block-0 checkpoint coefficients. The gate/up model has two outputs. Metal writes the already-quantized input as exact FP16 multiples of 1/128 into a channel-first IOSurface, zero-pads the tail and reads the result from a second shared surface. Core ML and Metal bind the same surfaces, with output identity checked after prediction. The W8A8 graph uses activation quantize/dequantize and stored INT8 weights. The FP16 graph uses the same numerical coefficients. Metal restores the checkpoint's activation and weight scales before applying each original epilogue. This is a serial handoff with an explicit wait in each direction. The reference project also describes a shared-IOSurface GPU/ANE design. [maderix/ANE](https://github.com/maderix/ANE#architecture) · [Core ML pixel-buffer-backed arrays](https://developer.apple.com/documentation/coreml/mlmultiarray/init(pixelbuffer:shape:))
+
+### Transfer, prediction and load costs
+
+| W8A8 tile | Metal pack + wait (ms) | Synchronous Core ML predictions (ms) | Metal unpack, epilogue + wait (ms) |
+| ---: | ---: | ---: | ---: |
+| 1,024 | 18.24 | 199.85 | 22.10 |
+| 2,176 | 13.68 | 201.78 | 14.83 |
+| 8,672 | 10.96 | 210.58 | 10.31 |
+
+These are component medians for the all-four policy. The block timer also includes the surrounding GPU work and synchronization. Cutting predictions from 36 to four roughly halved the time in pack and unpack. The predictions alone still took longer than the complete GPU block.
+
+The benchmark requires a compute plan assigning every convolution to the Neural Engine, with GPU execution disabled for the Core ML predictions. A separate Instruments Core ML trace of one live image block at tile 2,176 captured **16 ANE hardware prediction intervals** (four per model), totaling **185.77 ms**. QKV took about 8.51 ms per prediction, attention out 3.04 ms, gate/up 16.65 ms and down 18.24 ms. This trace is separate from the wall-time series. [Apple MLComputePlan](https://developer.apple.com/documentation/coreml/mlcomputeplan-1w21n)
+
+On the first observed 2,176-token run, loading the four compiled models took 834 ms, compute-plan inspection 790 ms and shared-surface creation 2.9 ms. A later process using the same assets measured 55 ms, 91 ms and 3.3 ms respectively. These setup costs are outside the block medians. Offline export of the four packages and conversion to compiled models are separate from runtime loading.
+
+### Output checks
+
+Replay compares all 35,487,744 BF16 values in the block output and checks each timed repeat byte for byte against its own warm-up. Offloading all four projections produced relative RMS error 0.1436%, cosine similarity 0.999998969 and maximum absolute error 1.0 against the GPU block. Replay restores the control output before continuing denoising. All four replay configurations reproduced the ordinary two-step PNG byte for byte.
+
+A separate eight-step run applied all four ANE projections in **block 0 on every denoising step**, keeping the other 31 blocks and the text prefix on the GPU. Against the matching W8A8 PNG, full-resolution RGB PSNR was 27.63 dB, luminance SSIM 0.9655, RGB MAE 2.58 levels (0–255) and alpha PSNR 72.00 dB. The single fresh-process pair took 25.54 s on GPU and 31.14 s with block 0 offloaded. The block replay provides the repeated latency comparison. Metal API Validation covered a single-tile handoff with the eight padding tokens at the tail.
+
+### Reproduce the comparison
+
+Use the register's W8A8 checkpoints and prepared Tokyo directory. Export only block 0; the measured host used coremltools 9.0 with Python 3.12. The benchmark needs macOS 14.4+ for compute-plan inspection and the same Metal 4 INT8 pipeline as the control.
+
+```sh
+make -j4 build/bench_ane_block
+dit=models/diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors
+python3 tools/export_ane_block.py "$dit" build/ane2176 --tile 2176 --quantized
+for package in build/ane2176/*.mlpackage; do
+  xcrun coremlcompiler compile "$package" build/ane2176
+done
+QWEN_ANE_MODELS=build/ane2176 ./build/bench_ane_block --ane-experiment replay \
+  --mode generate --steps 2 --ref-dir build/tokyo-1824 --width 1824 --height 1216 \
+  --dit-path "$dit" --dit-wide-down --vae-mps-stage all --out-png build/replay.png
+```
+
+The replay log uses masks 1 (QKV), 2 (attention out), 4 (gate/up) and 8 (down), with 0 for GPU and 15 for all four. To measure image differences, switch to `--ane-experiment apply --steps 8` and use a separate output path. Generate the reference with the ordinary executable and identical inputs, then run `tools/eval_img_quality.py --reference` on the two PNGs. For the FP16 comparison export into a new directory without `--quantized`.

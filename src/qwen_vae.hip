@@ -1,6 +1,7 @@
 #include "common.h"
 #include "safetensors.h"
 #include "kernels.h"
+#include <chrono>
 #include <vector>
 #include <string>
 #include <algorithm>
@@ -159,6 +160,7 @@ static uint16_t* pack_conv3x3_wino2x2_bf16_gpu(const uint16_t* src, int C_out, i
 // =============================================================================
 struct VAEResBlock {
     int c_in, c_out;
+    bool graph_conv = false;
     bool use_wino0 = false; // Winograd F(2x2, 3x3) when c_in >= 288
     bool use_wino1 = false; // Winograd F(2x2, 3x3) when c_out >= 288
     float*    d_g0 = nullptr;
@@ -181,6 +183,12 @@ struct VAEUpStage {
 };
 
 struct QwenImage21VAE {
+#ifdef QWEN_METAL
+    MetalVAEConvolutions mps_convs;
+    const MetalVAEAttention mid_attention;
+    explicit QwenImage21VAE(MetalVAEAttention attention = MetalVAEAttention::Native)
+        : mid_attention(attention) {}
+#endif
     float* d_lat_mean = nullptr;
     float* d_lat_std = nullptr;
 
@@ -236,11 +244,11 @@ struct QwenImage21VAE {
 
     ~QwenImage21VAE() { free_all(); }
 
-    void load(const std::string& path) {
+    void load(const std::string& path, unsigned mps_up_mask = 0) {
         SafeTensorsFile st;
         st.open_file(path);
 #ifdef QWEN_METAL
-        printf("[VAE] Loading %s (direct NHWC convolutions)...\n", path.c_str());
+        printf("[VAE] Loading %s (NHWC convolutions, MPSGraph up-stage mask 0x%x)...\n", path.c_str(), mps_up_mask);
 #else
         printf("[VAE] Loading %s (packing Winograd F(2x2,3x3) + Exact-2x2-Up2x + NHWC WMMA tiles)...\n", path.c_str());
 
@@ -275,7 +283,14 @@ struct QwenImage21VAE {
         d_conv1_w = pack_conv3x3_bf16_gpu((const uint16_t*)st.data_ptr("decoder.conv1.weight"), 1152, 64, 64, 16);
         d_conv1_b = st.upload_bf16_as_f32_gpu("decoder.conv1.bias");
 
-        auto load_res = [&](VAEResBlock& R, const std::string& pref, int ci, int co) {
+        auto load_conv = [&](const std::string& name, int co, int ci, bool winograd, bool graph) {
+            if (graph) return st.upload_gpu<uint16_t>(name); // OIHW in the checkpoint
+            const auto* src = static_cast<const uint16_t*>(st.data_ptr(name));
+            return winograd ? pack_conv3x3_wino2x2_bf16_gpu(src, co, ci)
+                            : pack_conv3x3_bf16_gpu(src, co, ci, 144, 48);
+        };
+        auto load_res = [&](VAEResBlock& R, const std::string& pref, int ci, int co, bool graph = false) {
+            R.graph_conv = graph;
             R.c_in = ci; R.c_out = co;
             // Roofline-optimal dispatch: Winograd F(2x2,3x3) for C_in >= 576 (mid/up0/up1/up2/up3.res0);
             // 8x16-tiled Ping-Pong Direct 3x3 for C_in <= 288 (up3 288->288, up4 288->144 & 144->144)!
@@ -284,14 +299,10 @@ struct QwenImage21VAE {
             R.use_wino1 = (co >= 576);
 #endif
             R.d_g0 = st.upload_bf16_as_f32_gpu(pref + "residual.0.gamma");
-            const uint16_t* w0_src = (const uint16_t*)st.data_ptr(pref + "residual.2.weight");
-            R.d_w0 = R.use_wino0 ? pack_conv3x3_wino2x2_bf16_gpu(w0_src, co, ci)
-                                 : pack_conv3x3_bf16_gpu(w0_src, co, ci, 144, 48);
+            R.d_w0 = load_conv(pref + "residual.2.weight", co, ci, R.use_wino0, graph);
             R.d_b0 = st.upload_bf16_as_f32_gpu(pref + "residual.2.bias");
             R.d_g1 = st.upload_bf16_as_f32_gpu(pref + "residual.3.gamma");
-            const uint16_t* w1_src = (const uint16_t*)st.data_ptr(pref + "residual.6.weight");
-            R.d_w1 = R.use_wino1 ? pack_conv3x3_wino2x2_bf16_gpu(w1_src, co, co)
-                                 : pack_conv3x3_bf16_gpu(w1_src, co, co, 144, 48);
+            R.d_w1 = load_conv(pref + "residual.6.weight", co, co, R.use_wino1, graph);
             R.d_b1 = st.upload_bf16_as_f32_gpu(pref + "residual.6.bias");
             if (ci != co) {
                 R.d_w_sc = st.upload_gpu<uint16_t>(pref + "shortcut.weight");
@@ -315,14 +326,15 @@ struct QwenImage21VAE {
             up[s].c_out = cout_s[s];
             up[s].has_up = (s < 4);
             up[s].dupup_mode = dmode[s];
+            bool graph = (mps_up_mask & (1u << s)) != 0;
             for (int r = 0; r < 3; ++r) {
                 std::string rp = "decoder.upsamples." + std::to_string(s) + ".upsamples." + std::to_string(r) + ".";
-                load_res(up[s].res[r], rp, (r == 0) ? cin_s[s] : cout_s[s], cout_s[s]);
+                load_res(up[s].res[r], rp, (r == 0) ? cin_s[s] : cout_s[s], cout_s[s], graph);
             }
             if (up[s].has_up) {
                 std::string up_p = "decoder.upsamples." + std::to_string(s) + ".upsamples.3.resample.1.";
 #ifdef QWEN_METAL
-                up[s].d_w_up2x = pack_conv3x3_bf16_gpu((const uint16_t*)st.data_ptr(up_p + "weight"), cout_s[s], cout_s[s], 144, 48);
+                up[s].d_w_up2x = load_conv(up_p + "weight", cout_s[s], cout_s[s], false, graph);
 #else
                 up[s].d_w_up2x = pack_conv_up2x_2x2_bf16_gpu((const uint16_t*)st.data_ptr(up_p + "weight"), cout_s[s], cout_s[s]);
 #endif
@@ -382,7 +394,13 @@ struct QwenImage21VAE {
         alloc(d_mid_q,      (size_t)M0 * 1152 * sizeof(uint16_t));
         alloc(d_mid_k,      (size_t)M0 * 1152 * sizeof(uint16_t));
         alloc(d_mid_v,      (size_t)M0 * 1152 * sizeof(uint16_t));
-        alloc(d_mid_scores, (size_t)M0 * M0 * sizeof(uint16_t));
+        size_t score_rows = M0;
+#ifdef QWEN_METAL
+        if (mid_attention == MetalVAEAttention::Tiled)
+            score_rows = std::min(M0, metal_vae_attention_rows);
+        if (mid_attention == MetalVAEAttention::SDPA) score_rows = 0;
+#endif
+        if (score_rows) alloc(d_mid_scores, score_rows * M0 * sizeof(uint16_t));
 
         alloc(d_out_rgba_bf16, (size_t)H * W * 4 * sizeof(uint16_t));
         alloc(d_out_rgba_f32,  (size_t)H * W * 4 * sizeof(float));
@@ -391,7 +409,13 @@ struct QwenImage21VAE {
 
     void run_conv3x3(const uint16_t* in, const uint16_t* w, const float* b,
                      const uint16_t* resid, uint16_t* out,
-                     int H, int W, int C_in, int C_out, bool use_wino, bool add_resid, hipStream_t st) {
+                     int H, int W, int C_in, int C_out, bool use_wino, bool add_resid, hipStream_t st, bool graph = false) {
+#ifdef QWEN_METAL
+        if (graph) {
+            mps_convs.run(in, w, b, resid, out, H, W, C_in, C_out, false);
+            return;
+        }
+#endif
 #ifndef QWEN_METAL
         if (use_wino) {
             launch_vae_conv3x3_wino2x2_144(in, w, b, resid, out, d_wino_v, d_wino_m, H, W, C_in, C_out, add_resid, st);
@@ -409,14 +433,27 @@ struct QwenImage21VAE {
             resid_ptr = d_buf_sc;
         }
         launch_vae_rmsnorm(in_ptr, R.d_g0, d_buf_b, M, R.c_in, true, st);
-        run_conv3x3(d_buf_b, R.d_w0, R.d_b0, nullptr, out_ptr, H, W, R.c_in, R.c_out, R.use_wino0, false, st);
+        run_conv3x3(d_buf_b, R.d_w0, R.d_b0, nullptr, out_ptr, H, W, R.c_in, R.c_out, R.use_wino0, false, st, R.graph_conv);
         launch_vae_rmsnorm(out_ptr, R.d_g1, d_buf_b, M, R.c_out, true, st);
-        run_conv3x3(d_buf_b, R.d_w1, R.d_b1, resid_ptr, out_ptr, H, W, R.c_out, R.c_out, R.use_wino1, true, st);
+        run_conv3x3(d_buf_b, R.d_w1, R.d_b1, resid_ptr, out_ptr, H, W, R.c_out, R.c_out, R.use_wino1, true, st, R.graph_conv);
     }
 
-    void decode(const float* d_latent_nchw, int H, int W, bool unscale_latent, hipStream_t st = 0) {
+    void decode(const float* d_latent_nchw, int H, int W, bool unscale_latent, hipStream_t st = 0, bool profile = false) {
         int h = H / 16, w = W / 16;
         int M = h * w;
+
+        using Clock = std::chrono::steady_clock;
+        auto start = Clock::time_point{};
+        if (profile) {
+            HIP_CHECK(hipDeviceSynchronize());
+            start = Clock::now();
+        }
+        auto finish_stage = [&](const char* name) {
+            HIP_CHECK(hipDeviceSynchronize());
+            auto end = Clock::now();
+            printf("[VAE profile] %s %.3f ms\n", name, std::chrono::duration<double, std::milli>(end - start).count());
+            start = end;
+        };
 
         launch_vae_nchw_to_nhwc(d_latent_nchw,
                                 unscale_latent ? d_lat_mean : nullptr,
@@ -429,15 +466,53 @@ struct QwenImage21VAE {
         launch_vae_rmsnorm(d_buf_c, d_mid_norm, d_buf_b, M, 1152, false, st);
         launch_gemm_bf16(d_buf_b, d_mid_qkv_w, d_mid_qkv_b, nullptr, d_mid_qkv, M, 3456, 1152, 1.0f, false, true, false, st);
         launch_vae_split_qkv(d_mid_qkv, d_mid_q, d_mid_k, d_mid_v, M, 1152, st);
-        launch_gemm_bf16(d_mid_q, d_mid_k, nullptr, nullptr, d_mid_scores, M, M, 1152, 1.0f / sqrtf(1152.0f), false, false, false, st);
-        launch_vae_row_softmax(d_mid_scores, M, st);
-        launch_gemm_bf16(d_mid_scores, d_mid_v, nullptr, nullptr, d_buf_b, M, 1152, M, 1.0f, true, false, false, st);
+        Clock::time_point attention_start;
+        if (profile) {
+            HIP_CHECK(hipDeviceSynchronize());
+            attention_start = Clock::now();
+        }
+#ifdef QWEN_METAL
+        if (mid_attention == MetalVAEAttention::SDPA) {
+            // VAE attention has one 1152-channel head, with a contiguous row per spatial position.
+            if (!metal_try_sdpa(d_mid_q, d_mid_k, d_mid_v, d_buf_b, M, M, 1, true, 1152)) {
+                fprintf(stderr, "MPSGraph BF16 VAE attention is unavailable.\n");
+                exit(1);
+            }
+        } else if (mid_attention == MetalVAEAttention::Tiled) {
+            metal_vae_tiled_attention(d_mid_q, d_mid_k, d_mid_v, d_mid_scores, d_buf_b, M, 1152);
+        } else
+#endif
+        {
+            launch_gemm_bf16(d_mid_q, d_mid_k, nullptr, nullptr, d_mid_scores, M, M, 1152, 1.0f / sqrtf(1152.0f), false, false, false, st);
+            launch_vae_row_softmax(d_mid_scores, M, st);
+            launch_gemm_bf16(d_mid_scores, d_mid_v, nullptr, nullptr, d_buf_b, M, 1152, M, 1.0f, true, false, false, st);
+        }
+        if (profile) {
+            HIP_CHECK(hipDeviceSynchronize());
+            printf("[VAE profile] mid.attention %.3f ms\n",
+                   std::chrono::duration<double, std::milli>(Clock::now() - attention_start).count());
+        }
         launch_gemm_bf16(d_buf_b, d_mid_proj_w, d_mid_proj_b, d_buf_c, d_buf_a, M, 1152, 1152, 1.0f, false, true, true, st);
         run_resblock(mid_res2, d_buf_a, d_buf_c, h, w, st);
         std::swap(d_buf_a, d_buf_c);
 
+        if (profile) finish_stage("mid");
+        const char* stage_names[] = {"up0", "up1", "up2", "up3", "up4"};
         for (int s = 0; s < 5; ++s) {
             const auto& U = up[s];
+#ifdef QWEN_METAL
+            if (U.res[0].graph_conv) {
+                // Keep graph inputs distinct from its output, including the residual.
+                run_resblock(U.res[0], d_buf_a, d_buf_c, h, w, st);
+                run_resblock(U.res[1], d_buf_c, d_buf_sc, h, w, st);
+                run_resblock(U.res[2], d_buf_sc, d_buf_c, h, w, st);
+                if (U.has_up)
+                    mps_convs.run(d_buf_c, U.d_w_up2x, U.d_b_up, nullptr, d_buf_b,
+                                  h, w, U.c_out, U.c_out, true);
+                else
+                    std::swap(d_buf_a, d_buf_c);
+            } else
+#endif
             if (U.has_up) {
                 // Zero-copy stage ping-pong: d_buf_a stays untouched as stage input for DupUp3D!
                 // res[0]: d_buf_a -> d_buf_c; res[1], res[2]: in-place on d_buf_c; up2x: d_buf_c -> d_buf_b; dupup(d_buf_a) += d_buf_b!
@@ -446,20 +521,24 @@ struct QwenImage21VAE {
                 run_resblock_safe(U.res[2], d_buf_c, d_buf_c, h, w, st);
 
                 launch_vae_conv_up2x_2x2_144(d_buf_c, U.d_w_up2x, U.d_b_up, d_buf_b, h, w, U.c_out, U.c_out, st);
-                launch_vae_dupup_add(d_buf_b, d_buf_a, h, w, U.c_in, U.c_out, U.dupup_mode, st);
-                h *= 2;
-                w *= 2;
-                std::swap(d_buf_a, d_buf_b);
             } else {
                 run_resblock_safe(U.res[0], d_buf_a, d_buf_a, h, w, st);
                 run_resblock_safe(U.res[1], d_buf_a, d_buf_a, h, w, st);
                 run_resblock_safe(U.res[2], d_buf_a, d_buf_a, h, w, st);
+            }
+            if (U.has_up) {
+                launch_vae_dupup_add(d_buf_b, d_buf_a, h, w, U.c_in, U.c_out, U.dupup_mode, st);
+                h *= 2;
+                w *= 2;
+                std::swap(d_buf_a, d_buf_b);
+                if (profile) finish_stage(stage_names[s]);
             }
         }
 
         launch_vae_rmsnorm(d_buf_a, d_head_g, d_buf_b, h * w, 144, true, st);
         launch_vae_head_conv3x3_144to4(d_buf_b, d_head_w, d_head_b, d_out_rgba_bf16, h, w, st);
         launch_vae_postprocess_rgba(d_out_rgba_bf16, d_out_rgba_f32, d_out_rgba_u8, h, w, st);
+        if (profile) finish_stage(stage_names[4]);
     }
 
 private:

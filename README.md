@@ -152,6 +152,8 @@ RDNA 3.5 has no mixed `iu8×iu4` WMMA instruction; only symmetric `iu4×iu4` (`s
 
 ### macOS with Apple silicon
 
+Before benchmarking a Metal change, check the six completed experiments for the closest measured variant, its result and the command to reproduce it. [Metal experiment register](docs/metal-performance.md)
+
 Install the Xcode Command Line Tools and build from the repository root. The executable embeds its Metal shader source and compiles it through the system Metal framework on launch. The numerical tests run on the GPU and use generated inputs, so you can check the backend before downloading weights. Use `MTL_DEBUG_LAYER=1 make test-metal` to check Metal resource bindings as well.
 
 ```bash
@@ -184,11 +186,96 @@ python3 tools/prepare_prompt.py --tokenizer build/tokenizer \
   --width 768 --height 768 --out-png apple.png --json-out metrics.json
 ```
 
-On an M5 Max, the 768×768 example above took 58.6 seconds of measured compute for the text encoder, eight DiT steps and VAE decode. The timer excludes checkpoint loading and warmup. The largest sampled Metal allocation total was 7.20 GiB, and peak process RSS was 14.41 GiB. The 1824×1216 Tokyo example (seed 42, eight steps) also completed. Its RGB output, resized to 912×608 with Lanczos, measured 26.22 dB PSNR against the repository’s AMD W8A8 JPEG preview.
+The default uses W8A8 projections and BF16 attention. On macOS 26.4 or later, a build with the macOS 26 SDK can use Metal 4 INT8 matrix multiplication. This path uploads row-major checkpoint weights directly and scales the INT32 dot products in the same kernel. The startup line reports the selected W8A8 kernel. GPUs without the tensor pipeline use SIMD-group matrix tiles. On Apple GPU family 9 or later with macOS 15 or later and a matching SDK, image tokens use MPSGraph scaled dot-product attention on the existing Metal buffers.
 
-The default uses W8A8 projections and BF16 attention inputs. The Metal projection kernel unpacks quantized operands into SIMD-group matrix tiles and accumulates in FP32. Metal also supports the repository's H256 W4A4 checkpoints with group sizes 64, 128 or 256, per-projection `--i4-mask`, optional rank-32 SVDQuant, and `--fa-i4 1` or `2`. For all four W4A4 projections, pass `--i4-path PATH --i4-mask 15`. With a partial mask or skipped blocks, also supply the matching INT8 DiT checkpoint.
+Metal `generate` runs the text encoder, eight scheduled DiT steps for this example, and one VAE decode. For warmed benchmarks, add `--warmup` to run an extra text encode, DiT step and VAE decode before their respective timers. The metrics JSON records the warmup setting.
+
+On an M5 Max running macOS 26.7.3, two runs of the 768×768 apple example used the same prompt, noise, checkpoints and eight-step schedule for each version. Compute measures the text encoder, DiT and VAE. Process time measures startup through PNG output and includes checkpoint loading and any warmup.
+
+| 768×768 W8A8 | Previous default (`6fe0ada`, with warmup) | Optimized default |
+| --- | ---: | ---: |
+| Eight DiT steps | 49.03–61.05 s | 3.97–3.99 s |
+| VAE decode | 9.98–11.99 s | 9.73–9.85 s |
+| Total compute | 59.14–73.15 s | 13.86–13.96 s |
+| Process time | 96.60–102.80 s | 16.04–16.33 s |
+
+A separate optimized run with `--warmup` took 14.66 s of compute and 27.80 s of process time. All three optimized runs produced identical PNGs. Against the previous Metal output, RGB PSNR was 44.90 dB and mean absolute error was 0.38 on the 0–255 scale. Peak sampled Metal allocation was 7.20 GiB.
+
+The 1824×1216 Tokyo example (seed 42, eight steps) took 72.73 s of compute and 75.84 s from startup through PNG output. Its VAE decode accounted for 48.23 s. The warmed run took 72.85 s of compute and produced the same PNG. The previous Metal run recorded 565.31 s of compute. Full-resolution RGB PSNR between the two outputs was 29.29 dB. Against the repository's AMD W8A8 JPEG preview, after Lanczos resizing to 912×608, the previous and optimized Metal outputs measured 26.22 dB and 24.86 dB respectively.
+
+Metal also supports the repository's H256 W4A4 checkpoints with group sizes 64, 128 or 256, per-projection `--i4-mask`, optional rank-32 SVDQuant, and `--fa-i4 1` or `2`. For all four W4A4 projections, pass `--i4-path PATH --i4-mask 15`. With a partial mask or skipped blocks, also supply the matching INT8 DiT checkpoint.
+
+For 1824×1216 single-image latency on M5 Max, use W8A8 MLP projections. Switching gate/up or down to W4A4-g128 saved DiT memory but increased generation time across three seeds. [Mixed-precision timings, allocations and image comparisons](docs/metal-performance.md#experiment-4--mixed-int4int8-mlp-projections)
 
 Metal supports `generate`, `verify`, `te`, and `trace`. For a numerical comparison, run `--mode verify --ref-dir DIR --out-dir DIR` with a matching ComfyUI reference export and image dimensions. Then run `python3 tools/verify_parity.py --bundle PATH/TO/ref_bundle.pt --nat-dir DIR` on the resulting dumps. The AMD-specific `pmc` mode and `--fa-variant` tuning options require HIP.
+
+#### VAE convolution experiment
+
+Add `--vae-mps-stage up2` to run the 3×3 convolutions in that decoder stage on the GPU with MPSGraph. The selector accepts `up0` through `up4`, or `all` for all five stages. It requires Apple GPU family 9 or later and macOS 15 or later with a matching SDK. The graphs bind the existing NHWC buffers, take the checkpoint's BF16 weights in OIHW order, and accumulate bias and any residual in FP32 before rounding to BF16. The 2× upsampling convolution repeats each input pixel before applying zero padding.
+
+For an A/B comparison, run the same prepared prompt directory with and without `--vae-mps-stage all`. Measure startup through PNG output with `/usr/bin/time -p`. Use `--profile-vae` in a separate run to synchronize the GPU at each stage boundary. The `mid` measurement includes the input projection and `up4` includes the RGBA output head.
+
+The separate `--vae-mid-attention native|sdpa|tiled` switch controls bottleneck attention. The default is `native`. Select `sdpa` for fused MPSGraph attention on Apple GPU family 9+ with macOS 15+, or `tiled` for query stripes on the Metal 4 tensor pipeline. Both alternatives reduce the score workspace and can change the PNG slightly. [Decode timings, memory and image comparisons](docs/metal-performance.md#experiment-2--vae-bottleneck-attention)
+
+Replaying the same denoised 1824×1216 Tokyo latent on an M5 Max gave the following first-decode times. Each column starts a new process. The timer covers graph creation on first use.
+
+| Decoder stage | Native Metal | MPSGraph in `up2` | MPSGraph in all five stages |
+| --- | ---: | ---: | ---: |
+| mid | 1.38 s | 1.37 s | 1.39 s |
+| up0 | 2.11 s | 2.10 s | 0.12 s |
+| up1 | 8.19 s | 8.24 s | 0.37 s |
+| up2 | 9.45 s | 0.63 s | 0.63 s |
+| up3 | 9.40 s | 9.50 s | 0.67 s |
+| up4 | 6.28 s | 6.53 s | 0.67 s |
+| **VAE decode** | **36.81 s** | **28.37 s** | **3.86 s** |
+
+On the native path, Metal's GPU start and end timestamps accounted for 9.41 s of the 9.45 s spent in `up2`, across 24 command buffers. Replacing just that stage saved 8.44 s per decode.
+
+Full eight-step W8A8 runs on the same M5 Max (macOS 26.7.3) used seed 42, two fresh processes per configuration, and neither model warmup nor stage profiling. Each resolution used the same input files across runs. Speedup is the ratio of mean process times, including checkpoint loading and writing the RGBA PNG. The OS file cache was shared across runs.
+
+| Resolution | Native process | All five stages with MPSGraph | Speedup | Native VAE → MPSGraph VAE |
+| --- | ---: | ---: | ---: | ---: |
+| 768×768 | 16.79–19.90 s | 7.22–7.29 s | 2.53× | 10.52–11.09 s → 0.99–1.00 s |
+| 1824×1216 | 76.73–80.19 s | 28.88–38.10 s | 2.34× | 49.08–49.62 s → 4.33–6.04 s |
+
+At 1824×1216, the eight DiT steps took 22.29 s and 29.81 s in the two MPSGraph VAE runs. Peak sampled Metal allocation increased from 7.31 to 10.35 GiB. At 768×768 it was 7.20 GiB in both configurations. Against each native PNG, full-resolution RGB PSNR was 61.97 dB at 768×768 and 62.30 dB at 1824×1216. Mean absolute RGB error was 0.041 and 0.038 respectively on the 0–255 scale. The largest alpha difference was one level in both images. Each configuration reproduced its own PNG byte for byte.
+
+#### DiT operator and command-buffer experiments
+
+On M5 Max, the all-GPU INT8 path was faster than offloading any of the four image-block projections to ANE. The dedicated benchmark measures a complete block with shared IOSurfaces and GPU attention. [ANE hardware trace, timing and image quality](docs/metal-performance.md#experiment-6--ane-projections-with-gpu-attention)
+
+To generate several images at the same resolution on Metal, append `--next-image INPUT_DIR OUTPUT.png` for each additional request. The CLI retains the text encoder, DiT, VAE and reusable graphs between images. Each input directory supplies its own prompt, noise and schedule. Add `--unload-between-images` to release each model after its stage and reduce resident memory. The optional target `make build/qwen_image_native_metallib` embeds the precompiled Metal 4 tensor kernels. [Startup and repeat-generation measurements](docs/metal-performance.md#experiment-5--startup-and-repeat-generation)
+
+For Metal `--mode generate`, add `--profile-dit ops` or `--profile-dit batches` to an existing generation command. The profiler measures the second denoising step, or the first step for a one-step run. Use at least two steps to measure with the prefix KV cache filled. Operator mode synchronizes each dispatch and reports the median GPU time for each operator. Batch mode preserves the usual submission cadence and measures the interval from the first underlying Metal command buffer's GPU start to the last buffer's GPU end in each batch. It reports the gaps between consecutive batches separately. Use a fresh run with profiling disabled for end-to-end timings.
+
+The optional `--dit-wide-down` switch uses a 64×128 output tile in the W8A8 MLP down projection for sequences longer than 512 tokens. The GPU processes up to eight adjacent token tiles for each group of output channels. This reuses checkpoint weights in their existing layout. The switch requires the Metal 4 INT8 pipeline and 32 KiB of threadgroup memory. To reproduce the A/B, use the same prompt directory, eight-step schedule and `--vae-mps-stage all` for both runs, and enable `--dit-wide-down` in one.
+
+Add `--dit-mlp-row-quant` to select the 512-thread BF16-to-INT8 row quantizer between SwiGLU and the down projection in W8A8 image MLPs. It uses one scale across all 12,288 channels of each token. The option requires a Metal pipeline that supports 512 threads per group. [MLP timings, output checks and eight-step comparisons](docs/metal-performance.md#experiment-3--swiglu-to-mlp-down)
+
+On an M5 Max at 1824×1216 (8,664 image tokens and 62 prefix tokens), one instrumented W8A8 run measured 27.03 ms for attention, 20.56 ms for MLP gate/up, 12.12 ms for MLP down, 9.63 ms for QKV and 3.51 ms for attention output per image block (medians over 32 blocks). The 128 activation quantization dispatches had a median of 0.90 ms. A separate run with normal batching measured 35.80 ms between 25 GPU batches over one step. Two trials that split attention into 2,048- or 4,096-query chunks or groups of eight heads took 33.84–35.46 ms per block against 29.99–30.34 ms for the original MPSGraph attention in the same trials. Deferring waits across DiT batches gave mean process times of 30.36 s versus 29.76 s for synchronous submission, with two runs each.
+
+In the tile sweep, 32×64 and 64×32 were slower than 64×64 on all four image projections. The 12,288-to-4,096 MLP down projection benefited from wider output tiles. A 64×128 cooperative-tensor register output also improved MLP down over the original 64×64 tile, but slowed QKV and gate/up in both trials. In a separate weight-layout sweep, the checkpoint-layout 64×128 kernel took 10.51–10.67 ms on MLP down, ahead of all tested transposed layouts. On identical inputs from eight evenly spaced blocks of the second denoising step, four alternating dispatches per kernel and block gave median-of-block-medians of 12.48 ms for the original kernel and 10.06 ms for the wide kernel. The wide kernel was faster in each block, and every BF16 output matched byte for byte.
+
+Ten unprofiled runs interleaved five fresh processes per setting using the Tokyo prompt, seed 42, eight steps, and MPSGraph VAE. Both settings used the same executable and shared OS file cache. Every PNG matched the prior VAE experiment byte for byte.
+
+| M5 Max, 1824×1216 | Original 64×64 | Wide MLP down |
+| --- | ---: | ---: |
+| Process time, mean | 32.78 s | 31.22 s |
+| Process time, median | 34.10 s | 31.82 s |
+| Process time, range | 28.67–34.80 s | 28.65–33.31 s |
+| Eight DiT steps, mean | 25.95 s | 24.42 s |
+| Runs below 30 s | 1 of 5 | 1 of 5 |
+| Peak sampled Metal allocation | 10.35 GiB | 10.35 GiB |
+
+A second experiment interleaved three fresh processes each for the original, wide down, and wide down plus a paired gate/up kernel. The prototype interleaved 32 gate and 32 up weight rows at load time and used one 64-column matrix product per tile. Reusing the original SwiGLU epilogue preserved BF16 rounding. In a separate operator comparison, the median over eight block medians fell from 35.99 to 31.91 ms. Each block used four alternating measurements per kernel on identical inputs, with all BF16 elements checked.
+
+| M5 Max, 1824×1216, three runs each | Original | Wide down | Wide down + paired gate/up |
+| --- | ---: | ---: | ---: |
+| Process time, mean | 35.28 s | 34.72 s | 35.19 s |
+| Process time, median | 34.85 s | 32.53 s | 32.41 s |
+| Eight DiT steps, mean | 28.21 s | 26.07 s | 26.13 s |
+
+All nine Tokyo PNGs matched the reference byte for byte. The combined prototype also matched the 768×768 apple reference. Pairing gate/up gave no consistent end-to-end gain over wide down, so only the wide down switch is included.
 
 ### Linux with AMD RDNA 3.5
 
