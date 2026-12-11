@@ -45,7 +45,7 @@ struct Surface {
     }
 };
 
-void check_plan(NSURL* url, MLModelConfiguration* config, int convolutions) {
+int check_plan(NSURL* url, MLModelConfiguration* config, int parts, bool w4a4_down) {
     auto ready = dispatch_semaphore_create(0);
     __block MLComputePlan* plan = nil;
     __block NSError* error = nil;
@@ -56,10 +56,13 @@ void check_plan(NSURL* url, MLModelConfiguration* config, int convolutions) {
     }];
     dispatch_semaphore_wait(ready, DISPATCH_TIME_FOREVER);
     if (!plan) throw failure(@"compute plan", error);
-    int seen = 0;
+    int convolutions = 0, splits = 0, additions = 0;
     for (MLModelStructureProgramOperation* op in plan.modelStructure.program.functions[@"main"].block.operations) {
         NSString* name = [op.operatorName componentsSeparatedByString:@"."].lastObject;
-        if (![name isEqual:@"conv"] && ![name isEqual:@"quantize"] && ![name isEqual:@"dequantize"]) continue;
+        const bool conv = [name isEqual:@"conv"];
+        const bool split = w4a4_down && [name isEqual:@"split"];
+        const bool add = w4a4_down && [name isEqual:@"add"];
+        if (!conv && !split && !add && ![name isEqual:@"quantize"] && ![name isEqual:@"dequantize"]) continue;
         auto usage = [plan computeDeviceUsageForMLProgramOperation:op];
         if (![usage.preferredComputeDevice isKindOfClass:MLNeuralEngineComputeDevice.class]) {
             auto supported = [NSMutableArray<NSString*> array];
@@ -70,20 +73,26 @@ void check_plan(NSURL* url, MLModelConfiguration* config, int convolutions) {
                             [supported componentsJoinedByString:@","]];
             throw std::runtime_error(message.UTF8String);
         }
-        seen += [name isEqual:@"conv"];
+        convolutions += conv;
+        splits += split;
+        additions += add;
     }
-    if (seen != convolutions) throw std::runtime_error("Unexpected convolution count in compute plan");
+    const bool ordinary = convolutions == parts && splits == 0 && additions == 0;
+    const bool split_down = w4a4_down && convolutions == 96 && splits == 1 && additions == 95;
+    if (!ordinary && !split_down) throw std::runtime_error("Unexpected projection structure in compute plan");
+    return convolutions;
 }
 
 struct Linear {
     MLModel* model;
     std::unique_ptr<Surface> input;
     std::vector<Surface> outputs;
+    NSArray<NSString*>* output_keys;
     MLDictionaryFeatureProvider* features;
     MLPredictionOptions* options;
     int tile;
 
-    Linear(NSURL* url, id<MTLDevice> device, int k, int n, int parts) {
+    Linear(NSURL* url, id<MTLDevice> device, int k, int n, int parts, bool w4a4_down) {
         auto config = [MLModelConfiguration new];
         config.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
         NSError* error = nil;
@@ -92,7 +101,7 @@ struct Linear {
         if (!model) throw failure(url.path, error);
         double load_ms = elapsed(start);
         start = Clock::now();
-        check_plan(url, config, parts);
+        int convolutions = check_plan(url, config, parts, w4a4_down);
         double plan_ms = elapsed(start);
         start = Clock::now();
         auto x = model.modelDescription.inputDescriptionsByName[@"x"].multiArrayConstraint;
@@ -104,18 +113,23 @@ struct Linear {
         if (!features) throw failure(@"input features", error);
         options = [MLPredictionOptions new];
         NSMutableDictionary* backings = [NSMutableDictionary dictionary];
+        auto descriptions = model.modelDescription.outputDescriptionsByName;
+        if (descriptions.count != size_t(parts)) throw std::runtime_error("Unexpected projection output count");
+        auto keys = [NSMutableArray<NSString*> arrayWithCapacity:parts];
         for (int i = 0; i < parts; ++i) {
-            NSString* key = [NSString stringWithFormat:@"y%d", i];
-            auto y = model.modelDescription.outputDescriptionsByName[key].multiArrayConstraint;
+            NSString* key = w4a4_down ? descriptions.allKeys.firstObject : [NSString stringWithFormat:@"y%d", i];
+            [keys addObject:key];
+            auto y = descriptions[key].multiArrayConstraint;
             if (y.shape.count != 4 || y.shape[1].intValue != n || y.shape[3].intValue != tile ||
                 y.dataType != MLMultiArrayDataTypeFloat16)
                 throw std::runtime_error("Unexpected projection output");
             outputs.emplace_back(y.shape, device);
             backings[key] = outputs.back().array;
         }
+        output_keys = keys;
         options.outputBackings = backings;
         printf("[ANE load] %s tile=%d load=%.3f plan=%.3f surfaces=%.3f ms planned_ane_convs=%d\n",
-               url.lastPathComponent.UTF8String, tile, load_ms, plan_ms, elapsed(start), parts);
+               url.lastPathComponent.UTF8String, tile, load_ms, plan_ms, elapsed(start), convolutions);
     }
 
     void predict() {
@@ -123,7 +137,7 @@ struct Linear {
         auto result = [model predictionFromFeatures:features options:options error:&error];
         if (!result) throw failure(@"prediction", error);
         for (size_t i = 0; i < outputs.size(); ++i) {
-            auto array = [result featureValueForName:[NSString stringWithFormat:@"y%zu", i]].multiArrayValue;
+            auto array = [result featureValueForName:output_keys[i]].multiArrayValue;
             if (array != outputs[i].array && (!array.pixelBuffer ||
                 CVPixelBufferGetIOSurface(array.pixelBuffer) != CVPixelBufferGetIOSurface(outputs[i].array.pixelBuffer)))
                 throw std::runtime_error("Core ML did not return the requested IOSurface output");
@@ -233,7 +247,7 @@ void run_ane_block(uint16_t* x, int rows, int step, bool apply, const std::funct
             for (int i = first; i < 4; ++i) {
                 auto file = [NSString stringWithFormat:@"%s.mlmodelc", labels[i]];
                 models[i] = std::make_unique<Linear>([root URLByAppendingPathComponent:file], device,
-                    i == 3 ? 12288 : 4096, i == 0 || i == 2 ? 12288 : 4096, i == 2 ? 2 : 1);
+                    i == 3 ? 12288 : 4096, i == 0 || i == 2 ? 12288 : 4096, i == 2 ? 2 : 1, first == 3);
             }
         }
         if (apply) {
