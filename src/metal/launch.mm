@@ -1,6 +1,7 @@
 #include "kernels.h"
 #include "parameters.h"
 #include <algorithm>
+#include <cmath>
 
 // One-dimensional kernels dispatch an exact number of elements. Matrix and
 // reduction kernels own their threadgroup shape and handle their own tails.
@@ -185,6 +186,20 @@ void launch_vae_rmsnorm(const uint16_t* x, const float* gamma, uint16_t* out, in
 void launch_vae_dupup_add(uint16_t* out, const uint16_t* x, int h, int width, int ci, int co, int mode,
                           hipStream_t) {
     elements("shortcut", size_t(4) * h * width * co, out, x, width, ci, co, mode);
+}
+void metal_vae_tiled_attention(const uint16_t* q, const uint16_t* k, const uint16_t* v,
+                               uint16_t* scores, uint16_t* out, int tokens, int channels) {
+    const float scale = 1.f / std::sqrt(float(channels));
+    for (int start = 0; start < tokens; start += metal_vae_attention_rows) {
+        int rows = std::min(metal_vae_attention_rows, tokens - start);
+        int groups_y = (rows + 31) / 32;
+        size_t offset = size_t(start) * channels;
+        groups("vae_attention_qk", (tokens + 63) / 64, groups_y, 128,
+               q + offset, k, scores, rows, tokens, channels, scale);
+        groups("softmax_rows", rows, 1, 32, scores, tokens);
+        groups("vae_attention_pv", (channels + 63) / 64, groups_y, 128,
+               scores, v, out + offset, rows, channels, tokens, 1.f);
+    }
 }
 void launch_vae_row_softmax(uint16_t* x, int size, hipStream_t) {
     groups("softmax_rows", size, 1, 32, x, size);

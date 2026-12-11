@@ -185,6 +185,9 @@ struct VAEUpStage {
 struct QwenImage21VAE {
 #ifdef QWEN_METAL
     MetalVAEConvolutions mps_convs;
+    const MetalVAEAttention mid_attention;
+    explicit QwenImage21VAE(MetalVAEAttention attention = MetalVAEAttention::Native)
+        : mid_attention(attention) {}
 #endif
     float* d_lat_mean = nullptr;
     float* d_lat_std = nullptr;
@@ -391,7 +394,13 @@ struct QwenImage21VAE {
         alloc(d_mid_q,      (size_t)M0 * 1152 * sizeof(uint16_t));
         alloc(d_mid_k,      (size_t)M0 * 1152 * sizeof(uint16_t));
         alloc(d_mid_v,      (size_t)M0 * 1152 * sizeof(uint16_t));
-        alloc(d_mid_scores, (size_t)M0 * M0 * sizeof(uint16_t));
+        size_t score_rows = M0;
+#ifdef QWEN_METAL
+        if (mid_attention == MetalVAEAttention::Tiled)
+            score_rows = std::min(M0, metal_vae_attention_rows);
+        if (mid_attention == MetalVAEAttention::SDPA) score_rows = 0;
+#endif
+        if (score_rows) alloc(d_mid_scores, score_rows * M0 * sizeof(uint16_t));
 
         alloc(d_out_rgba_bf16, (size_t)H * W * 4 * sizeof(uint16_t));
         alloc(d_out_rgba_f32,  (size_t)H * W * 4 * sizeof(float));
@@ -457,9 +466,32 @@ struct QwenImage21VAE {
         launch_vae_rmsnorm(d_buf_c, d_mid_norm, d_buf_b, M, 1152, false, st);
         launch_gemm_bf16(d_buf_b, d_mid_qkv_w, d_mid_qkv_b, nullptr, d_mid_qkv, M, 3456, 1152, 1.0f, false, true, false, st);
         launch_vae_split_qkv(d_mid_qkv, d_mid_q, d_mid_k, d_mid_v, M, 1152, st);
-        launch_gemm_bf16(d_mid_q, d_mid_k, nullptr, nullptr, d_mid_scores, M, M, 1152, 1.0f / sqrtf(1152.0f), false, false, false, st);
-        launch_vae_row_softmax(d_mid_scores, M, st);
-        launch_gemm_bf16(d_mid_scores, d_mid_v, nullptr, nullptr, d_buf_b, M, 1152, M, 1.0f, true, false, false, st);
+        Clock::time_point attention_start;
+        if (profile) {
+            HIP_CHECK(hipDeviceSynchronize());
+            attention_start = Clock::now();
+        }
+#ifdef QWEN_METAL
+        if (mid_attention == MetalVAEAttention::SDPA) {
+            // VAE attention has one 1152-channel head, with a contiguous row per spatial position.
+            if (!metal_try_sdpa(d_mid_q, d_mid_k, d_mid_v, d_buf_b, M, M, 1, true, 1152)) {
+                fprintf(stderr, "MPSGraph BF16 VAE attention is unavailable.\n");
+                exit(1);
+            }
+        } else if (mid_attention == MetalVAEAttention::Tiled) {
+            metal_vae_tiled_attention(d_mid_q, d_mid_k, d_mid_v, d_mid_scores, d_buf_b, M, 1152);
+        } else
+#endif
+        {
+            launch_gemm_bf16(d_mid_q, d_mid_k, nullptr, nullptr, d_mid_scores, M, M, 1152, 1.0f / sqrtf(1152.0f), false, false, false, st);
+            launch_vae_row_softmax(d_mid_scores, M, st);
+            launch_gemm_bf16(d_mid_scores, d_mid_v, nullptr, nullptr, d_buf_b, M, 1152, M, 1.0f, true, false, false, st);
+        }
+        if (profile) {
+            HIP_CHECK(hipDeviceSynchronize());
+            printf("[VAE profile] mid.attention %.3f ms\n",
+                   std::chrono::duration<double, std::milli>(Clock::now() - attention_start).count());
+        }
         launch_gemm_bf16(d_buf_b, d_mid_proj_w, d_mid_proj_b, d_buf_c, d_buf_a, M, 1152, 1152, 1.0f, false, true, true, st);
         run_resblock(mid_res2, d_buf_a, d_buf_c, h, w, st);
         std::swap(d_buf_a, d_buf_c);

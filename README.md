@@ -211,6 +211,8 @@ Add `--vae-mps-stage up2` to run the 3×3 convolutions in that decoder stage on 
 
 For an A/B comparison, run the same prepared prompt directory with and without `--vae-mps-stage all`. Measure startup through PNG output with `/usr/bin/time -p`. Use `--profile-vae` in a separate run to synchronize the GPU at each stage boundary. The `mid` measurement includes the input projection and `up4` includes the RGBA output head.
 
+The separate `--vae-mid-attention native|sdpa|tiled` switch controls bottleneck attention. The default is `native`. Select `sdpa` for fused MPSGraph attention on Apple GPU family 9+ with macOS 15+, or `tiled` for query stripes on the Metal 4 tensor pipeline. Both alternatives reduce the score workspace and can change the PNG slightly. [Decode timings, memory and image comparisons](docs/metal-performance.md#experiment-2--vae-bottleneck-attention)
+
 Replaying the same denoised 1824×1216 Tokyo latent on an M5 Max gave the following first-decode times. Each column starts a new process. The timer covers graph creation on first use.
 
 | Decoder stage | Native Metal | MPSGraph in `up2` | MPSGraph in all five stages |

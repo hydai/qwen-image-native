@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <string_view>
 
 // The shared model drivers only use the default stream. A device pointer is
 // the CPU mapping of a shared MTLBuffer, including views into an allocation.
@@ -30,7 +31,12 @@ const char* metal_device_name();
 bool metal_has_int8_matmul();
 bool metal_enable_wide_down();
 bool metal_uses_wide_down();
-bool metal_has_vae_convolution();
+bool metal_has_bf16_graph();
+enum class MetalVAEAttention { Native, SDPA, Tiled };
+bool metal_select_vae_attention(std::string_view name, MetalVAEAttention& mode);
+constexpr int metal_vae_attention_rows = 256;
+void metal_vae_tiled_attention(const uint16_t* q, const uint16_t* k, const uint16_t* v,
+                               uint16_t* scores, uint16_t* out, int tokens, int channels);
 class MetalVAEConvolutions {
 public:
     MetalVAEConvolutions();
@@ -43,7 +49,7 @@ private:
 };
 
 bool metal_try_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out,
-                    int sq, int sk, int heads, bool head_major_output = false);
+                    int sq, int sk, int heads, bool head_major_output = false, int head_dim = 128);
 #ifdef QWEN_METAL_ATTENTION_BENCH
 void metal_quantize_head_major(const uint16_t* x, int8_t* q, float* scales, int rows, int channels);
 bool select_attention_experiment(const char* name);

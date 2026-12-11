@@ -243,12 +243,12 @@ void end_encoding(id<MTLComputeCommandEncoder> enc, const char* name) {
 } // namespace metal
 
 bool metal_try_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out,
-                    int sq, int sk, int heads, bool head_major_output) {
+                    int sq, int sk, int heads, bool head_major_output, int head_dim) {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
     if (@available(macOS 15.0, *)) {
         @autoreleasepool {
             auto& c = ctx();
-            if (![c.device supportsFamily:MTLGPUFamilyApple9])
+            if (!metal_has_bf16_graph())
                 return false;
             struct Graph {
                 MPSGraph* graph;
@@ -256,8 +256,8 @@ bool metal_try_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, uin
             };
             static Graph cache[2]{};
             auto& [graph, qt, kt, vt, ot] = cache[head_major_output];
-            MPSShape* qs = @[@1, @(heads), @(sq), @128];
-            MPSShape* ks = @[@1, @(heads), @(sk), @128];
+            MPSShape* qs = @[@1, @(heads), @(sq), @(head_dim)];
+            MPSShape* ks = @[@1, @(heads), @(sk), @(head_dim)];
             auto data = [&](const uint16_t* ptr, MPSShape* shape) -> MPSGraphTensorData* {
                 // TensorData starts at the buffer base. Use the shader for offset views.
                 auto it = c.buffers.find(reinterpret_cast<uintptr_t>(ptr));
@@ -266,7 +266,7 @@ bool metal_try_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, uin
                 return [[MPSGraphTensorData alloc] initWithMTLBuffer:it->second shape:shape dataType:MPSDataTypeBFloat16];
             };
             auto q_data = data(q, qs), k_data = data(k, ks), v_data = data(v, ks);
-            auto out_data = data(out, head_major_output ? qs : @[@1, @(sq), @(heads), @128]);
+            auto out_data = data(out, head_major_output ? qs : @[@1, @(sq), @(heads), @(head_dim)]);
             if (!q_data || !k_data || !v_data || !out_data)
                 return false;
             if (![qt.shape isEqual:qs] || ![kt.shape isEqual:ks]) {
@@ -276,7 +276,7 @@ bool metal_try_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, uin
                 kt = [graph placeholderWithShape:ks dataType:MPSDataTypeBFloat16 name:nil];
                 vt = [graph placeholderWithShape:ks dataType:MPSDataTypeBFloat16 name:nil];
                 auto attn = [graph scaledDotProductAttentionWithQueryTensor:qt keyTensor:kt valueTensor:vt
-                                                                      scale:1.f / std::sqrt(128.f) name:nil];
+                                                                      scale:1.f / std::sqrt(float(head_dim)) name:nil];
                 ot = head_major_output ? attn : [graph transposeTensor:attn dimension:1 withDimension:2 name:nil];
             }
             // MPSGraph can commit and continue encoding. Keep the wrapper in
@@ -294,12 +294,23 @@ bool metal_try_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, uin
     return false;
 }
 
-bool metal_has_vae_convolution() {
+bool metal_has_bf16_graph() {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
     if (@available(macOS 15.0, *))
         return [ctx().device supportsFamily:MTLGPUFamilyApple9];
 #endif
     return false;
+}
+
+bool metal_select_vae_attention(std::string_view name, MetalVAEAttention& mode) {
+    if (name == "native") mode = MetalVAEAttention::Native;
+    else if (name == "sdpa" && metal_has_bf16_graph()) mode = MetalVAEAttention::SDPA;
+    else if (name == "tiled" && metal_has_int8_matmul()) mode = MetalVAEAttention::Tiled;
+    else {
+        fprintf(stderr, "Expected native, sdpa (Apple GPU family 9+, macOS 15+), or tiled (Metal 4 tensor pipeline).\n");
+        return false;
+    }
+    return true;
 }
 
 struct MetalVAEConvolutions::Cache {

@@ -173,10 +173,55 @@ static void test_wide_down() {
     puts("PASS wide MLP down projection including the final partial tile group");
 }
 
+// A single VAE head spans 1152 channels. The final three queries exercise
+// both a partial matrix tile and a second query stripe.
+static void test_vae_attention(MetalVAEAttention mode, int tokens) {
+    constexpr int channels = 1152;
+    std::vector<uint16_t> q(tokens * channels), k(q.size()), v(q.size());
+    for (int i = 0; i < tokens; ++i) {
+        q[i * channels] = host_f32_to_bf16(float(i % 9 - 4));
+        q[(i + 1) * channels - 1] = host_f32_to_bf16(float(i % 5 - 2));
+        k[i * channels] = host_f32_to_bf16(float(i % 13 - 6));
+        k[(i + 1) * channels - 1] = host_f32_to_bf16(float(i % 7 - 3));
+        for (int c = 0; c < channels; ++c)
+            v[i * channels + c] = host_f32_to_bf16((i % 13 - 6) / 8.f + ((i + c) % 11 - 5) / 16.f);
+    }
+    auto dq = upload(q), dk = upload(k), dv = upload(v), out = upload(q);
+    if (mode == MetalVAEAttention::Tiled) {
+        uint16_t* scratch;
+        HIP_CHECK(hipMalloc(&scratch, std::min(tokens, metal_vae_attention_rows) * tokens * sizeof(uint16_t)));
+        metal_vae_tiled_attention(dq, dk, dv, scratch, out, tokens, channels);
+        HIP_CHECK(hipDeviceSynchronize());
+        hipFree(scratch);
+    } else if (!metal_try_sdpa(dq, dk, dv, out, tokens, tokens, 1, true, channels)) {
+        fprintf(stderr, "Failed to encode VAE graph attention.\n");
+        exit(1);
+    }
+    std::vector<uint16_t> actual(q.size());
+    HIP_CHECK(hipMemcpy(actual.data(), out, actual.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
+    std::vector<float> weights(tokens);
+    for (int i = 0; i < tokens; ++i) {
+        float sum = 0;
+        for (int j = 0; j < tokens; ++j) {
+            int dot = (i % 9 - 4) * (j % 13 - 6) + (i % 5 - 2) * (j % 7 - 3);
+            weights[j] = std::exp(dot / std::sqrt(float(channels)));
+            sum += weights[j];
+        }
+        for (int c : {0, 31, 63, 64, 127, 511, channels - 1}) {
+            float expected = 0;
+            for (int j = 0; j < tokens; ++j)
+                expected += weights[j] * host_bf16_to_f32(v[j * channels + c]);
+            check(host_bf16_to_f32(actual[i * channels + c]), expected / sum, 0.002f);
+        }
+    }
+    hipFree(dq); hipFree(dk); hipFree(dv); hipFree(out);
+    printf("PASS %s VAE attention with %d tokens\n", mode == MetalVAEAttention::Tiled ? "tiled" : "graph", tokens);
+}
+
 // Compare raw OIHW weights, NHWC image layout, zero padding, nearest 2x,
 // bias and residual against an FP32 cross-correlation on a non-square image.
 static void test_graph_conv(bool up) {
-    if (!metal_has_vae_convolution()) return;
+    if (!metal_has_bf16_graph()) return;
     constexpr int H = 3, W = 5, CI = 32, CO = 16;
     const int scale = up ? 2 : 1, oh = H * scale, ow = W * scale;
     std::vector<uint16_t> x(H * W * CI), w(CO * CI * 9), resid(oh * ow * CO);
@@ -227,6 +272,10 @@ static void test_text_gelu() {
 
 int main() {
 #ifdef QWEN_METAL
+    for (int tokens : {1, 259}) {
+        if (metal_has_bf16_graph()) test_vae_attention(MetalVAEAttention::SDPA, tokens);
+        if (metal_has_int8_matmul()) test_vae_attention(MetalVAEAttention::Tiled, tokens);
+    }
     test_graph_conv(false);
     test_graph_conv(true);
 #endif

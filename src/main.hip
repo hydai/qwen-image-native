@@ -124,6 +124,8 @@ static int run(int argc, char** argv) {
     bool profile_vae = false;
     unsigned mps_up_mask = 0;
 #ifdef QWEN_METAL
+    MetalVAEAttention mid_attention = MetalVAEAttention::Native;
+    std::string mid_name = "native";
     bool warmup_requested = false;
     MetalDiTProfile dit_profile = MetalDiTProfile::Off;
 #endif
@@ -146,7 +148,10 @@ static int run(int argc, char** argv) {
 #endif
         if (a == "--mode" && i + 1 < argc) mode = argv[++i];
 #ifdef QWEN_METAL
-        else if (a == "--dit-wide-down") {
+        else if (a == "--vae-mid-attention") {
+            mid_name = i + 1 < argc ? argv[++i] : "";
+            if (!metal_select_vae_attention(mid_name, mid_attention)) return 1;
+        } else if (a == "--dit-wide-down") {
             if (!metal_enable_wide_down()) {
                 fprintf(stderr, "--dit-wide-down requires the Metal 4 INT8 tensor pipeline and 32 KiB threadgroup memory.\n");
                 return 1;
@@ -169,13 +174,13 @@ static int run(int argc, char** argv) {
                 fprintf(stderr, "Expected --vae-mps-stage up0..up4 or all.\n");
                 return 1;
             }
-            if (!metal_has_vae_convolution()) {
+            if (!metal_has_bf16_graph()) {
                 fprintf(stderr, "MPSGraph BF16 VAE requires Apple GPU family 9 or later and macOS 15 or later.\n");
                 return 1;
             }
         }
 #else
-        else if (a == "--vae-mps-stage" || a == "--profile-dit" || a == "--dit-wide-down") {
+        else if (a == "--vae-mid-attention" || a == "--vae-mps-stage" || a == "--profile-dit" || a == "--dit-wide-down") {
             fprintf(stderr, "%s requires the Metal backend.\n", a.c_str());
             return 1;
         }
@@ -458,7 +463,11 @@ static int run(int argc, char** argv) {
     // =========================================================================
     float vae_ms = 0.0f;
     {
+#ifdef QWEN_METAL
+        QwenImage21VAE vae(mid_attention);
+#else
         QwenImage21VAE vae;
+#endif
         vae.load(vae_path, mps_up_mask);
         vae.prepare_buffers(height, width);
         mem.log("after_vae_load");
@@ -534,6 +543,7 @@ static int run(int argc, char** argv) {
 #endif
                         "  \"dit_wide_down\": %s,\n"
                         "  \"dit_profile\": \"%s\",\n"
+                        "  \"vae_mid_attention\": \"%s\",\n"
                         "  \"vae_mps_up_mask\": %u,\n"
                         "  \"peak_metal_gb\": %.3f,\n"
 #else
@@ -552,7 +562,7 @@ static int run(int argc, char** argv) {
 #endif
                     metal_uses_wide_down() ? "true" : "false",
                     dit_profile == MetalDiTProfile::Operators ? "ops" :
-                    dit_profile == MetalDiTProfile::Batches ? "batches" : "off", mps_up_mask,
+                    dit_profile == MetalDiTProfile::Batches ? "batches" : "off", mid_name.c_str(), mps_up_mask,
 #else
                     mem.peak_gtt_gb,
 #endif

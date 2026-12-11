@@ -316,6 +316,37 @@ template [[host_name("project_int8_wide_down")]]
 kernel void project_int8_tile<128>(device int8_t*, device const float*, device int8_t*, device const float*,
                                    device void*, device void*, device ushort*, constant Projection&, uint2, uint);
 
+// Materialize at most one stripe of BF16 scores. QK and PV round to BF16 at
+// the same boundaries as the native VAE. PV reads V in token-major order.
+template <bool QK>
+kernel void vae_attention_product(device bfloat* lhs BUF(0), device bfloat* rhs BUF(1),
+                                  device ushort* output BUF(2), constant int& m BUF(3),
+                                  constant int& n BUF(4), constant int& k BUF(5),
+                                  constant float& scale BUF(6), uint2 tile GROUP, uint lane LANE) {
+    constexpr int rows = 32, cols = 64;
+    using Matrix = tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    int row = int(tile.y) * rows, col = int(tile.x) * cols;
+    auto a = Matrix(lhs, dextents<int, 2>(k, m)).slice(0, row);
+    auto b = Matrix(rhs, dextents<int, 2>(QK ? k : n, QK ? n : k)).slice(QK ? 0 : col, QK ? col : 0);
+    matmul2d<matmul2d_descriptor(rows, cols, dynamic_extent, false, QK, false,
+                                 matmul2d_descriptor::mode::multiply), execution_simdgroups<4>> op;
+    threadgroup float sums[rows * cols];
+    using Shape = extents<int, cols, rows>;
+    auto result = tensor<threadgroup float, Shape, tensor_inline>(sums, Shape());
+    op.run(a, b, result);
+    SYNC;
+    for (int i = lane; i < rows * cols; i += 128) {
+        int y = row + i / cols, x = col + i % cols;
+        if (y < m && x < n) output[y * n + x] = pack(sums[i] * scale);
+    }
+}
+template [[host_name("vae_attention_qk")]]
+kernel void vae_attention_product<true>(device bfloat*, device bfloat*, device ushort*,
+    constant int&, constant int&, constant int&, constant float&, uint2, uint);
+template [[host_name("vae_attention_pv")]]
+kernel void vae_attention_product<false>(device bfloat*, device bfloat*, device ushort*,
+    constant int&, constant int&, constant int&, constant float&, uint2, uint);
+
 #endif
 
 kernel void te_rope(device const float* qkv BUF(0), device const float* qn BUF(1),
