@@ -11,7 +11,7 @@ All six experiments below have M5 Max measurements. A matched M4 run is still op
 | [1 · DiT attention](#experiment-1--full-sequence-dit-attention) | MPSGraph token-major and head-major output, six custom streaming K/V tiles | The two layouts averaged 37.01 and 36.97 s per image. The fastest custom tile added 15.40 s in its paired comparison. Keep token-major MPSGraph. |
 | [2 · VAE bottleneck attention](#experiment-2--vae-bottleneck-attention) | Native scores, MPSGraph SDPA, Metal query stripes | Both alternatives reduced fixed-latent decode time and peak allocation, with small pixel changes. Keep native for reference-identical output. SDPA and stripes are opt-in. |
 | [3 · SwiGLU and MLP down](#experiment-3--swiglu-to-mlp-down) | Row quantization at 256, 512 and 1,024 threads, striped execution, direct fusion | The 512-thread quantizer saved 0.98 ms per sampled block (2.1%) and preserved the PNG. It is opt-in. Balanced stripes reduced scratch to 69 MiB. Direct fusion was slower and changed BF16 results. |
-| [4 · Mixed INT4/INT8 MLP](#experiment-4--mixed-int4int8-mlp-projections) | W4A4 gate/up only and down only, BF16 attention, three seeds | The candidates took 105.39 and 74.83 s per image versus 30.91 s for W8A8. They reduced DiT allocation. The VAE still determined the stage-boundary peak. Keep W8A8 for latency. |
+| [4 · DiT projection precision](#experiment-4--mixed-int4int8-mlp-projections) | W4A4 gate/up only and down only across three seeds, [all four W4A4 projections on Tokyo seed 42](#all-four-w4a4-projections-on-the-tokyo-control), and [packed INT4 TensorOps replay and generation](#packed-int4-weights-with-metal-tensorops). | Full W4A4 projections took 206.06 s versus 36.94 s. TensorOps sped up the matched W4A4 down replay by 3.30×. The fastest W4A8 down variant averaged 44.78 s in generation versus 36.53 s for W8A8 in the same session. Keep W8A8 for latency. |
 | [5 · Startup and repeated generation](#experiment-5--startup-and-repeat-generation) | Source vs. precompiled Metal library, fresh process, stage unloading, resident models and graphs | Precompilation won two of four process-time pairs. Residency avoided model setup, held about 24.8 GiB of Metal allocations and overlapped fresh-process timings. Keep residency opt-in. |
 | [6 · ANE projections](#experiment-6--ane-projections-with-gpu-attention) | Individual and combined projections, GPU attention, shared IOSurfaces, three W8A8 tile sizes and an FP16 control | All four W8A8 projections on ANE took 263–275 ms per block versus 68–78 ms on GPU. Instruments confirmed ANE execution. Keep the all-GPU block. |
 
@@ -279,6 +279,96 @@ Each image was compared with its own seed's full-resolution W8A8 output. PSNR an
 | 202 | down | 22.71 | 0.8902 | 7.00 | 67.14 |
 
 W4A4 down stayed closer to the W8A8 reference on all three seeds. Keep W8A8 for single-image latency with the current M5 Max kernels. A matched M4 run remains open.
+
+### All four W4A4 projections on the Tokyo control
+
+At `a86eba2`, the M5 Max generated the 1824×1216 Tokyo image with seed 42 and eight Turbo steps. Each run started a fresh process with the same prepared input directory, INT8 text encoder, BF16 attention, BF16 VAE and M5 Max generation defaults. We ran W8A8, W4A4, W4A4, then W8A8 with a shared OS file cache and no warm-up or profiling. Wall time includes checkpoint loading and PNG output through process exit.
+
+| DiT projections | Two wall times (s) | Mean wall (s) | Mean eight-step DiT (s) | DiT checkpoint (GiB) | Metal after DiT load (GiB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| W8A8 ConvRot | 26.20, 47.68 | 36.94 | 25.59 | 6.76 | 7.23 |
+| W4A4 RTN, group 128 | 193.75, 218.37 | 206.06 | 197.01 | 3.71 | 4.14 |
+
+W4A4 took 5.58× the mean wall time and 7.70× the mean DiT time. In all four runs the highest Metal allocation sampled at stage boundaries was 10.354 GiB after VAE decode, and process peak RSS was 14.245 GiB. Each precision reproduced its own PNG byte for byte across repetitions. The W8A8 PNG matched the register control. The W4A4 PNG had SHA-256 `a6202803ef877a5e6f9748b9a3d2cf461df9ce41e549e984629349db69af98bd`. Against W8A8, it measured 18.51 dB RGB PSNR, 0.7382 block luma SSIM, 13.808 RGB MAE on the 0–255 scale and 67.84 dB alpha PSNR.
+
+To reproduce, use the Tokyo control with `--fa-i4 0` in both runs. Select `--i4-mask 0` for W8A8. Select `--i4-mask 15 --i4-path models/diffusion_models/qwen_image_2.1_turbo_w4a4_rtn_g128.safetensors` for W4A4. Mask 15 covers QKV, attention output, MLP gate/up and MLP down in all 32 blocks. The RTN checkpoint uses the packing recipe above.
+
+### Packed INT4 weights with Metal TensorOps
+
+The macOS 27.2 SDK accepted signed INT8 activations and signed packed INT4 weights with INT32 output in a Metal 4.0 `matmul2d` shader targeting macOS 26.4. The same probe with signed packed INT4 on both operands failed to compile. The mixed operand combination ran on M5 Max under macOS 26.7.3. [Metal packed numeric types](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf#page=79) · [Apple TensorOps overview](https://developer.apple.com/videos/play/wwdc2026/330/)
+
+The probe uses synthetic inputs at the Tokyo MLP down shape (8,664 × 12,288 by 12,288 × 4,096), the same integer codes for both weight storage widths, 64×64 output tiles and FP32 scale accumulation. Each variant ran once to warm up and five more times in rotated order. The last output row and column were included in 32 exact CPU spot checks per dispatch.
+
+| Weight storage | Channels along K per scale | Median GPU time (ms) |
+| --- | ---: | ---: |
+| INT8 | 12,288 | 11.16 |
+| Packed INT4 | 12,288 | 10.73 |
+| INT8 | 128 | 36.20 |
+| Packed INT4 | 256 | 22.87 |
+| Packed INT4 | 128 | 36.57 |
+| Packed INT4 | 64 | 64.24 |
+| Packed INT4 | 32 | 121.54 |
+
+This kernel writes each group's INT32 result to threadgroup memory, synchronizes, then multiplies by that group's activation and weight scales and accumulates in FP32. The 128-channel results were close across both weight storage widths. The same packed INT4 operands took longer as the number of scale boundaries rose. The one-scale probe gives each activation token and each weight output channel a single scale. It measures the kernel shape with coarser quantization. Image fidelity, activation quantization cost and the DiT projection epilogues need a live replay.
+
+#### Live MLP down replay
+
+The dedicated MLP benchmark compares the paths on the same BF16 SwiGLU activations and residual from blocks 0, 8, 16 and 24 of Tokyo denoising step two. Each sample measures activation quantization through the BF16 gated residual update in a synchronized batch. Restoring the residual, loading weights, and profiling individual dispatches are outside that timer. A check pass warms each variant and compares every output element. The relative L2 denominator is the W8A8 residual update before and after the projection, so residual values shared by the two paths do not hide projection errors.
+
+- `down-a4` uses the existing g128 weights, A4 activation codes and scale products. It sign-extends the A4 codes to the INT8 TensorOps operand. Both projection kernels use the same gated residual epilogue.
+- `down-a8-g128` reuses the g128 weights and uses the existing single-scale-per-token A8 activation quantizer.
+- `down-a8-g256` and `down-a8-channel` use A8 activations and requantize the original W8A8 down weights on load. They use the same symmetric RTN recipe as the g128 checkpoint with 256 or all 12,288 input channels per scale.
+
+In replay mode, the existing g128 W4A4 down path advances the model after each comparison. In generation mode, the selected experimental kernel replaces down in both the prefix and image blocks. The other three projections use W8A8, and attention stays BF16. The generation modes include weight preparation in process time.
+
+| Mode | Block 0 (ms) | Block 8 (ms) | Block 16 (ms) | Block 24 (ms) | Median of block medians (ms) | Relative update L2 vs. W8A8 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| W8A8 | 11.04 | 11.11 | 11.00 | 11.04 | 11.04 | — |
+| W4A4 SIMD-group, g128 | 135.19 | 135.08 | 135.12 | 135.10 | 135.11 | 3.90–13.77% |
+| W4A4 codes in an INT8 operand, g128 | 40.88 | 40.91 | 41.09 | 41.17 | 41.00 | 3.90–13.77% |
+| W4A8 g128 | 37.48 | 37.52 | 37.60 | 37.87 | 37.56 | 3.07–10.03% |
+| W4A8 g256 | 24.89 | 24.95 | 24.98 | 24.95 | 24.95 | 3.31–10.79% |
+| W4A8 per output channel | 13.53 | 13.70 | 13.59 | 13.53 | 13.56 | 4.03–14.34% |
+
+The block columns are medians from six rotated runs per setting. With the same INT4 weight and activation codes and the same scales, TensorOps shortened the projection and quantization by 3.30×. Between 1,659 and 3,717 of the 35,487,744 BF16 residual elements per block differed from the SIMD-group output. Relative to the W8A8 update norm, the difference between the two W4A4 paths was 0.00069–0.00241%. The largest absolute BF16 difference was 0.03125. W4A8 g128 had the closest update to W8A8 in all four blocks.
+
+Separate synchronized operator samples put the median SIMD-group projection at 131.04 ms and the TensorOps projection with the same codes at 36.75 ms. Widening A4 codes took 0.52 ms. A8 activation quantization was about 2.68 ms across group sizes. W4A8 projection time decreased from 34.74 ms at g128 to 22.17 ms at g256 and 10.68 ms with one scale per output channel.
+
+#### Eight-step Tokyo generation
+
+Ten fresh processes used the same 1824×1216 seed-42 control input and M5 Max (macOS 26.7.3). The order was W8A8, W4A4 SIMD-group, widened A4, A8 g128, A8 g256, A8 per channel, then per channel, g256, g128 and W8A8. Each process ran through PNG output and exit. The two W4A4 rows have one measurement each. The W8A8 times varied by 16.83 s, so use the replay for the controlled speed comparison.
+
+| Down projection | Wall times (s) | Mean wall (s) | Mean DiT (s) | Metal after DiT load (GiB) | RGB PSNR vs. W8A8 (dB) | Luma SSIM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| W8A8 | 28.11, 44.94 | 36.53 | 29.12 | 7.23 | — | — |
+| W4A4 SIMD-group, g128 | 69.36 | 69.36 | 61.77 | 6.59 | 24.78 | 0.9150 |
+| W4A4 codes in an INT8 operand, g128 | 52.70 | 52.70 | 44.90 | 6.59 | 25.08 | 0.9202 |
+| W4A8 g128 | 47.99, 56.43 | 52.21 | 44.19 | 6.59 | 20.19 | 0.8112 |
+| W4A8 g256 | 44.82, 49.26 | 47.04 | 38.79 | 6.56 | 17.92 | 0.7568 |
+| W4A8 per output channel | 45.06, 44.51 | 44.78 | 36.65 | 6.54 | 17.86 | 0.7597 |
+
+Each repeated mode reproduced its own PNG byte for byte, including the register's W8A8 control. With the same W4A4 codes, the two kernels' PNGs differed at 26.97 dB RGB PSNR and 0.9520 luma SSIM. The A8 g128 candidate was closer to W8A8 on every sampled block update, while its full PNG had lower similarity to W8A8 than either A4 run. VAE decode set the highest stage-boundary Metal allocation in every process (10.354 GiB). W8A8 remains the generation default. Further work on packed INT4 can use the grouped TensorOps path and this replay to test reducing partial-result traffic or calibrating the INT4 weights on representative activations.
+
+#### Reproduce the TensorOps comparison
+
+Run with the three standard model files, the g128 RTN checkpoint described above and the prepared Tokyo input directory.
+
+```bash
+make -j4 all build/bench_dit_mlp
+int4=models/diffusion_models/qwen_image_2.1_turbo_w4a4_rtn_g128.safetensors
+common=(--mode generate --ref-dir build/tokyo-1824 --width 1824 --height 1216
+        --fa-i4 0 --dit-wide-down --vae-mps-stage all)
+int4_down=(--i4-mask 2 --i4-path "$int4")
+./build/bench_dit_mlp "${common[@]}" "${int4_down[@]}" --steps 2 --mlp-experiment down-replay \
+  > build/tokyo-down-replay.log
+for variant in down-a4 down-a8-g128 down-a8-g256 down-a8-channel; do
+  /usr/bin/time -p ./build/bench_dit_mlp "${common[@]}" "${int4_down[@]}" --steps 8 \
+    --mlp-experiment "$variant" --out-png "build/$variant.png" --json-out "build/$variant.json" \
+    > "build/$variant.log"
+done
+```
+
+Use `./build/qwen_image_native` with the same common options and eight steps to produce the W8A8 reference. Include the `int4_down` options with that binary for the existing g128 W4A4 down control. Compare the full-resolution PNGs with `tools/eval_img_quality.py --reference` and collect process timings outside profiling or API Validation.
 
 ### Reproduce the mixed-precision comparison
 

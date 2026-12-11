@@ -166,6 +166,10 @@ kernel void mlp_rotate_quant(device const ushort* gated BUF(0), device char* q B
 template [[host_name("mlp_row512")]] kernel void mlp_rotate_quant<512>(
     device const ushort*, device char*, device float*, uint, uint);
 
+inline void store_gated_residual(device ushort* dst, device const float* gate, int idx, int n, float v) {
+    dst[idx] = pack(unpack(dst[idx]) + v * gate[n]);
+}
+
 inline void store_projection(device void* out, device void* second, device ushort* third,
                              constant Projection& p, int m, int n, float v, int part, thread float& gate) {
     int idx = m * p.n + n;
@@ -176,11 +180,9 @@ inline void store_projection(device void* out, device void* second, device ushor
     case ResidualF32:
         ((device float*)out)[idx] += v;
         break;
-    case GatedResidual: {
-        device ushort* dst = (device ushort*)out;
-        dst[idx] = pack(unpack(dst[idx]) + v * ((device const float*)second)[n]);
+    case GatedResidual:
+        store_gated_residual((device ushort*)out, (device const float*)second, idx, n, v);
         break;
-    }
     case SplitQKV: {
         int dim = p.n / 3, which = n / dim, c = n % dim;
         device ushort* dst =

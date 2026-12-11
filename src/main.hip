@@ -173,7 +173,8 @@ int RunOptions::run(int argc, char** argv) {
         if (a == "--mlp-experiment") {
 #ifdef QWEN_METAL_MLP_BENCH
             if (++i < argc && select_mlp_experiment(argv[i])) continue;
-            fprintf(stderr, "Expected --mlp-experiment replay, base, row, row512, row1024, stripe, compact or fused.\n");
+            fprintf(stderr, "Expected --mlp-experiment replay, base, row, row512, row1024, stripe, compact, fused, "
+                            "down-replay, down-a4, down-a8-g128, down-a8-g256 or down-a8-channel.\n");
 #else
             fprintf(stderr, "--mlp-experiment requires the Metal bench_dit_mlp target.\n");
 #endif
@@ -289,9 +290,11 @@ int RunOptions::run(int argc, char** argv) {
         fprintf(stderr, "Select --mlp-experiment row512 in bench_dit_mlp.\n");
         return 1;
     }
-    if (mode != "generate" || i4_mask || fa_i4_mode || warmup_requested ||
+    if (mode != "generate" || i4_mask != (mlp_down_experiment() ? 2 : 0) || fa_i4_mode || warmup_requested ||
+        (mlp_down_experiment() && (i4_path.empty() || !i4_skip_csv.empty())) ||
         dit_profile != MetalDiTProfile::Off || (mlp_replaying() && max_steps < 2) || !metal_has_int8_matmul()) {
-        fprintf(stderr, "The MLP experiment requires unwarmed W8A8 generation on the Metal 4 tensor pipeline. Replay needs two steps.\n");
+        fprintf(stderr, "The MLP experiment requires unwarmed BF16-attention generation on the Metal 4 tensor pipeline. "
+                        "Down modes require --i4-mask 2 and --i4-path; replay needs two steps.\n");
         return 1;
     }
 #endif
@@ -415,6 +418,10 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
         steps = (int)sigmas.size() - 1;
     }
     auto noise_h = read_bin<float>(ref_dir + "/noise.bin");
+#ifdef QWEN_METAL_MLP_BENCH
+    if (mlp_replaying() && steps < 2)
+        throw std::runtime_error("MLP replay samples the second denoising step. Use at least two steps.");
+#endif
 #ifdef QWEN_METAL_ATTENTION_BENCH
     if (!strcmp(attention_experiment_name(), "replay") && steps < 2) {
         fprintf(stderr, "Attention replay samples the second denoising step. Use at least two steps.\n");

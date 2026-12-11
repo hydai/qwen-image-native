@@ -41,6 +41,9 @@ struct QwenDiTBlock {
 
     bool use_i4_qkv = false, use_i4_out = false, use_i4_gu = false, use_i4_mlp_out = false;
     I4Proj i4_qkv, i4_out, i4_gu, i4_mlp_out;
+#ifdef QWEN_METAL_MLP_BENCH
+    MlpDownWeights mlp_down_weights[3];
+#endif
 };
 
 struct QwenImage21DiT {
@@ -135,6 +138,12 @@ struct QwenImage21DiT {
             f(B.d_w_out); f(B.d_s_out); f(B.d_w_gu); f(B.d_s_gu);
             f(B.d_w_mlp_out); f(B.d_s_mlp_out);
             f_i4(B.i4_qkv); f_i4(B.i4_out); f_i4(B.i4_gu); f_i4(B.i4_mlp_out);
+#ifdef QWEN_METAL_MLP_BENCH
+            for (auto& weights : B.mlp_down_weights) {
+                f(weights.codes);
+                f(weights.scales);
+            }
+#endif
         }
         blocks.clear();
         f(d_mod_target); f(d_mod_prefix);
@@ -258,11 +267,43 @@ struct QwenImage21DiT {
                 });
             }
 
+            const auto down = p + "img_mlp.out";
+#ifdef QWEN_METAL_MLP_BENCH
+            if (mlp_down_experiment()) {
+                const auto& groups = st_i4.meta(down + ".weight_gscale");
+                if (st_i4.has(down + ".smooth_scale") || groups.shape != std::vector<int64_t>{DIM, INTER / 128})
+                    throw std::runtime_error("Down experiments require a group-128 INT4 checkpoint without SVDQuant");
+                if (mlp_down_replay()) {
+                    load_i4_proj(B.i4_mlp_out, down, DIM, INTER, 128);
+                    if (i % 8 != 0) continue;
+                    B.d_w_mlp_out = pack_and_upload_i8_tiles(
+                        (const int8_t*)st_i8.data_ptr(down + ".weight"), DIM, INTER, 128, 64);
+                    B.d_s_mlp_out = st_i8.upload_gpu<float>(down + ".weight_scale");
+                }
+                for (int j = 0; j < 3; ++j) {
+                    int group = mlp_down_groups[j];
+                    if (!mlp_down_replay() && group != mlp_down_group()) continue;
+                    auto& weights = B.mlp_down_weights[j];
+                    if (group == 128) {
+                        const auto& codes = st_i4.meta(down + ".weight_i4");
+                        if (codes.nbytes() != size_t(DIM) * INTER / 2 || groups.nbytes() != size_t(DIM) * (INTER / 128) * sizeof(float))
+                            throw std::runtime_error("Invalid packed INT4 down projection: " + down);
+                        weights.codes = st_i4.upload_gpu<uint8_t>(down + ".weight_i4");
+                        weights.scales = st_i4.upload_gpu<float>(down + ".weight_gscale");
+                    } else {
+                        weights = mlp_down_requantize((const int8_t*)st_i8.data_ptr(down + ".weight"),
+                                                       (const float*)st_i8.data_ptr(down + ".weight_scale"), group);
+                    }
+                }
+                i4_group_size = mlp_down_group();
+                continue;
+            }
+#endif
             if (B.use_i4_mlp_out) {
-                load_i4_proj(B.i4_mlp_out, p + "img_mlp.out", 4096, 12288, 128);
+                load_i4_proj(B.i4_mlp_out, down, 4096, 12288, 128);
             } else {
-                B.d_w_mlp_out = pack_and_upload_i8_tiles((const int8_t*)st_i8.data_ptr(p + "img_mlp.out.weight"), 4096, 12288, 128, 64);
-                B.d_s_mlp_out = st_i8.upload_gpu<float>(p + "img_mlp.out.weight_scale");
+                B.d_w_mlp_out = pack_and_upload_i8_tiles((const int8_t*)st_i8.data_ptr(down + ".weight"), 4096, 12288, 128, 64);
+                B.d_s_mlp_out = st_i8.upload_gpu<float>(down + ".weight_scale");
             }
         }
         printf("[DiT] Loaded & packed 32 blocks cleanly (i4_mask=%d, i4_group=%d, svdquant=%d).\n",
@@ -514,9 +555,11 @@ struct QwenImage21DiT {
 #ifdef QWEN_METAL_MLP_BENCH
         if (!is_prefix) {
             if (i == 0) ++mlp_bench_step;
-            MlpInputs inputs{d_act, s2, g2, B.d_w_gu, B.d_s_gu, B.d_w_mlp_out, B.d_s_mlp_out,
-                             d_x_q8, d_x_sc, d_swiglu, M, EPS};
-            if (run_mlp_experiment(inputs, mlp_bench_step, i)) return;
+            if (!mlp_down_experiment()) {
+                MlpInputs inputs{d_act, s2, g2, B.d_w_gu, B.d_s_gu, B.d_w_mlp_out, B.d_s_mlp_out,
+                                 d_x_q8, d_x_sc, d_swiglu, M, EPS};
+                if (run_mlp_experiment(inputs, mlp_bench_step, i)) return;
+            }
         }
 #endif
         // 2a. MLP GateUp + SwiGLU
@@ -533,6 +576,18 @@ struct QwenImage21DiT {
         }
 
         // 2b. MLP Out + GateResid
+#ifdef QWEN_METAL_MLP_BENCH
+        if (mlp_down_experiment()) {
+            MlpDownInputs inputs{d_swiglu, d_act, g2, d_x_q8, d_x_sc, d_x_q4, d_x_gsc, M};
+            if (!mlp_down_replay()) {
+                mlp_down_apply(inputs, B.mlp_down_weights);
+                return;
+            }
+            if (!is_prefix && mlp_bench_step == 2 && i % 8 == 0)
+                mlp_down_compare(inputs, B.mlp_down_weights, B.i4_mlp_out.d_w_pk, B.i4_mlp_out.d_w_sc,
+                                 B.d_w_mlp_out, B.d_s_mlp_out, i);
+        }
+#endif
         if (B.use_i4_mlp_out) {
             const auto& P = B.i4_mlp_out;
             uint16_t* x_sm = P.d_lora_up ? d_x_smooth : nullptr;
