@@ -21,3 +21,27 @@ const char* mlp_experiment_name();
 bool mlp_replaying();
 size_t mlp_scratch_bytes(int image_rows, int prefix_rows);
 bool run_mlp_experiment(const MlpInputs& inputs, int step, int block);
+
+struct MlpDownWeights {
+    uint8_t* codes = nullptr;
+    float* scales = nullptr;
+};
+inline constexpr int mlp_down_groups[] = {128, 256, 12288};
+struct MlpDownInputs {
+    const uint16_t* gated;
+    uint16_t* residual;
+    const float* gate;
+    int8_t* q8;
+    float* scales8;
+    uint8_t* q4;
+    float* scales4;
+    int rows;
+};
+bool mlp_down_experiment();
+bool mlp_down_replay();
+int mlp_down_group();
+MlpDownWeights mlp_down_requantize(const int8_t* weights, const float* scales, int group);
+void mlp_down_apply(const MlpDownInputs& inputs, const MlpDownWeights* weights);
+void mlp_down_compare(const MlpDownInputs& inputs, const MlpDownWeights* weights,
+                      const uint8_t* legacy_codes, const float* legacy_scales,
+                      const int8_t* w8, const float* scales8, int block);
