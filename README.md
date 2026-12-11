@@ -2,7 +2,7 @@
 
 A native Qwen-Image-2.1 text-to-image engine for **Apple silicon on macOS (Metal)** and **AMD RDNA 3.5 on Linux (HIP)**. Both backends run the Qwen3-VL-8B text encoder, 32-block DiT, Euler sampler, and 64-channel RGBA WanVAE decoder from the same checkpoints. The inference executable has no Python dependency.
 
-[Build and run on macOS](#macos-with-apple-silicon) · [Build and run on AMD](#linux-with-amd-rdna-35)
+[Build and run on macOS](#macos-with-apple-silicon) · [Build and run on AMD](#linux-with-amd-rdna-35) · [Kyoto image example](#kyoto-fox-woman-in-the-rain)
 
 The HIP backend targets the Radeon 8060S Strix Halo (`gfx1151`) using native `v_wmma_i32_16x16x16_iu4`, `v_wmma_i32_16x16x16_iu8`, and `v_wmma_f32_16x16x16_bf16` instructions.
 
@@ -210,6 +210,22 @@ Metal also supports the repository's H256 W4A4 checkpoints with group sizes 64, 
 For 1824×1216 single-image latency on M5 Max, use W8A8 MLP projections. Switching gate/up or down to W4A4-g128 saved DiT memory but increased generation time across three seeds. [Mixed-precision timings, allocations and image comparisons](docs/metal-performance.md#experiment-4--mixed-int4int8-mlp-projections)
 
 Metal supports `generate`, `verify`, `te`, and `trace`. For a numerical comparison, run `--mode verify --ref-dir DIR --out-dir DIR` with a matching ComfyUI reference export and image dimensions. Then run `python3 tools/verify_parity.py --bundle PATH/TO/ref_bundle.pt --nat-dir DIR` on the resulting dumps. The AMD-specific `pmc` mode and `--fa-variant` tuning options require HIP.
+
+#### Kyoto fox woman in the rain
+
+![A semi-realistic anime portrait of a purple fox woman in a plum kimono holding a wagasa on a rain-soaked street in Kyoto's Gion district](assets/kyoto_fox_wagasa.jpg)
+
+Qwen-Image-2.1-Turbo on M5 Max with W8A8 DiT projections, BF16 attention, 1824×1216, eight steps and seed 42.
+
+```bash
+python3 tools/prepare_prompt.py --tokenizer build/tokenizer \
+  --prompt "A cinematic still from a semi-realistic hand-painted Japanese animated feature film. In a narrow Kyoto Gion alley at midnight in heavy rain, an adult fox woman has subtly stylized anime eyes, softly painted facial features and natural adult proportions, with long lavender hair, pointed violet fox ears and a single fluffy violet tail. She wears a deep plum silk kimono with silver wisteria embroidery and a pale gold obi, holding a dark violet wagasa oil-paper umbrella. Delicate drawn contours, layered painterly shading, fine silk weave and softly lit fur. Warm amber lanterns and faint violet neon reflect across wet stone between wooden machiya houses, with atmospheric depth, softly blurred distant lights and subtle 35mm film grain." \
+  --seed 42 --width 1824 --height 1216 --out-dir build/kyoto-fox-wagasa-semi-realistic
+
+./build/qwen_image_native --mode generate --ref-dir build/kyoto-fox-wagasa-semi-realistic \
+  --width 1824 --height 1216 --steps 8 --vae-mps-stage all --dit-wide-down \
+  --out-png build/kyoto-fox-wagasa-semi-realistic.png
+```
 
 #### VAE convolution experiment
 
