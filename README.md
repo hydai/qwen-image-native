@@ -152,6 +152,8 @@ RDNA 3.5 has no mixed `iu8×iu4` WMMA instruction; only symmetric `iu4×iu4` (`s
 
 ### macOS with Apple silicon
 
+Before benchmarking a Metal change, check the six completed experiments for the closest measured variant, its result and the command to reproduce it. [Metal experiment register](docs/metal-performance.md)
+
 Install the Xcode Command Line Tools and build from the repository root. The executable embeds its Metal shader source and compiles it through the system Metal framework on launch. The numerical tests run on the GPU and use generated inputs, so you can check the backend before downloading weights. Use `MTL_DEBUG_LAYER=1 make test-metal` to check Metal resource bindings as well.
 
 ```bash
@@ -239,8 +241,6 @@ Full eight-step W8A8 runs on the same M5 Max (macOS 26.7.3) used seed 42, two fr
 At 1824×1216, the eight DiT steps took 22.29 s and 29.81 s in the two MPSGraph VAE runs. Peak sampled Metal allocation increased from 7.31 to 10.35 GiB. At 768×768 it was 7.20 GiB in both configurations. Against each native PNG, full-resolution RGB PSNR was 61.97 dB at 768×768 and 62.30 dB at 1824×1216. Mean absolute RGB error was 0.041 and 0.038 respectively on the 0–255 scale. The largest alpha difference was one level in both images. Each configuration reproduced its own PNG byte for byte.
 
 #### DiT operator and command-buffer experiments
-
-[Metal optimization backlog and experiment results](docs/metal-performance.md)
 
 On M5 Max, the all-GPU INT8 path was faster than offloading any of the four image-block projections to ANE. The dedicated benchmark measures a complete block with shared IOSurfaces and GPU attention. [ANE hardware trace, timing and image quality](docs/metal-performance.md#experiment-6--ane-projections-with-gpu-attention)
 
