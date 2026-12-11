@@ -8,7 +8,7 @@ At commit `124df27`, the M5 Max control averaged 31.22 s in five fresh processes
 | --- | --- | --- |
 | 1 | Full-sequence DiT attention · measured, retain MPSGraph token-major | Compare MPSGraph's token-major output with head-major output consumed directly by ConvRot. Then compare a multi-query Metal kernel that streams K/V tiles with the full-length MPSGraph operator. Check attention output, quantization, and complete generation. |
 | 2 | VAE bottleneck attention · measured, SDPA and query stripes opt-in | Both alternatives reduced fixed-latent decode time and peak Metal allocations on M5 Max. Keep native for reference-identical output. A matched M4 measurement is open. |
-| 3 | SwiGLU to MLP down · open | Reduce intermediate BF16 writes and reads between SwiGLU and ConvRot/INT8 quantization. Preserve row scales and BF16 rounding. Compare the entire MLP on identical inputs before testing generation. |
+| 3 | SwiGLU to MLP down · measured, 512-thread quantizer opt-in | Use `--dit-mlp-row-quant` for the 512-thread quantizer. It sped up the complete MLP at all four sampled blocks. Balanced stripes reduced BF16 scratch to 69 MiB. Both preserved the original outputs. The direct fusion was slower and changed BF16 values. |
 | 4 | Mixed INT4/INT8 · existing code, target benchmark open | At 1824×1216, keep BF16 attention fixed and change one MLP projection mask at a time. Compare process time, allocation, and quality across seeds against W8A8. The earlier full-INT4 Metal generation was at 768×768. |
 | 5 | Startup and repeat generation · open | Measure a precompiled Metal library on the first image. Separately measure model and graph reuse for the second and subsequent images, including resident memory. |
 | 6 | ANE projections with GPU attention · open | Time one real DiT block sharing IOSurface buffers across ANE and GPU, including layout conversion, synchronization and load costs. Compare against the all-GPU block before implementing the full model. |
@@ -123,7 +123,7 @@ Each native replay reproduced the existing W8A8 PNG byte for byte. All seven Tok
 | Apple 768×768 | SDPA | 61.30 | 0.048 | 5 | 81.04 | 1 | 64.80 |
 | Apple 768×768 | Tiled | 61.68 | 0.044 | 3 | 81.02 | 1 | 65.26 |
 
-Every eight-step PNG matched its mode's replay on both inputs. All three full-resolution replays also reproduced their FP32 and PNG outputs under Metal API Validation. The single-head GPU tests check a single token and an odd 259-token sequence against a CPU reference. Native remains the default for reference-identical output. Select `sdpa` or `tiled` to trade small output differences for lower decoder latency and memory use on the tested M5 Max. The next untested item is experiment 3, SwiGLU and the MLP down projection.
+Every eight-step PNG matched its mode's replay on both inputs. All three full-resolution replays also reproduced their FP32 and PNG outputs under Metal API Validation. The single-head GPU tests check a single token and an odd 259-token sequence against a CPU reference. Native remains the default for reference-identical output. Select `sdpa` or `tiled` to trade small output differences for lower decoder latency and memory use on the tested M5 Max.
 
 ### Reproduce the decoder comparison
 
@@ -146,3 +146,92 @@ For an eight-step Tokyo run, prepare the same prompt, noise and sigma schedule a
   --width 1824 --height 1216 --steps 8 --dit-wide-down --vae-mps-stage all \
   --vae-mid-attention sdpa --out-png build/tokyo-sdpa.png --json-out build/tokyo-sdpa.json
 ```
+
+## Experiment 3 · SwiGLU to MLP down
+
+At 1824×1216 the image MLP produces 106,463,232 BF16 SwiGLU values per block. The gate/up projection writes 203.06 MiB and the quantizer reads it back. This is the logical buffer traffic. Cache hits affect how much reaches DRAM. W8A8 down projection uses one FP32 scale across all 12,288 intermediate channels of a token, including all 48 independent 256-channel ConvRot transforms.
+
+The replay uses the actual residual immediately after attention output in blocks 0, 8, 16 and 24 of denoising step two. It restores the same residual before each sample, then times AdaLN/INT8 quantization, gate/up and SwiGLU, ConvRot/INT8 quantization, and the wide gated residual down projection together. Each complete-MLP sample uses a synchronized wall clock and normal Metal batching. Separate operator profiles report GPU dispatch time. The input restore and numerical checks are outside the timer. Prefix blocks use the regular path.
+
+| Mode | Implementation | Intermediate scratch at 8,664 tokens |
+| --- | --- | ---: |
+| `base` | Existing BF16 SwiGLU and generic quantizer | 203.06 MiB |
+| `row`, `row512`, `row1024` | A dedicated quantizer rotates each segment immediately after loading it. Each threadgroup owns all channels of one token and shares one row scale. The three sizes process one, two or four segments concurrently. | 203.06 MiB |
+| `stripe` | Run the existing MLP on up to 1,024 tokens before advancing to the next stripe. Reuse the same BF16 buffer. | 24.00 MiB |
+| `compact` | Balance the tokens across stripes of up to 4,096 rows and use the 256-thread row quantizer. The Tokyo stripes contain 2,944, 2,944 and 2,776 rows. | 69.00 MiB |
+| `fused` | A 16×256 Metal tensor kernel computes gate and up, rounds SwiGLU to BF16, rotates in threadgroup memory, and writes FP32 rotated values and 48 partial maxima per row. A second dispatch applies the row scale. Use the same 1,024-row stripe. | 48.19 MiB |
+
+An initial M5 Max replay (macOS 26.7.3) rotated four variants across eight measurements per variant per block. The control's standalone post-SwiGLU quantization took 2.66–2.75 ms. The table gives median **complete MLP** times in milliseconds.
+
+| Mode | Block 0 | Block 8 | Block 16 | Block 24 |
+| --- | ---: | ---: | ---: | ---: |
+| Base | 28.63 | 28.72 | 28.52 | 29.28 |
+| Row, 256 threads | 27.85 | 27.89 | 27.84 | 28.56 |
+| Stripe | 30.43 | 30.54 | 30.51 | 31.58 |
+| Fused | 36.36 | 36.44 | 36.37 | 37.50 |
+
+The 256-thread row quantizer and original-kernel stripe matched every INT8 code, FP32 row scale and BF16 residual at all four blocks. The fused path changed 1,058–1,173 of 106,463,232 rounded SwiGLU values per block and ran slower. It is retained in the experimental replay. An earlier SIMD-shuffle prototype changed row scales even when its INT8 codes matched at block 0. The row kernels use the existing threadgroup ConvRot arithmetic.
+
+The first fresh-process series rotated base/row/stripe, stripe/base/row, then row/stripe/base. All settings used the same executable. For the 472-row final stripe the down projection uses the existing short-sequence tile. The 1,024-row stripe reduced the Metal allocation after DiT load from 7.23 to 7.06 GiB. The full-process stage-sampled peak was 10.354 GiB for all three, reached during VAE decoding.
+
+| Mode | Process time, rounds 1–3 (s) | Mean process (s) | Mean eight-step DiT (s) |
+| --- | --- | ---: | ---: |
+| Base | 26.96, 38.25, 37.54 | 34.25 | 27.018 |
+| Row, 256 threads | 28.80, 37.61, 39.07 | 35.16 | 27.900 |
+| Stripe | 32.32, 37.05, 39.62 | 36.33 | 28.739 |
+
+### Row width and balanced stripes
+
+A second run rotated all seven variants over 14 samples each per block. Complete-MLP times varied between sessions. Compare variants within the same run. The last column is the median of the four complete-MLP block medians.
+
+| Mode, ms | Block 0 | Block 8 | Block 16 | Block 24 | Median of blocks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Base | 46.01 | 45.40 | 44.98 | 47.73 | 45.71 |
+| Row, 256 threads | 44.60 | 45.21 | 43.22 | 47.92 | 44.91 |
+| Row, 512 threads | 44.82 | 44.32 | 44.64 | 46.94 | 44.73 |
+| Row, 1,024 threads | 45.60 | 47.77 | 43.90 | 47.38 | 46.49 |
+| Stripe | 48.70 | 50.53 | 47.76 | 49.85 | 49.28 |
+| Compact | 45.40 | 45.29 | 44.22 | 46.12 | 45.34 |
+| Fused | 57.33 | 57.59 | 57.34 | 59.05 | 57.47 |
+
+With per-operator synchronization, the 256-thread quantizer took 2.51–3.04 ms against 3.40–4.32 ms for the generic control. It won the standalone quantization comparison at every sampled block. The 512-thread kernel won the complete MLP comparison against base in all four blocks. All three widths and both stripe variants preserved the INT8 codes, row scales and BF16 residuals at all four blocks.
+
+In a fresh-process comparison of balanced stripes, the rounds ran compact/row/base, base/compact/row, then row/base/compact. Each setting shared the same executable and eight-step inputs.
+
+| Mode | Process time, rounds 1–3 (s) | Mean process (s) | Mean eight-step DiT (s) |
+| --- | --- | ---: | ---: |
+| Base | 39.29, 37.75, 36.46 | 37.83 | 30.075 |
+| Row, 256 threads | 37.25, 39.57, 38.37 | 38.40 | 30.866 |
+| Compact | 36.77, 39.18, 36.03 | 37.33 | 29.742 |
+
+Compact won two of the three whole-process comparisons. Its 0.51 s lower mean is small relative to the variation between runs. DiT allocation after loading fell from 7.23 to 7.10 GiB, and the full-process stage-sampled Metal peak was 10.354 GiB in both settings.
+
+### 512-thread option in the generation CLI
+
+Two additional eight-step pairs in the benchmark executable measured 37.87 and 37.07 s for base (mean 37.47 s) and 36.04 and 34.94 s for `row512` (mean 35.49 s). The first pair ran the candidate first and the second ran base first. Mean DiT times were 29.862 s and 27.921 s respectively. Two pairs are an initial estimate in light of the process-time variation above.
+
+The normal `qwen_image_native` executable accepts `--dit-mlp-row-quant` for W8A8 image MLPs. Prefix MLPs and blocks using INT4 gate/up or down projections use their existing quantizers. This switch requires a 32-lane Metal pipeline that supports 512 threads per group. Generation JSON records `dit_mlp_row_quant`. The benchmark executable selects the same shader with `--mlp-experiment row512`.
+
+Two further pairs exercised the normal generation CLI with the new switch. The runs used the same executable in the order base/row512, then row512/base. They produced the following startup-through-PNG times.
+
+| CLI setting | Pair 1 (s) | Pair 2 (s) | Mean process (s) | Mean eight-step DiT (s) |
+| --- | ---: | ---: | ---: | ---: |
+| Control | 27.73 | 36.95 | 32.34 | 25.244 |
+| `--dit-mlp-row-quant` | 28.37 | 31.19 | 29.78 | 22.778 |
+
+The switch added 0.64 s in pair 1 and saved 5.76 s in pair 2. The 2.56 s difference between means is sensitive to run order. The same-input MLP comparison measured about 0.98 ms saved per block (2.1%). The process results support keeping the quantizer opt-in while collecting additional hardware measurements.
+
+Every measured eight-step Tokyo and apple PNG from the bit-identical candidates matched the corresponding W8A8 reference byte for byte. Metal API Validation covered the row-scale floor, last-segment outliers, and the live MLP tensors. The M4 comparison remains open.
+
+### Reproduce the comparison
+
+```sh
+make -j4 build/bench_dit_mlp
+./build/bench_dit_mlp --mode generate --ref-dir build/tokyo-1824 \
+  --width 1824 --height 1216 --steps 2 --dit-wide-down --vae-mps-stage all \
+  --mlp-experiment replay
+```
+
+Use the register's W8A8 checkpoints and seed-42 input directory. For full generation, select a mode, run eight steps with `--out-png` and `--json-out`, and use `/usr/bin/time -p` to include process startup and PNG output. All measurements here use native VAE bottleneck attention.
+
+To try the 512-thread quantizer in the ordinary eight-step generation CLI, add `--dit-mlp-row-quant` to the register's control command. Omit the switch for a matched baseline. The next open item is experiment 4, mixed INT4/INT8 projection masks at 1824×1216.

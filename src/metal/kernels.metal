@@ -142,6 +142,30 @@ kernel void quantize(device const void* input BUF(0), device const float* weight
     }
 }
 
+// Specialize the BF16 row quantizer for the image MLP. Rotate each 256-value
+// segment as it is read, then apply the maximum across the full 12288 channels.
+template <int threads>
+kernel void mlp_rotate_quant(device const ushort* gated BUF(0), device char* q BUF(1),
+                             device float* scales BUF(2), uint row GROUP, uint tid LANE) {
+    constexpr int width = 12288, chunks = width / threads, warps = threads / 32;
+    threadgroup float tile[threads], peaks[warps];
+    float values[chunks], mx = 0.f;
+    for (int i = 0; i < chunks; ++i) {
+        float v = convrot(unpack(gated[row * width + i * threads + tid]), tid % 256, tile + tid / 256 * 256);
+        values[i] = v;
+        mx = max(mx, abs(v));
+    }
+    mx = simd_max(mx);
+    if (!(tid % 32)) peaks[tid / 32] = mx;
+    SYNC;
+    float scale = max(simd_max(tid % 32 < warps ? peaks[tid % 32] : 0.f) / 127.f, 1e-12f);
+    if (!tid) scales[row] = scale;
+    for (int i = 0; i < chunks; ++i)
+        q[row * width + i * threads + tid] = char(rint(clamp(values[i] / scale, -127.f, 127.f)));
+}
+template [[host_name("mlp_row512")]] kernel void mlp_rotate_quant<512>(
+    device const ushort*, device char*, device float*, uint, uint);
+
 inline void store_projection(device void* out, device void* second, device ushort* third,
                              constant Projection& p, int m, int n, float v, int part, thread float& gate) {
     int idx = m * p.n + n;

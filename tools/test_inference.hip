@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 // Exercise the default W8A8 path and NHWC convolution on non-tile-aligned
@@ -143,6 +144,38 @@ static void test_upsampling_conv() {
 }
 
 #ifdef QWEN_METAL
+// The MLP uses one scale across 48 H256 segments. Cover the scale floor,
+// a maximum in the last segment and values on both sides of zero.
+static void test_mlp_row_quant() {
+    if (!metal_has_mlp_row_quant()) return;
+    constexpr int rows = 5, width = 12288;
+    std::vector<uint16_t> input(rows * width);
+    for (int c = 0; c < width; ++c) {
+        input[width + c] = host_f32_to_bf16(c == width - 1 ? -1000.f : 0.f);
+        input[2 * width + c] = host_f32_to_bf16(c % 2 ? 1e-18f : -1e-18f);
+        input[3 * width + c] = host_f32_to_bf16((c * 13 % 81 - 40) / 32.f);
+        input[4 * width + c] = host_f32_to_bf16(c % 256 == 255 ? float(c / 256 - 24) : 0.f);
+    }
+    auto x = upload(input);
+    int8_t *expected, *actual;
+    float *expected_scales, *actual_scales;
+    hipMalloc(&expected, input.size());
+    hipMalloc(&actual, input.size());
+    hipMalloc(&expected_scales, rows * sizeof(float));
+    hipMalloc(&actual_scales, rows * sizeof(float));
+    launch_convrot256_quant_i8_bf16(x, expected, expected_scales, rows, width);
+    metal_quantize_mlp_row(x, actual, actual_scales, rows);
+    hipDeviceSynchronize();
+    if (memcmp(expected, actual, input.size()) || memcmp(expected_scales, actual_scales, rows * sizeof(float))) {
+        fprintf(stderr, "MLP row quantization differs from the generic BF16 quantizer.\n");
+        exit(1);
+    }
+    check(actual_scales[0], 1e-12f, 0.f);
+    check(actual_scales[2], 1e-12f, 0.f);
+    hipFree(x); hipFree(expected); hipFree(actual); hipFree(expected_scales); hipFree(actual_scales);
+    puts("PASS image MLP row quantization including scale floor and outliers");
+}
+
 // Ten token tiles exercise a full group of eight, a shorter group, and a one-row tail.
 static void test_wide_down() {
     if (!metal_enable_wide_down()) return;
@@ -283,6 +316,7 @@ int main() {
     test_text_projection();
     test_upsampling_conv();
 #ifdef QWEN_METAL
+    test_mlp_row_quant();
     test_wide_down();
 #endif
 }

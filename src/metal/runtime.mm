@@ -157,14 +157,22 @@ void metal_label_projection(const char* name) {
 }
 const char* metal_device_name() { return ctx().device.name.UTF8String; }
 bool metal_has_int8_matmul() { return ctx().pipelines[@"project_int8"] != nil; }
+static bool supports_threadgroup(NSString* name, NSUInteger threads) {
+    auto& c = ctx();
+    id<MTLComputePipelineState> p = c.pipelines[name];
+    if (!p) {
+        id<MTLFunction> fn = [c.library newFunctionWithName:name];
+        p = fn ? [c.device newComputePipelineStateWithFunction:fn error:nullptr] : nil;
+    }
+    if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < threads) return false;
+    c.pipelines[name] = p;
+    return true;
+}
+bool metal_has_mlp_row_quant() { return supports_threadgroup(@"mlp_row512", 512); }
 bool metal_enable_wide_down() {
     auto& c = ctx();
-    if (!metal_has_int8_matmul() || c.device.maxThreadgroupMemoryLength < 64 * 128 * sizeof(int)) return false;
-    id<MTLFunction> fn = [c.library newFunctionWithName:@"project_int8_wide_down"];
-    NSError* error = nil;
-    id<MTLComputePipelineState> p = fn ? [c.device newComputePipelineStateWithFunction:fn error:&error] : nil;
-    if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 128) return false;
-    c.pipelines[@"project_int8_wide_down"] = p;
+    if (!metal_has_int8_matmul() || c.device.maxThreadgroupMemoryLength < 64 * 128 * sizeof(int) ||
+        !supports_threadgroup(@"project_int8_wide_down", 128)) return false;
     c.wide_down = true;
     return true;
 }

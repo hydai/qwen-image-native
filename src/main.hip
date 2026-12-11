@@ -126,12 +126,22 @@ static int run(int argc, char** argv) {
 #ifdef QWEN_METAL
     MetalVAEAttention mid_attention = MetalVAEAttention::Native;
     std::string mid_name = "native";
+    bool mlp_row_quant = false;
     bool warmup_requested = false;
     MetalDiTProfile dit_profile = MetalDiTProfile::Off;
 #endif
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
+        if (a == "--mlp-experiment") {
+#ifdef QWEN_METAL_MLP_BENCH
+            if (++i < argc && select_mlp_experiment(argv[i])) continue;
+            fprintf(stderr, "Expected --mlp-experiment replay, base, row, row512, row1024, stripe, compact or fused.\n");
+#else
+            fprintf(stderr, "--mlp-experiment requires the Metal bench_dit_mlp target.\n");
+#endif
+            return 1;
+        }
 #ifdef QWEN_METAL_ATTENTION_BENCH
         if (a == "--attention-experiment") {
             if (++i == argc || !select_attention_experiment(argv[i])) {
@@ -151,6 +161,12 @@ static int run(int argc, char** argv) {
         else if (a == "--vae-mid-attention") {
             mid_name = i + 1 < argc ? argv[++i] : "";
             if (!metal_select_vae_attention(mid_name, mid_attention)) return 1;
+        } else if (a == "--dit-mlp-row-quant") {
+            if (!metal_has_mlp_row_quant()) {
+                fprintf(stderr, "--dit-mlp-row-quant requires the 512-thread Metal quantization pipeline.\n");
+                return 1;
+            }
+            mlp_row_quant = true;
         } else if (a == "--dit-wide-down") {
             if (!metal_enable_wide_down()) {
                 fprintf(stderr, "--dit-wide-down requires the Metal 4 INT8 tensor pipeline and 32 KiB threadgroup memory.\n");
@@ -180,7 +196,8 @@ static int run(int argc, char** argv) {
             }
         }
 #else
-        else if (a == "--vae-mid-attention" || a == "--vae-mps-stage" || a == "--profile-dit" || a == "--dit-wide-down") {
+        else if (a == "--vae-mid-attention" || a == "--vae-mps-stage" || a == "--profile-dit" ||
+                 a == "--dit-wide-down" || a == "--dit-mlp-row-quant") {
             fprintf(stderr, "%s requires the Metal backend.\n", a.c_str());
             return 1;
         }
@@ -219,6 +236,17 @@ static int run(int argc, char** argv) {
     if (mode != "generate" || i4_mask || fa_i4_mode || warmup_requested ||
         dit_profile != MetalDiTProfile::Off || int64_t(width) * height < 32 * 256) {
         fprintf(stderr, "The attention benchmark requires unprofiled, unwarmed W8A8 generation with at least 32 image tokens.\n");
+        return 1;
+    }
+#endif
+#ifdef QWEN_METAL_MLP_BENCH
+    if (mlp_row_quant) {
+        fprintf(stderr, "Select --mlp-experiment row512 in bench_dit_mlp.\n");
+        return 1;
+    }
+    if (mode != "generate" || i4_mask || fa_i4_mode || warmup_requested ||
+        dit_profile != MetalDiTProfile::Off || (mlp_replaying() && steps < 2) || !metal_has_int8_matmul()) {
+        fprintf(stderr, "The MLP experiment requires unwarmed W8A8 generation on the Metal 4 tensor pipeline. Replay needs two steps.\n");
         return 1;
     }
 #endif
@@ -338,6 +366,9 @@ static int run(int argc, char** argv) {
     std::vector<float> final_lat_h(lat_elems);
     {
         QwenImage21DiT dit;
+#ifdef QWEN_METAL
+        dit.mlp_row_quant = mlp_row_quant;
+#endif
         dit.fa_variant = fa_variant;
         dit.fa_i4_mode = fa_i4_mode;
         dit.load(dit_path, i4_path, i4_mask, i4_skip_blocks);
@@ -541,6 +572,10 @@ static int run(int argc, char** argv) {
 #ifdef QWEN_METAL_ATTENTION_BENCH
                         "  \"attention_experiment\": \"%s\",\n"
 #endif
+#ifdef QWEN_METAL_MLP_BENCH
+                        "  \"mlp_experiment\": \"%s\",\n"
+#endif
+                        "  \"dit_mlp_row_quant\": %s,\n"
                         "  \"dit_wide_down\": %s,\n"
                         "  \"dit_profile\": \"%s\",\n"
                         "  \"vae_mid_attention\": \"%s\",\n"
@@ -560,6 +595,10 @@ static int run(int argc, char** argv) {
 #ifdef QWEN_METAL_ATTENTION_BENCH
                     attention_experiment_name(),
 #endif
+#ifdef QWEN_METAL_MLP_BENCH
+                    mlp_experiment_name(),
+#endif
+                    mlp_row_quant ? "true" : "false",
                     metal_uses_wide_down() ? "true" : "false",
                     dit_profile == MetalDiTProfile::Operators ? "ops" :
                     dit_profile == MetalDiTProfile::Batches ? "batches" : "off", mid_name.c_str(), mps_up_mask,

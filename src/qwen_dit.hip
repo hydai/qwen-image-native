@@ -1,6 +1,9 @@
 #include "common.h"
 #include "safetensors.h"
 #include "kernels.h"
+#ifdef QWEN_METAL_MLP_BENCH
+#include "bench_dit_mlp.h"
+#endif
 #include <vector>
 #include <string>
 #include <cmath>
@@ -67,6 +70,9 @@ struct QwenImage21DiT {
     int i4_group_size = 128;
     bool has_svdquant = false;
     bool has_i8 = true;
+#ifdef QWEN_METAL
+    bool mlp_row_quant = false;
+#endif
 
     // Modulation vectors on GPU: [scale1, gate1, scale2, gate2, last_scale] for target + prefix
     float*    d_mod_target = nullptr; // 5 * 4096
@@ -105,6 +111,9 @@ struct QwenImage21DiT {
     uint16_t* d_pfx_v_cache = nullptr;
 #ifdef QWEN_METAL_ATTENTION_BENCH
     int attention_bench_step = 0;
+#endif
+#ifdef QWEN_METAL_MLP_BENCH
+    int mlp_bench_step = 0;
 #endif
     bool prefix_cached = false;
 
@@ -259,6 +268,9 @@ struct QwenImage21DiT {
         M_img = lh * lw;
         S_prefix = s_prefix;
         prefix_cached = false;
+#ifdef QWEN_METAL_MLP_BENCH
+        mlp_bench_step = 0;
+#endif
 
         auto realloc_buf = [](auto*& ptr, size_t bytes) {
             if (ptr) hipFree(ptr);
@@ -293,7 +305,11 @@ struct QwenImage21DiT {
         realloc_buf(d_k_full,  (size_t)(S_prefix + M_img) * DIM * sizeof(uint16_t));
         realloc_buf(d_v_full,  (size_t)(S_prefix + M_img) * DIM * sizeof(uint16_t));
         realloc_buf(d_attn_o,  (size_t)max_rows * DIM * sizeof(uint16_t));
-        realloc_buf(d_swiglu,  (size_t)max_rows * INTER * sizeof(uint16_t));
+#ifdef QWEN_METAL_MLP_BENCH
+        realloc_buf(d_swiglu, mlp_scratch_bytes(M_img, S_prefix));
+#else
+        realloc_buf(d_swiglu, (size_t)max_rows * INTER * sizeof(uint16_t));
+#endif
 
         if (fa_i4_mode > 0) {
             const int Sk_max = S_prefix + M_img;
@@ -479,6 +495,14 @@ struct QwenImage21DiT {
             launch_gemm_i8_gate_resid(d_x_q8, d_x_sc, B.d_w_out, B.d_s_out, d_act, g1, M, DIM, DIM, st);
         }
 
+#ifdef QWEN_METAL_MLP_BENCH
+        if (!is_prefix) {
+            if (i == 0) ++mlp_bench_step;
+            MlpInputs inputs{d_act, s2, g2, B.d_w_gu, B.d_s_gu, B.d_w_mlp_out, B.d_s_mlp_out,
+                             d_x_q8, d_x_sc, d_swiglu, M, EPS};
+            if (run_mlp_experiment(inputs, mlp_bench_step, i)) return;
+        }
+#endif
         // 2a. MLP GateUp + SwiGLU
         if (B.use_i4_gu) {
             const auto& P = B.i4_gu;
@@ -501,7 +525,12 @@ struct QwenImage21DiT {
             launch_gemm_i4_gate_resid(d_x_q4, d_x_gsc, P.d_w_pk, P.d_w_sc, P.d_lora_up ? d_t_lora : nullptr, P.d_lora_dn,
                                       d_act, g2, M, DIM, INTER, i4_group_size, st);
         } else {
-            launch_convrot256_quant_i8_bf16(d_swiglu, d_x_q8, d_x_sc, M, INTER, st);
+#ifdef QWEN_METAL
+            if (mlp_row_quant && !is_prefix && !B.use_i4_gu)
+                metal_quantize_mlp_row(d_swiglu, d_x_q8, d_x_sc, M);
+            else
+#endif
+                launch_convrot256_quant_i8_bf16(d_swiglu, d_x_q8, d_x_sc, M, INTER, st);
             launch_gemm_i8_gate_resid(d_x_q8, d_x_sc, B.d_w_mlp_out, B.d_s_mlp_out, d_act, g2, M, DIM, INTER, st);
         }
     }
