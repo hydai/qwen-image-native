@@ -10,7 +10,7 @@ At commit `124df27`, the M5 Max control averaged 31.22 s in five fresh processes
 | 2 | VAE bottleneck attention · measured, SDPA and query stripes opt-in | Both alternatives reduced fixed-latent decode time and peak Metal allocations on M5 Max. Keep native for reference-identical output. A matched M4 measurement is open. |
 | 3 | SwiGLU to MLP down · measured, 512-thread quantizer opt-in | Use `--dit-mlp-row-quant` for the 512-thread quantizer. It sped up the complete MLP at all four sampled blocks. Balanced stripes reduced BF16 scratch to 69 MiB. Both preserved the original outputs. The direct fusion was slower and changed BF16 values. |
 | 4 | Mixed INT4/INT8 MLP · measured, retain W8A8 for latency on M5 Max | Switching either MLP projection to W4A4-g128 reduced DiT allocations and increased generation time. The VAE determined the peak Metal allocation at stage boundaries. [Three-seed comparison](#experiment-4--mixed-int4int8-mlp-projections) |
-| 5 | Startup and repeat generation · open | Measure a precompiled Metal library on the first image. Separately measure model and graph reuse for the second and subsequent images, including resident memory. |
+| 5 | Startup and repeat generation · measured, resident generation opt-in | Keep the source build for single images. Use `--next-image` to amortize model setup across images on machines with room for about 24.8 GiB of Metal allocations. [Startup, batch latency and resident memory](#experiment-5--startup-and-repeat-generation) |
 | 6 | ANE projections with GPU attention · open | Time one real DiT block sharing IOSurface buffers across ANE and GPU, including layout conversion, synchronization and load costs. Compare against the all-GPU block before implementing the full model. |
 
 The ANE reference reports 39 s on an M4 mini at 1088×720 with a 4-bit model. Match the checkpoint, inputs, resolution, and timing boundary for a direct hardware comparison. [Qwen-Image ANE](https://github.com/AyaSakura-comp/qwen-image-ane#readme) · [maderix/ANE](https://github.com/maderix/ANE#readme)
@@ -268,7 +268,7 @@ Each image was compared with its own seed's full-resolution W8A8 output. PSNR an
 | 202 | gate/up | 19.65 | 0.8284 | 11.49 | 65.94 |
 | 202 | down | 22.71 | 0.8902 | 7.00 | 67.14 |
 
-W4A4 down stayed closer to the W8A8 reference on all three seeds. Keep W8A8 for single-image latency with the current M5 Max kernels. A matched M4 run remains open. The next experiment in the register is startup latency and model reuse across images.
+W4A4 down stayed closer to the W8A8 reference on all three seeds. Keep W8A8 for single-image latency with the current M5 Max kernels. A matched M4 run remains open.
 
 ### Reproduce the mixed-precision comparison
 
@@ -292,3 +292,64 @@ done
 ```
 
 For per-operator GPU medians, repeat seed 42 separately for each mask with `--steps 2 --profile-dit ops` and separate output paths. The profile covers the second denoising step.
+
+## Experiment 5 · startup and repeat generation
+
+### First image with a precompiled library
+
+The optional `build/qwen_image_native_metallib` executable embeds the Metal 4 tensor library compiled by Xcode. On a compatible GPU it loads the binary library and creates the same initial INT8 compute pipeline as the source build. Both executables create the remaining pipelines on demand. The startup log identifies which library the process actually used.
+
+Four pairs of fresh processes generated the eight-step W8A8 Tokyo image at 1824×1216 on the M5 Max (128 GB, macOS 26.7.3). Both variants used the register's wide-down and VAE settings. The library timer covers loading or compiling the library and creating the initial pipeline. The external process timer ends after PNG output and process exit. The runs shared the normal OS and driver caches.
+
+| Pair | First executable | Source library + pipeline (ms) | Metallib + pipeline (ms) | Source process (s) | Metallib process (s) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | Source | 156.947 | 86.580 | 25.02 | 27.55 |
+| 2 | Metallib | 1.144 | 0.919 | 30.42 | 28.59 |
+| 3 | Metallib | 2.423 | 0.848 | 37.61 | 34.91 |
+| 4 | Source | 1.115 | 0.692 | 38.23 | 38.33 |
+
+Precompilation saved 70.4 ms on the first observed pair and 0.74 ms on average in pairs 2–4. The first pair reflects the cache state on this machine at the start of the trial. Whole-process means were 32.82 s for source and 32.35 s for metallib, with each winning two pairs. All eight PNGs matched the existing W8A8 reference byte for byte. The source build remains the default for single-image generation.
+
+### Three requests in one process
+
+Each process used the same models and 1824×1216 geometry. Image 1 used the Tokyo prompt and seed 42. Image 2 replaced Tokyo with Paris and used seed 101, keeping the 62-token prefix length. Image 3 used the README's apple prompt and seed 202 with a 27-token prefix. Each request rereads its inputs, runs the text encoder, rebuilds text KV, runs all eight denoising steps and writes its own PNG.
+
+The resident mode retains all three models, their work buffers and shape-compatible graphs across requests. A changed prefix length reallocates DiT geometry. The unload control uses the same process and releases each model and its associated buffers after the stage, including the VAE convolution graphs. Process-wide Metal pipelines can be reused in either mode.
+
+| Run | Image 1 (s) | Image 2 (s) | Image 3 (s) | Mean images 2–3 (s) | Mean setup, images 2–3 (s) | Three-image process total (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fresh 1 | 43.70 | 43.64 | 45.17 | 44.41 | 1.955 | 132.51 |
+| Unload 1 | 39.32 | 42.71 | 41.62 | 42.16 | 1.781 | 123.67 |
+| Resident 1, after idle interval | 24.31 | 25.20 | 27.79 | 26.50 | 0.003 | 77.47 |
+| Resident 2 | 40.09 | 36.52 | 39.78 | 38.15 | 0.002 | 116.54 |
+| Unload 2 | 39.11 | 40.45 | 38.46 | 39.45 | 2.306 | 118.05 |
+| Fresh 2 | 35.89 | 36.73 | 37.49 | 37.11 | 1.793 | 110.11 |
+| Resident 3, final-build repeat | 38.65 | 38.71 | 36.06 | 37.39 | 0.003 | 113.58 |
+
+The table follows execution order. Fresh rows time each command through exit and sum all three commands. Batch rows time each image through PNG write and per-image cleanup. A separate process timer includes final teardown. Setup measures checkpoint loading and buffer preparation, including a resize when the text length changes. Graph execution and on-demand compilation are included in stage timings.
+
+A five-minute interruption preceded Resident 1. Its DiT averaged 22.22 s for images 2–3, compared with 32.19 s in Resident 2 using the same prompts and executable. In the uninterrupted second round, retaining the models saved 1.30 s per repeat image compared with unloading in the same process. Separate fresh processes averaged 1.04 s faster than resident in that round. Outside the timed DiT, repeat images averaged 5.96 s resident, 8.60 s with unloading and 7.54 s fresh.
+
+After the second round and the validation tests, a final-build resident repeat averaged 37.39 s per repeat image, including 5.61 s outside the DiT. Across the resident batches, reusing the same geometry reduced model setup below the timer's 0.1 ms reporting precision. Changing the prefix length took 4.6–5.3 ms of preparation. Model residency consistently avoided checkpoint setup, while full-image timings overlapped the fresh-process results. Keep residency opt-in for multi-image workloads.
+
+After each PNG, resident mode held 24.762–24.780 GiB in Metal allocations and about 14.54 GiB of current process RSS. Unload mode held 4.811 GiB in Metal allocations and 0.44–0.45 GiB of current RSS at the same point. These counters describe different views of unified memory. All modes produced the same PNG for each input (SHA-256 prefixes `fea20ec05f4590dd`, `d877a144dbba004e`, `98e213cf4bbd4b1c`).
+
+Metal API Validation also covered a 768×768 resident batch using the precompiled library. Its three requests used one, two and two denoising steps, with a growing prefix and then a different prompt of equal length. Each PNG matched its corresponding fresh source-build output. A matched M4 measurement remains open. Experiment 6 compares ANE projections and GPU attention in one real DiT block.
+
+### Reproduce on Metal
+
+Build both executables with `make -j4 all build/qwen_image_native_metallib`. Use the ordinary W8A8 checkpoints and prepare three same-resolution input directories using `tools/prepare_prompt.py`. For the first-image comparison, use only the first input and run each executable through `/usr/bin/time -p`.
+
+```sh
+./build/qwen_image_native --mode generate --width 1824 --height 1216 --steps 8 \
+  --dit-wide-down --vae-mps-stage all --ref-dir build/tokyo-42 --out-png build/image-1.png \
+  --next-image build/paris-101 build/image-2.png --next-image build/apple-202 build/image-3.png
+```
+
+Add `--unload-between-images` for the low-memory control. For fresh-process timing, run each input separately with `--ref-dir` and `--out-png`. Give each mode its own output paths and use `cmp` on each corresponding pair. The batch prints per-image wall time, Metal allocation and current process RSS after each PNG. In batch mode, `--json-out` describes the first image.
+
+To repeat the two rounds in forward and reverse mode order, run the script below with a new results directory. It times each process, saves logs and PNGs, and compares every output byte for byte against the first round's fresh processes. Extra generation arguments may follow the three input directories.
+
+```sh
+tools/bench_metal_reuse.sh build/reuse-results build/tokyo-42 build/paris-101 build/apple-202
+```

@@ -16,6 +16,12 @@ $(METAL_SOURCE): src/metal/parameters.h src/metal/kernels.metal | $(BUILD)
 $(BUILD)/qwen_image_native: src/main.hip $(wildcard src/qwen_*.hip) src/safetensors.h src/png_writer.h $(METAL_DEPS) | $(BUILD)
 	$(CXX) $(METAL_FLAGS) -x objective-c++ src/main.hip $(METAL_HOST) $(METAL_LIBS) -o $@
 
+$(BUILD)/qwen_kernels.metallib: $(METAL_SOURCE)
+	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_TENSOR_INT8=1 -fmodules-cache-path=$(BUILD)/metal-modules $< -o $@
+
+$(BUILD)/qwen_image_native_metallib: src/main.hip $(wildcard src/qwen_*.hip) src/safetensors.h src/png_writer.h $(METAL_DEPS) $(BUILD)/qwen_kernels.metallib | $(BUILD)
+	$(CXX) $(METAL_FLAGS) -DQWEN_PRECOMPILED_METAL -x objective-c++ src/main.hip $(METAL_HOST) $(METAL_LIBS) -Wl,-sectcreate,__TEXT,__qwen_metallib,$(BUILD)/qwen_kernels.metallib -o $@
+
 $(BUILD)/metal_test_%: tools/test_%.hip $(METAL_DEPS) src/safetensors.h | $(BUILD)
 	$(CXX) $(METAL_FLAGS) -x objective-c++ $< $(METAL_HOST) $(METAL_LIBS) -o $@
 

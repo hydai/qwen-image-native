@@ -262,15 +262,21 @@ struct QwenImage21DiT {
                i4_mask, i4_group_size, (int)has_svdquant);
     }
 
-    void prepare_geometry(int height, int width, int s_prefix) {
+    void prepare_geometry(int height, int width, int s_prefix, bool reuse = false) {
+        // Text KV belongs to the new request, even if token count and resolution match.
+        prefix_cached = false;
+#ifdef QWEN_METAL_ATTENTION_BENCH
+        attention_bench_step = 0;
+#endif
+#ifdef QWEN_METAL_MLP_BENCH
+        mlp_bench_step = 0;
+#endif
+        if (reuse && d_x && lh == height / 16 && lw == width / 16 && S_prefix == s_prefix)
+            return;
         lh = height / 16;
         lw = width / 16;
         M_img = lh * lw;
         S_prefix = s_prefix;
-        prefix_cached = false;
-#ifdef QWEN_METAL_MLP_BENCH
-        mlp_bench_step = 0;
-#endif
 
         auto realloc_buf = [](auto*& ptr, size_t bytes) {
             if (ptr) hipFree(ptr);

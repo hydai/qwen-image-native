@@ -5,6 +5,7 @@
 #include "runtime.h"
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -43,16 +44,29 @@ struct Context {
         // flags tell kernels which optional arguments they may access.
         unused_argument = [device newBufferWithLength:16 options:MTLResourceStorageModeShared];
         unsigned long size = 0;
+        auto start = std::chrono::steady_clock::now();
+        bool precompiled = false;
         auto section = getsectiondata(&_mh_execute_header, "__TEXT", "__qwen_kernels", &size);
         NSString* source = [[NSString alloc] initWithBytes:section length:size encoding:NSUTF8StringEncoding];
         NSError* error = nil;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
         if (@available(macOS 26.4, *)) {
             if ([device supportsFamily:MTLGPUFamilyMetal4]) {
-                MTLCompileOptions* options = [MTLCompileOptions new];
-                options.languageVersion = MTLLanguageVersion4_0;
-                options.preprocessorMacros = @{@"QWEN_TENSOR_INT8": @1};
-                library = [device newLibraryWithSource:source options:options error:&error];
+#ifdef QWEN_PRECOMPILED_METAL
+                unsigned long bytes = 0;
+                auto binary = getsectiondata(&_mh_execute_header, "__TEXT", "__qwen_metallib", &bytes);
+                if (binary && bytes) {
+                    auto data = dispatch_data_create(binary, bytes, nullptr, ^{});
+                    library = [device newLibraryWithData:data error:&error];
+                    precompiled = library != nil;
+                }
+#endif
+                if (!library) {
+                    MTLCompileOptions* options = [MTLCompileOptions new];
+                    options.languageVersion = MTLLanguageVersion4_0;
+                    options.preprocessorMacros = @{@"QWEN_TENSOR_INT8": @1};
+                    library = [device newLibraryWithSource:source options:options error:&error];
+                }
                 id<MTLFunction> fn = [library newFunctionWithName:@"project_int8"];
                 id<MTLComputePipelineState> pipeline =
                     fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
@@ -62,6 +76,7 @@ struct Context {
                     NSString* reason = error.localizedDescription ?: @"unsupported pipeline";
                     fprintf(stderr, "[Metal] INT8 tensor kernel unavailable: %s\n", reason.UTF8String);
                     library = nil;
+                    precompiled = false;
                 }
             }
         }
@@ -72,6 +87,9 @@ struct Context {
             fail(error.localizedDescription);
         if (!queue || !unused_argument)
             fail(@"Could not initialize Metal command resources.");
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        printf("[Metal] Kernel library=%s, library and initial pipeline %.3f ms\n",
+               precompiled ? "metallib" : "source", ms);
     }
     MPSCommandBuffer* command_buffer() {
         if (!pending) {

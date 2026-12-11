@@ -6,6 +6,7 @@
 #include "qwen_dit.hip"
 #include "qwen_vae.hip"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,8 +16,11 @@
 #include <unistd.h>
 #include <algorithm>
 #include <filesystem>
+#include <optional>
 #ifdef QWEN_METAL
 #include <sys/resource.h>
+#include <mach/mach.h>
+#include <set>
 #endif
 
 #ifdef QWEN_METAL
@@ -98,7 +102,13 @@ struct MemTracker {
     }
 };
 
-static int run(int argc, char** argv) {
+struct Models {
+    std::optional<Qwen3VLTextEncoder> te;
+    std::optional<QwenImage21DiT> dit;
+    std::optional<QwenImage21VAE> vae;
+};
+
+struct RunOptions {
     std::string mode = "verify";
 #ifdef QWEN_METAL
     std::string ref_dir = "ref_dump";
@@ -118,7 +128,7 @@ static int run(int argc, char** argv) {
     std::string json_out = "";
     int width = 1824;
     int height = 1216;
-    int steps = 25;
+    int max_steps = 25;
     int fa_variant = 0;
     int fa_i4_mode = 0;
     bool profile_vae = false;
@@ -131,6 +141,17 @@ static int run(int argc, char** argv) {
     MetalDiTProfile dit_profile = MetalDiTProfile::Off;
 #endif
 
+    std::vector<int> i4_skip_blocks;
+    int run(int argc, char** argv);
+    int run_image(Models& models, bool retain, bool warmup) const;
+};
+
+int RunOptions::run(int argc, char** argv) {
+#ifdef QWEN_METAL
+    auto image_start = std::chrono::steady_clock::now();
+    std::vector<std::pair<std::string, std::string>> next_images;
+    bool unload = false;
+#endif
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--mlp-experiment") {
@@ -158,7 +179,16 @@ static int run(int argc, char** argv) {
 #endif
         if (a == "--mode" && i + 1 < argc) mode = argv[++i];
 #ifdef QWEN_METAL
-        else if (a == "--vae-mid-attention") {
+        else if (a == "--next-image") {
+            if (i + 2 >= argc) {
+                fprintf(stderr, "--next-image requires an input directory and output PNG.\n");
+                return 1;
+            }
+            next_images.emplace_back(argv[i + 1], argv[i + 2]);
+            i += 2;
+        } else if (a == "--unload-between-images") {
+            unload = true;
+        } else if (a == "--vae-mid-attention") {
             mid_name = i + 1 < argc ? argv[++i] : "";
             if (!metal_select_vae_attention(mid_name, mid_attention)) return 1;
         } else if (a == "--dit-mlp-row-quant") {
@@ -197,7 +227,8 @@ static int run(int argc, char** argv) {
         }
 #else
         else if (a == "--vae-mid-attention" || a == "--vae-mps-stage" || a == "--profile-dit" ||
-                 a == "--dit-wide-down" || a == "--dit-mlp-row-quant") {
+                 a == "--dit-wide-down" || a == "--dit-mlp-row-quant" || a == "--next-image" ||
+                 a == "--unload-between-images") {
             fprintf(stderr, "%s requires the Metal backend.\n", a.c_str());
             return 1;
         }
@@ -216,11 +247,10 @@ static int run(int argc, char** argv) {
         else if (a == "--json-out" && i + 1 < argc) json_out = argv[++i];
         else if (a == "--width" && i + 1 < argc) width = atoi(argv[++i]);
         else if (a == "--height" && i + 1 < argc) height = atoi(argv[++i]);
-        else if (a == "--steps" && i + 1 < argc) steps = atoi(argv[++i]);
+        else if (a == "--steps" && i + 1 < argc) max_steps = atoi(argv[++i]);
         else if (a == "--fa-variant" && i + 1 < argc) fa_variant = atoi(argv[++i]);
         else if (a == "--fa-i4" && i + 1 < argc) fa_i4_mode = atoi(argv[++i]);
     }
-    std::vector<int> i4_skip_blocks;
     if (!i4_skip_csv.empty()) {
         size_t pos = 0;
         while (pos < i4_skip_csv.size()) {
@@ -245,7 +275,7 @@ static int run(int argc, char** argv) {
         return 1;
     }
     if (mode != "generate" || i4_mask || fa_i4_mode || warmup_requested ||
-        dit_profile != MetalDiTProfile::Off || (mlp_replaying() && steps < 2) || !metal_has_int8_matmul()) {
+        dit_profile != MetalDiTProfile::Off || (mlp_replaying() && max_steps < 2) || !metal_has_int8_matmul()) {
         fprintf(stderr, "The MLP experiment requires unwarmed W8A8 generation on the Metal 4 tensor pipeline. Replay needs two steps.\n");
         return 1;
     }
@@ -282,6 +312,57 @@ static int run(int argc, char** argv) {
     printf("[NATIVE] Device: %s | arch=%s | WGP(nsm)=%d | width=%d height=%d mode=%s fa_var=%d fa_i4=%d\n",
            prop.name, prop.gcnArchName, prop.multiProcessorCount, width, height, mode.c_str(), fa_variant, fa_i4_mode);
 #endif
+    Models models;
+#ifdef QWEN_METAL
+    if (unload && next_images.empty()) {
+        fprintf(stderr, "--unload-between-images requires --next-image.\n");
+        return 1;
+    }
+    if (!next_images.empty()) {
+        if (mode != "generate") {
+            fprintf(stderr, "--next-image requires --mode generate.\n");
+            return 1;
+        }
+        next_images.insert(next_images.begin(), {ref_dir, out_png});
+        std::set<std::filesystem::path> outputs;
+        auto output_path = [](const std::string& p) {
+            return std::filesystem::weakly_canonical(std::filesystem::absolute(p));
+        };
+        if (!json_out.empty()) outputs.insert(output_path(json_out));
+        for (const auto& job : next_images) {
+            if (!job.second.empty() && !outputs.insert(output_path(job.second)).second) {
+                fprintf(stderr, "Duplicate image output: %s\n", job.second.c_str());
+                return 1;
+            }
+        }
+        for (size_t i = 0; i < next_images.size(); ++i) {
+            ref_dir = next_images[i].first;
+            out_png = next_images[i].second;
+            if (i) json_out.clear();
+            @autoreleasepool {
+                if (int status = run_image(models, !unload, warmup)) return status;
+            }
+            mach_task_basic_info_data_t info{};
+            mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+            auto end = std::chrono::steady_clock::now();
+            printf("[IMAGE] %zu/%zu wall=%.3f s | Metal=%.3f GiB",
+                   i + 1, next_images.size(), std::chrono::duration<double>(end - image_start).count(),
+                   metal_allocated_bytes() / 1073741824.0);
+            if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) == KERN_SUCCESS)
+                printf(" | current RSS=%.3f GiB", info.resident_size / 1073741824.0);
+            putchar('\n');
+            image_start = end;
+        }
+        return 0;
+    }
+#endif
+    return run_image(models, false, warmup);
+}
+
+int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
+    using Clock = std::chrono::steady_clock;
+    Clock::duration setup{};
+    int steps = max_steps;
     MemTracker mem;
     mem.log("startup");
 
@@ -332,8 +413,10 @@ static int run(int argc, char** argv) {
     std::vector<float> te_out_h;
     int S_keep = 62;
     if (mode != "pmc") {
-        Qwen3VLTextEncoder te;
-        te.load(te_path, 512);
+        auto start = Clock::now();
+        if (!models.te) models.te.emplace().load(te_path, 512);
+        setup += Clock::now() - start;
+        auto& te = *models.te;
         mem.log("after_te_load");
         if (warmup) {
             (void)te.encode(tok_ids, st);
@@ -352,8 +435,10 @@ static int run(int argc, char** argv) {
         if (mode == "verify") {
             write_bin(out_dir + "/native_te_out.bin", te_out_h.data(), te_out_h.size());
         }
-        te.free_all();
-        mem.log("after_te_free");
+        if (!retain) {
+            models.te.reset();
+            mem.log("after_te_free");
+        }
         if (mode == "te") return 0;
     }
 
@@ -365,14 +450,19 @@ static int run(int argc, char** argv) {
     float dit_total_ms = 0.0f;
     std::vector<float> final_lat_h(lat_elems);
     {
-        QwenImage21DiT dit;
+        auto start = Clock::now();
+        if (!models.dit) {
+            auto& dit = models.dit.emplace();
 #ifdef QWEN_METAL
-        dit.mlp_row_quant = mlp_row_quant;
+            dit.mlp_row_quant = mlp_row_quant;
 #endif
-        dit.fa_variant = fa_variant;
-        dit.fa_i4_mode = fa_i4_mode;
-        dit.load(dit_path, i4_path, i4_mask, i4_skip_blocks);
-        dit.prepare_geometry(height, width, S_keep);
+            dit.fa_variant = fa_variant;
+            dit.fa_i4_mode = fa_i4_mode;
+            dit.load(dit_path, i4_path, i4_mask, i4_skip_blocks);
+        }
+        auto& dit = *models.dit;
+        dit.prepare_geometry(height, width, S_keep, retain);
+        setup += Clock::now() - start;
         mem.log("after_dit_load");
 
         float *d_te_out = nullptr, *d_lat = nullptr, *d_v = nullptr;
@@ -485,22 +575,29 @@ static int run(int argc, char** argv) {
 
         mem.log("after_dit_run");
         hipFree(d_te_out); hipFree(d_lat); hipFree(d_v);
-        dit.free_all();
+        if (!retain) {
+            models.dit.reset();
+            mem.log("after_dit_free");
+        }
     }
-    mem.log("after_dit_free");
 
     // =========================================================================
     // 3. VAE Decoder (WanVAE 64-ch RGBA BF16 NHWC)
     // =========================================================================
     float vae_ms = 0.0f;
     {
+        auto start = Clock::now();
+        if (!models.vae) {
 #ifdef QWEN_METAL
-        QwenImage21VAE vae(mid_attention);
+            models.vae.emplace(mid_attention);
 #else
-        QwenImage21VAE vae;
+            models.vae.emplace();
 #endif
-        vae.load(vae_path, mps_up_mask);
-        vae.prepare_buffers(height, width);
+            models.vae->load(vae_path, mps_up_mask);
+            models.vae->prepare_buffers(height, width);
+        }
+        setup += Clock::now() - start;
+        auto& vae = *models.vae;
         mem.log("after_vae_load");
 
         float* d_lat = nullptr;
@@ -543,9 +640,13 @@ static int run(int argc, char** argv) {
         }
         mem.log("after_vae_run");
         hipFree(d_lat);
-        vae.free_all();
+        if (!retain) {
+            models.vae.reset();
+            mem.log("after_vae_free");
+        }
     }
-    mem.log("after_vae_free");
+
+    printf("[TIME] Model load and buffer preparation: %.4f s\n", std::chrono::duration<double>(setup).count());
 
     if (!json_out.empty()) {
         std::vector<float> rest;
@@ -614,7 +715,7 @@ static int run(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     try {
-        return run(argc, argv);
+        return RunOptions{}.run(argc, argv);
     } catch (const std::exception& error) {
         fprintf(stderr, "[ERROR] %s\n", error.what());
         return 1;
