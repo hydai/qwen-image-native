@@ -236,6 +236,8 @@ At 1824×1216, the eight DiT steps took 22.29 s and 29.81 s in the two MPSGraph 
 
 #### DiT operator and command-buffer experiments
 
+[Metal optimization backlog and experiment results](docs/metal-performance.md)
+
 For Metal `--mode generate`, add `--profile-dit ops` or `--profile-dit batches` to an existing generation command. The profiler measures the second denoising step, or the first step for a one-step run. Use at least two steps to measure with the prefix KV cache filled. Operator mode synchronizes each dispatch and reports the median GPU time for each operator. Batch mode preserves the usual submission cadence and measures the interval from the first underlying Metal command buffer's GPU start to the last buffer's GPU end in each batch. It reports the gaps between consecutive batches separately. Use a fresh run with profiling disabled for end-to-end timings.
 
 The optional `--dit-wide-down` switch uses a 64×128 output tile in the W8A8 MLP down projection for sequences longer than 512 tokens. The GPU processes up to eight adjacent token tiles for each group of output channels. This reuses checkpoint weights in their existing layout. The switch requires the Metal 4 INT8 pipeline and 32 KiB of threadgroup memory. To reproduce the A/B, use the same prompt directory, eight-step schedule and `--vae-mps-stage all` for both runs, and enable `--dit-wide-down` in one.
