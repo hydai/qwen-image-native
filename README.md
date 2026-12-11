@@ -203,6 +203,8 @@ The 1824×1216 Tokyo example (seed 42, eight steps) took 72.73 s of compute and 
 
 Metal also supports the repository's H256 W4A4 checkpoints with group sizes 64, 128 or 256, per-projection `--i4-mask`, optional rank-32 SVDQuant, and `--fa-i4 1` or `2`. For all four W4A4 projections, pass `--i4-path PATH --i4-mask 15`. With a partial mask or skipped blocks, also supply the matching INT8 DiT checkpoint.
 
+For 1824×1216 single-image latency on M5 Max, use W8A8 MLP projections. Switching gate/up or down to W4A4-g128 saved DiT memory but increased generation time across three seeds. [Mixed-precision timings, allocations and image comparisons](docs/metal-performance.md#experiment-4--mixed-int4int8-mlp-projections)
+
 Metal supports `generate`, `verify`, `te`, and `trace`. For a numerical comparison, run `--mode verify --ref-dir DIR --out-dir DIR` with a matching ComfyUI reference export and image dimensions. Then run `python3 tools/verify_parity.py --bundle PATH/TO/ref_bundle.pt --nat-dir DIR` on the resulting dumps. The AMD-specific `pmc` mode and `--fa-variant` tuning options require HIP.
 
 #### VAE convolution experiment

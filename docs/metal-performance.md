@@ -9,7 +9,7 @@ At commit `124df27`, the M5 Max control averaged 31.22 s in five fresh processes
 | 1 | Full-sequence DiT attention · measured, retain MPSGraph token-major | Compare MPSGraph's token-major output with head-major output consumed directly by ConvRot. Then compare a multi-query Metal kernel that streams K/V tiles with the full-length MPSGraph operator. Check attention output, quantization, and complete generation. |
 | 2 | VAE bottleneck attention · measured, SDPA and query stripes opt-in | Both alternatives reduced fixed-latent decode time and peak Metal allocations on M5 Max. Keep native for reference-identical output. A matched M4 measurement is open. |
 | 3 | SwiGLU to MLP down · measured, 512-thread quantizer opt-in | Use `--dit-mlp-row-quant` for the 512-thread quantizer. It sped up the complete MLP at all four sampled blocks. Balanced stripes reduced BF16 scratch to 69 MiB. Both preserved the original outputs. The direct fusion was slower and changed BF16 values. |
-| 4 | Mixed INT4/INT8 · existing code, target benchmark open | At 1824×1216, keep BF16 attention fixed and change one MLP projection mask at a time. Compare process time, allocation, and quality across seeds against W8A8. The earlier full-INT4 Metal generation was at 768×768. |
+| 4 | Mixed INT4/INT8 MLP · measured, retain W8A8 for latency on M5 Max | Switching either MLP projection to W4A4-g128 reduced DiT allocations and increased generation time. The VAE determined the peak Metal allocation at stage boundaries. [Three-seed comparison](#experiment-4--mixed-int4int8-mlp-projections) |
 | 5 | Startup and repeat generation · open | Measure a precompiled Metal library on the first image. Separately measure model and graph reuse for the second and subsequent images, including resident memory. |
 | 6 | ANE projections with GPU attention · open | Time one real DiT block sharing IOSurface buffers across ANE and GPU, including layout conversion, synchronization and load costs. Compare against the all-GPU block before implementing the full model. |
 
@@ -234,4 +234,61 @@ make -j4 build/bench_dit_mlp
 
 Use the register's W8A8 checkpoints and seed-42 input directory. For full generation, select a mode, run eight steps with `--out-png` and `--json-out`, and use `/usr/bin/time -p` to include process startup and PNG output. All measurements here use native VAE bottleneck attention.
 
-To try the 512-thread quantizer in the ordinary eight-step generation CLI, add `--dit-mlp-row-quant` to the register's control command. Omit the switch for a matched baseline. The next open item is experiment 4, mixed INT4/INT8 projection masks at 1824×1216.
+To try the 512-thread quantizer in the ordinary eight-step generation CLI, add `--dit-mlp-row-quant` to the register's control command. Omit the switch for a matched baseline.
+
+## Experiment 4 · mixed INT4/INT8 MLP projections
+
+On the M5 Max (macOS 26.7.3), each of the 32 DiT blocks used W4A4 for either gate/up (mask 1) or down (mask 2). Mask 0 used W8A8 throughout. The two mixed modes used the RTN group-128 checkpoint, with per-group INT4 weights and activations in the selected projection. The 73 tensors common to the two DiT checkpoints, including normalization and shared weights, matched byte for byte. Every run used BF16 attention, the same INT8 text encoder, the native VAE bottleneck, all five MPSGraph VAE upsampling stages and `--dit-wide-down`. The latter applies to the W8A8 image down projection.
+
+Each timing covers a fresh process from launch through 1824×1216 PNG output, including checkpoint loading. We used the same executable at `b60493e`, no warm-up and a shared OS file cache. Each seed used identical token IDs and eight-step sigmas. Only the initial noise changed between seeds. The seed-42 control reproduced the preceding W8A8 experiment's PNG byte for byte.
+
+| Projection choice | Seed 42 (s) | Seed 101 (s) | Seed 202 (s) | Mean process (s) | Mean eight-step DiT (s) | Metal after DiT load (GiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| W8A8 | 25.48 | 32.92 | 34.33 | 30.91 | 23.95 | 7.23 |
+| W4A4 gate/up | 94.75 | 111.02 | 110.40 | 105.39 | 98.40 | 5.88 |
+| W4A4 down | 76.50 | 73.65 | 74.33 | 74.83 | 67.62 | 6.59 |
+
+Gate/up took 3.41× the mean W8A8 process time and down took 2.42×. Each mode ran once in each of the three positions. Using W4A4 saved 1.35 GiB after DiT load for gate/up and 0.64 GiB for down. The largest Metal allocation recorded at stage boundaries was 10.354 GiB after VAE decode in all nine runs. Peak process RSS was 14.245 GiB in each run and was already reached during text encoder loading to the precision of the stage log.
+
+Separate seed-42 GPU profiles measured each projection across the 32 image blocks in step two. The W8A8 path uses Metal 4 INT8 tensor matmul. The current W4A4 kernel unpacks 4-bit weights and activations into half-precision tiles, runs SIMD-group matmul, and applies scales to each group of 128 channels. The slowdown was concentrated in the projection switched to W4A4.
+
+| Median GPU time per dispatch | W8A8 | W4A4 gate/up | W4A4 down |
+| --- | ---: | ---: | ---: |
+| Gate/up (ms) | 26.73 | 357.61 | 23.54 |
+| Down (ms) | 12.44 | 11.21 | 189.00 |
+
+Each image was compared with its own seed's full-resolution W8A8 output. PSNR and MAE use straight 8-bit RGB values. SSIM uses non-overlapping 8×8 luminance blocks. Alpha is measured separately.
+
+| Seed | W4A4 projection | RGB PSNR (dB) | Luma SSIM | RGB MAE (0–255) | Alpha PSNR (dB) |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 42 | gate/up | 19.47 | 0.8001 | 11.26 | 68.88 |
+| 42 | down | 24.78 | 0.9150 | 5.11 | 72.10 |
+| 101 | gate/up | 22.10 | 0.8896 | 7.16 | 61.77 |
+| 101 | down | 24.01 | 0.9169 | 5.68 | 66.78 |
+| 202 | gate/up | 19.65 | 0.8284 | 11.49 | 65.94 |
+| 202 | down | 22.71 | 0.8902 | 7.00 | 67.14 |
+
+W4A4 down stayed closer to the W8A8 reference on all three seeds. Keep W8A8 for single-image latency with the current M5 Max kernels. A matched M4 run remains open. The next experiment in the register is startup latency and model reuse across images.
+
+### Reproduce the mixed-precision comparison
+
+Use the default macOS W8A8 and VAE checkpoint paths and place the matching W4A4 checkpoint at the path below. Prepare input directories with `tools/prepare_prompt.py`, the Tokyo text in `DEFAULT_PROMPT` in `tools/baseline_profile_and_dump.py`, size 1824×1216 and seeds 42, 101 and 202. The SHA-256 prefixes for the three `noise.bin` files in that order were `dd641c1cd125c6c4`, `4ccfb3752683b6d3` and `0a2d496218917296`.
+
+```sh
+make -j4 all
+int4=models/diffusion_models/qwen_image_2.1_turbo_w4a4_rtn_g128.safetensors
+for pair in 42-0 42-1 42-2 101-2 101-0 101-1 202-1 202-2 202-0; do
+  seed=${pair%-*}
+  mask=${pair#*-}
+  /usr/bin/time -p -o "build/$pair.time" ./build/qwen_image_native \
+    --mode generate --ref-dir "build/seed-$seed" --width 1824 --height 1216 --steps 8 \
+    --fa-i4 0 --dit-wide-down --vae-mps-stage all --i4-path "$int4" --i4-mask "$mask" \
+    --out-png "build/$pair.png" --json-out "build/$pair.json" > "build/$pair.log"
+done
+for seed in 42 101 202; do
+  python3 tools/eval_img_quality.py --reference "build/$seed-0.png" \
+    "build/$seed-1.png" "build/$seed-2.png"
+done
+```
+
+For per-operator GPU medians, repeat seed 42 separately for each mask with `--steps 2 --profile-dit ops` and separate output paths. The profile covers the second denoising step.
