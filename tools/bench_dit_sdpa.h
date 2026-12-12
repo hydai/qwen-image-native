@@ -14,6 +14,7 @@ inline bool run_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, ui
     if (sweep && step != 1) return false;
     if (rows != 8664 || keys < rows || block != attention_calls++)
         throw std::runtime_error("Unexpected attention shape or block order");
+    if (query::plan.mask) return query::run(step,block,q,k,v,keys,out,quant,scales);
     if (experiment == "sdpa-mass") {
         mass::sample(q,k,keys-rows,block);
         return false; // Let the normal full-resolution attention drive generation.

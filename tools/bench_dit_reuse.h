@@ -9,6 +9,7 @@
 
 #include "bench_dit_cache.h"
 #include "bench_dit_temporal.h"
+#include "bench_dit_query.h"
 #include "bench_dit_delta.h"
 #include "bench_dit_tokens.h"
 
@@ -17,7 +18,7 @@ struct QwenDiTBlock;
 namespace throughput {
 inline std::string experiment = "replay";
 inline bool attention_mode(const std::string& mode) {
-    return mode == "sdpa-mass" || mode == "sdpa-sweep" || mode == "sdpa-head" || mode == "sdpa-b4" ||
+    return query::plan.mask || mode == "sdpa-mass" || mode == "sdpa-sweep" || mode == "sdpa-head" || mode == "sdpa-b4" ||
            mode == "sdpa-b32" || mode == "attn-combo";
 }
 inline bool int8_mode(const std::string& mode) {
@@ -37,7 +38,7 @@ inline void int8_residual(const int8_t* x, const float* xs, const int8_t* w, con
                           uint16_t* dst, const float* gate, int rows, int depth, int block);
 
 inline bool qkv_mode(const std::string& mode) {
-    return temporal::plan.active() || tokens::plan.mask ||
+    return query::plan.mask || temporal::plan.active() || tokens::plan.mask ||
            cache::plan.kind != cache::Kind::Off || int8_mode(mode) || register_trial(mode) ||
            mode == "i8-qkv" || mode == "qkv-sweep" || mode == "qkv-fused" ||
            mode == "sdpa-mass" || mode == "attn-combo";
@@ -57,6 +58,7 @@ inline void select(const std::string& name) {
     if (register_trial(name)) throw std::runtime_error("Use i8-reg-steps to replay register gates");
     cache::plan = cache::parse(name);
     temporal::plan = temporal::parse(name);
+    query::plan = query::parse(name);
     tokens::plan = tokens::parse(name);
     if (name != "replay" && name != "delta" && name != "delta-replay" && name != "control" && name != "rows" &&
         name != "tiles" && name != "tuned" && name != "gates" && name != "blocks" && name != "packed" && !step_mode(name) &&
@@ -65,7 +67,7 @@ inline void select(const std::string& name) {
                                  "sdpa-sweep, sdpa-mass, sdpa-head, sdpa-b4, sdpa-b32, qkv-sweep, qkv-fused, attn-combo, attn-steps, "
                                  "i8-sweep, i8-gates, i8-registers, i8-refine, i8-qkv, i8-tuned, i8-steps, i8-reg-steps, cache-probe "
                                  "cache-{v,x,c,r1,r4,r8,r12}-STEPS, temporal-probe, temporal-{low,high}-COUNT-STEPS "
-                                 "or tokens-METHOD-EDGE-STEPS");
+                                 "query-{hold,half,delta,check}-{2,4}-STEPS or tokens-METHOD-EDGE-STEPS");
     experiment = name;
 }
 

@@ -30,6 +30,7 @@ All experiments below have M5 Max measurements. A matched M4 run is still open. 
 | [20 · Register gate/up](#experiment-20--gateup-in-cooperative-tensors) | Pair INT32 gate and up results within a lane before SwiGLU | The 64-row variant saved 0.33% and 1.45% in matched eight-step replays. Fresh processes averaged 0.355 s slower. Keep it in the benchmark. |
 | [21 · Attention concentration](#experiment-21--spatial-attention-mass) | Sample 8×8 spatial query tiles across all heads, blocks and steps | Even with full scores available, retaining 99.99% mean attention mass required 124.48 of 150 image tiles on Tokyo and 124.81 on Kyoto. Keep full attention. |
 | [22 · Temporal attention](#experiment-22--temporal-attention-reuse) | Rank blocks by change in quantized attention output, reuse selected blocks on the next step | Ranking recovered 90 of 96 low-drift selections on each prompt. Reusing 16 blocks at step 5 gave SSIM 0.9846 and 0.9907. Keep fresh attention for reference output. |
+| [23 · Sampled queries](#experiment-23--spatial-updates-for-cached-attention) | Refresh half or a quarter of image queries with full K/V and interpolate changes from the preceding step | Matched steps 4–5 saved 10.41% or 24.82% with half gain. Every live candidate changed the PNG. Keep dense attention. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -1641,4 +1642,121 @@ for scene in t k; do
     python3 tools/analyze_dit_cache.py "$out/$scene-probe.png" "$out"/"$scene"-*.log \
         --json-out "$out/$scene.json"
 done
+```
+
+## Experiment 23 · Spatial updates for cached attention
+
+Experiment 22 reused complete attention results from the preceding step. Can a few fresh queries predict the change at the remaining positions? The `query` modes in `bench_dit_throughput` keep the full QKV projection, RoPE, text prefix and all 8,664 image keys and values. Only the number of queries passed to dense attention changes. The output projection and MLP still process every token in every block.
+
+### What changes
+
+`query-METHOD-DIVISOR-STEPS` takes one-based, increasing step numbers. Each target needs a dense step immediately before it. In `query-half-2-5`, step 4 writes the 32 dense token-major BF16 attention outputs directly to the cache. Step 5 gathers post-RoPE queries separately for each head, runs MPSGraph scaled dot-product attention and reconstructs a full grid before the usual ConvRot and row quantization.
+
+| Divisor | Fresh queries per head per block | Pattern | Neighbors for an omitted query |
+| ---: | ---: | --- | --- |
+| 2 | 4,332 | Checkerboard | Left, right, above and below |
+| 4 | 2,166 | One corner of each 2×2 cell | Bilinear interpolation on the coarser grid |
+
+The sampling phase varies with head and block. At the edges a missing neighbor reflects to the opposite side of the query. A sampled location always takes its new BF16 result. For an omitted location, use its own previous value plus a fraction of the average change at the neighboring sampled locations within the same head. `hold` uses zero, `half` uses 0.5 and `delta` uses 1. Neighbor differences and their average use FP32. Round once to BF16 before quantization.
+
+Per head, one sampled step reduces the total number of query rows across all 256 blocks from 2,217,984 to 2,079,360 or 2,010,048. These reductions of 6.25% and 9.375% apply only to the attention score and value products. The cache plus the two compact scratch buffers occupy 2.181 GiB and 2.148 GiB respectively. The diagnostic also allocates one full reference output.
+
+### Verifying the approximation
+
+`metal_test_dit_query` enumerates the grid on the CPU, checks every gathered vector and verifies all 35,487,744 values after reconstruction in each of the six layout and gain combinations. Its synthetic inputs are exactly representable in BF16. Metal API Validation passed.
+
+The `check` mode runs both the sampled and dense paths. Only the latter advances the sampler. On Tokyo step 5 the CPU verified the packed Q vectors, the scatter of the sampled outputs and one interpolated channel per omitted row, head and block, including the image boundaries. The diagnostic PNGs matched the control byte for byte.
+
+The shorter MPSGraph calls can produce different BF16 values even for the same Q and K/V. The first two error columns below compare all recomputed output elements to the corresponding dense elements. The next two use the rotating channel sample on omitted rows. All relative errors are L2 norms over the indicated population divided by the corresponding reference norm. The last column counts blocks in which the full update lowered the sampled error.
+
+| Divisor | Recomputed values changed | Recomputed relative error | Hold relative error | Full update relative error | Blocks improved |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 16,600,758 / 567,803,904 (2.92%) | 0.0490% | 31.66% | 30.11% | 20/32 |
+| 4 | 8,301,401 / 283,901,952 (2.92%) | 0.0491% | 31.69% | 32.41% | 14/32 |
+
+A single least-squares gain fitted to the sampled changes was 0.6143 for divisor 2 and 0.4582 for divisor 4, before rounding. The fitted gain is the dot product of the true changes and interpolated changes divided by the sum of squared interpolated changes. These fits describe the dense trajectory only. The live runs used fixed gains without a reference. With divisor 2, the full update increased local error in block 0 and blocks 9–19. With divisor 4 it increased error in block 0, blocks 7–22 and block 28.
+
+### Final PNGs
+
+All images used 1824×1216, eight Euler updates, seed 42, W8A8 and BF16 attention on the M5 Max. The control is `qkv-fused` with paired gate/up and the latency trial. Tokyo uses 62 prefix tokens and Kyoto uses 157. Each row below advances the sampler with the sampled outputs. The later blocks and steps see the changed trajectory. Scores use the metrics from experiment 15.
+
+| Prompt | Mode | Query rows | RGB PSNR (dB) | Luma SSIM | RGB MAE | Alpha PSNR (dB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Tokyo | `query-hold-2-5` | 2,079,360 | 33.59 | 0.9853 | 1.637 | 74.69 |
+| Tokyo | `query-half-2-5` | 2,079,360 | 33.66 | 0.9845 | 1.629 | 74.68 |
+| Tokyo | `query-delta-2-5` | 2,079,360 | 31.67 | 0.9755 | 2.320 | 74.20 |
+| Tokyo | `query-hold-4-5` | 2,010,048 | 32.86 | 0.9838 | 1.821 | 74.33 |
+| Tokyo | `query-half-4-5` | 2,010,048 | 31.85 | 0.9803 | 2.095 | 74.14 |
+| Tokyo | `query-delta-4-5` | 2,010,048 | 30.65 | 0.9705 | 2.705 | 73.40 |
+| Tokyo | `query-half-2-46` | 1,940,736 | 30.14 | 0.9641 | 2.917 | 73.83 |
+| Kyoto | `query-hold-2-5` | 2,079,360 | 38.18 | 0.9910 | 1.024 | 72.61 |
+| Kyoto | `query-half-2-5` | 2,079,360 | 37.86 | 0.9910 | 1.047 | 72.13 |
+| Kyoto | `query-delta-2-5` | 2,079,360 | 35.90 | 0.9854 | 1.410 | 71.33 |
+
+With half of the queries refreshed at step 5, half gain improved RGB MAE slightly on Tokyo but lowered SSIM. On Kyoto it increased RGB MAE with essentially unchanged SSIM. Full gain reduced SSIM in both scenes. Repeating the half-gain approximation at steps 4 and 6 on Tokyo reduced SSIM to 0.9641. A lower local reconstruction error on the dense trajectory did not consistently translate to higher image fidelity.
+
+### Timing
+
+A is the dense control. B is `query-half-2-5`. AB and BA bracketed the other five single-step Tokyo variants. Each generation used a fresh process with the same executable and shared OS file cache. Wall time includes startup through PNG output and exit. Validation, warm-up, replay and profiling were off. Repeated outputs matched within each mode.
+
+| Order | A wall (s) | B wall (s) | A DiT (s) | B DiT (s) | A steps 4–5 (s) | B steps 4–5 (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| AB | 44.70 | 51.42 | 36.7448 | 43.0139 | 9.1430 | 9.4455 |
+| BA | 38.20 | 48.67 | 30.5214 | 39.1193 | 7.5145 | 9.6554 |
+
+The process average increased by 8.595 s. Of that difference, 7.373 s fell outside the step 4 and 5 timers. Two noisy pairs do not isolate the cost of the algorithm.
+
+A separate local harness repeated steps 4 and 5 on copies of the same Tokyo latent. A and B were the same configurations as above. C used `query-half-4-5`. The four orders balance mean position across variants. Each B and C pass allocated fresh buffers, captured the dense result, ran the sampled step and released the buffers. The timers include both Euler updates and synchronization. They exclude latent copying and independent velocity comparison. Only the ordinary full run advanced the final image.
+
+| Order | A steps 4–5 (s) | B steps 4–5 (s) | C steps 4–5 (s) |
+| --- | ---: | ---: | ---: |
+| ABC | 10.9592 | 7.8018 | 7.4104 |
+| CBA | 9.0492 | 7.6975 | 6.6413 |
+| BCA | 8.7875 | 10.0259 | 7.9081 |
+| ACB | 9.0458 | 8.3776 | 6.4892 |
+| Mean | 9.4604 | 8.4757 | 7.1122 |
+
+B won three of four intervals, saving 0.9847 s on average (10.41%). C won all four and saved 2.3482 s on average (24.82%). Step 5 alone took 4.6701, 3.9526 and 2.7012 s on average. Dense step 4 also varied, averaging 4.7903, 4.5231 and 4.4111 s. Treat these as within-session observations. C had one standalone Tokyo run at 48.64 s and no separate paired process study.
+
+All 554,496 step 4 velocity elements matched in every pass. Each variant reproduced its own step 5 velocity. Relative to A, the step 5 velocity errors were 5.57% for B and 6.96% for C. The harness reproduced the reference PNG after discarding the trial latents. No live sampling policy reproduced the reference, so retain full attention in the regular CLI.
+
+### Reproduction
+
+From a checkout with the prepared Tokyo and Kyoto fixtures, use a Python environment with NumPy and Pillow. Keep API Validation and check runs separate from timing. The arguments below include the live controls, with the main comparison repeated in reverse order after the other Tokyo candidates.
+
+```bash
+set -e
+make -j4 build/bench_dit_throughput build/metal_test_dit_query
+MTL_DEBUG_LAYER=1 ./build/metal_test_dit_query
+out=$(mktemp -d build/dit-query.XXXXXX)
+run_query() {
+    local tag=$1 mode=$2 input=build/tokyo-1824
+    if [[ "$tag" == k-* ]]; then input=build/kyoto-fox-wagasa-semi-realistic; fi
+    local args=(./build/bench_dit_throughput --mode generate --ref-dir "$input"
+                --width 1824 --height 1216 --steps 8 --metal-latency-trial
+                --dit-experiment "$mode" --json-out "$out/$tag.json" --out-png "$out/$tag.png")
+    if [[ "$tag" == *debug* ]]; then
+        MTL_DEBUG_LAYER=1 "${args[@]}" > "$out/$tag.log" 2>&1
+    else
+        /usr/bin/time -p "${args[@]}" > "$out/$tag.log" 2>&1
+    fi
+}
+run_query t-ab-a qkv-fused
+run_query t-ab-b query-half-2-5
+run_query t-hold2 query-hold-2-5
+run_query t-delta2 query-delta-2-5
+run_query t-hold4 query-hold-4-5
+run_query t-half4 query-half-4-5
+run_query t-delta4 query-delta-4-5
+run_query t-ba-b query-half-2-5
+run_query t-ba-a qkv-fused
+run_query t-debug-check2 query-check-2-5
+run_query t-debug-check4 query-check-4-5
+run_query t-debug-multi query-half-2-46
+run_query k-debug-control qkv-fused
+for method in hold half delta; do
+    run_query "k-debug-$method" "query-$method-2-5"
+done
+python3 tools/analyze_dit_cache.py "$out/t-ab-a.png" "$out"/t-*.log --json-out "$out/tokyo.json"
+python3 tools/analyze_dit_cache.py "$out/k-debug-control.png" "$out"/k-*.log --json-out "$out/kyoto.json"
 ```

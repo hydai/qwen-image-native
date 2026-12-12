@@ -141,6 +141,63 @@ def check_temporal(text, mode):
     return dict(qkv_sdpa=256-hits, selected=selected, drift=drift, overlap=overlap)
 
 
+def check_query(text, mode):
+    """Verify complete K/V, sampled query counts and any dense replay comparisons."""
+    match = re.fullmatch(r"query-(hold|half|delta|check)-(2|4)-([2-8]+)", mode)
+    if not match:
+        raise ValueError("Invalid query experiment")
+    check, divisor, targets = match[1] == "check", int(match[2]), list(map(int, match[3]))
+    if any(b-a < 2 for a, b in zip(targets, targets[1:])):
+        raise ValueError("Expected a fresh step before each sampled step")
+    steps = entries(text, "query")
+    if [int(r["step"]) for r in steps] != list(range(1, 9)):
+        raise ValueError("Missing query step")
+    total = 0
+    for s, r in enumerate(steps, 1):
+        sampled = 32 if s in targets else 0
+        rows = 8664//divisor if sampled else 8664
+        expected = dict(capture=32 if s+1 in targets else 0, sampled=sampled, rows=rows,
+                        dense_checks=sampled if check else 0)
+        if any(int(r[k]) != v for k, v in expected.items()):
+            raise ValueError(f"Wrong query coverage at step {s}")
+        total += rows*32
+    summary = f"[check] euler=8 image_blocks=256 query_rows={total} kv_rows={256*8664}"
+    lines = text.splitlines()
+    if ([line for line in lines if line.startswith("[check] euler=")] != [summary] or
+            lines.count("[check] qkv_blocks=256") != 1 or lines.count("[check] sdpa_blocks=256") != 1 or
+            text.count("[check] paired_image=256 paired_prefix=32 paired_weights=32 ") != 1 or
+            entries(text, "cache") or entries(text, "tokens")):
+        raise ValueError("Inconsistent query or projection totals")
+    probes = entries(text, "query-check")
+    order = [(s, b) for s in targets for b in range(32)] if check else []
+    if [(int(r["step"]), int(r["block"])) for r in probes] != order:
+        raise ValueError("Incomplete sampled attention checks")
+    stats = {}
+    for r in probes:
+        changed = int(r["changed_vectors"])
+        if (int(r["missing"]) != 32*(8664-8664//divisor) or not 0 <= changed <= 32*8664//divisor or
+                not changed <= int(r["changed"]) <= changed*128 or
+                not 0 < float(r["fresh_norm"]) < math.inf or not 0 <= float(r["fresh_error"]) < math.inf):
+            raise ValueError("Invalid sampled vector counts")
+        hold, delta, energy, dot, norm = (float(r[k]) for k in ("hold", "delta", "energy", "dot", "norm"))
+        if (not all(0 < val < math.inf for val in (hold, energy, norm)) or not 0 <= delta < math.inf or
+                not abs(dot) <= math.sqrt(hold*energy)*(1+1e-9)):
+            raise ValueError("Invalid attention error reduction")
+    if not check:
+        return dict(query_rows=total, query_checks={})
+    for s in targets:
+        group = [r for r in probes if int(r["step"]) == s]
+        hold, delta, energy, dot, norm = (sum(float(r[k]) for r in group)
+                                           for k in ("hold", "delta", "energy", "dot", "norm"))
+        fresh = sum(float(r["fresh_error"]) for r in group)
+        ref = sum(float(r["fresh_norm"]) for r in group)
+        stats[s] = dict(hold_rel=math.sqrt(hold/norm), delta_rel=math.sqrt(delta/norm),
+                        fitted_gain=dot/energy, fresh_rel=math.sqrt(fresh/ref),
+                        changed=sum(int(r["changed"]) for r in group),
+                        refreshed=32*(8664//divisor)*4096)
+    return dict(query_rows=total, query_checks=stats)
+
+
 def check_steps(text, mode):
     rows = entries(text, "cache")
     if mode == "qkv-fused" or mode.startswith("tokens-"):
@@ -214,15 +271,19 @@ def verify(path, reference, ref):
                "Saved native PNG", f"S_keep={REFERENCES[reference]})", f"[throughput] experiment={mode} ")
     if any(data[k] != v for k, v in config.items()) or any(m not in text for m in markers):
         raise ValueError(f"Unexpected fixture, flags or coverage in {path}")
-    if mode.startswith("temporal-"):
-        blocks, coverage = 256, check_temporal(text, mode)
+    temporal, query = mode.startswith("temporal-"), mode.startswith("query-")
+    if not temporal and any(entries(text, tag) for tag in ("temporal", "drift", "drift-check")):
+        raise ValueError("Unexpected temporal measurements in another experiment")
+    if not query and any(entries(text, tag) for tag in ("query", "query-check")):
+        raise ValueError("Unexpected query measurements in another experiment")
+    if temporal or query:
+        blocks = 256
+        coverage = check_temporal(text, mode) if temporal else check_query(text, mode)
         times = data["dit_step_ms"]
         if (len(times) != 8 or not all(0 < t < math.inf for t in times) or
                 not sum(times)/1000 <= data["dit_total_s"] + .001 < math.inf):
-            raise ValueError("Invalid temporal step timings")
+            raise ValueError("Invalid step timings")
     else:
-        if any(entries(text, tag) for tag in ("temporal", "drift", "drift-check")):
-            raise ValueError("Unexpected temporal measurements in another experiment")
         blocks = check_steps(text, mode)
         coverage = check_tokens(text, mode) if mode.startswith("tokens-") else {}
     matches = re.findall(r"^real\s+([0-9.]+)$", text, re.M)
@@ -231,12 +292,13 @@ def verify(path, reference, ref):
     wall = float(matches[0]) if matches else None
     if wall is not None and (not data["e2e_compute_s"] <= wall < math.inf or "Validation Enabled" in text):
         raise ValueError(f"Invalid or instrumented process time in {path}")
-    if mode in ("cache-probe", "temporal-probe"):
+    probe = mode in ("cache-probe", "temporal-probe") or mode.startswith("query-check-")
+    if probe:
         wall = None
     png = path.with_suffix(".png")
     sha = digest(png)
     identity = mode.startswith("tokens-") and "-id-" in mode
-    if (mode in ("cache-probe", "temporal-probe", "qkv-fused") or identity) and sha != reference:
+    if (probe or mode == "qkv-fused" or identity) and sha != reference:
         raise ValueError(f"Drift in control {path}")
     got = rgba(png)
     psnr, ssim, mae, _ = metrics(ref[:, :, :3], got[:, :, :3])
@@ -272,6 +334,8 @@ def main():
             print("  Next-step overlap for steps 3–8", r["overlap"])
         elif "selected" in r:
             print("  QKV + SDPA calls", r["qkv_sdpa"], "reused blocks by step", r["selected"])
+        elif "query_rows" in r:
+            print("  Query rows", r["query_rows"], "diagnostics", r["query_checks"])
         results.append(r)
     if args.json_out:
         args.json_out.write_text(json.dumps(results, indent=2, allow_nan=False)+"\n")
