@@ -554,6 +554,12 @@ struct QwenImage21DiT {
             rcos = tok::buf->cosine.data;
             rsin = tok::buf->sine.data;
         }
+        // A hit replaces QKV and SDPA only. Always project into the current
+        // residual with the current gate, then run the entire MLP below.
+        if (auto* cached = is_prefix ? nullptr : throughput::temporal::lookup(throughput::step,i)) {
+            launch_gemm_i8_gate_resid(cached->codes.get(), cached->scales.get(), B.d_w_out, B.d_s_out,
+                                      d_act, g1, M, DIM, DIM, st);
+        } else {
 #endif
 
         if (!is_prefix) {
@@ -629,6 +635,8 @@ struct QwenImage21DiT {
             if (!attention_quantized)
                 launch_convrot256_quant_i8_bf16(d_attn_o, d_x_q8, d_x_sc, M, DIM, st);
 #ifdef QWEN_METAL_THROUGHPUT_BENCH
+            if (!is_prefix && throughput::temporal::plan.active())
+                throughput::temporal::capture(throughput::step,i,d_x_q8,d_x_sc);
             if (!is_prefix && throughput::experiment == "delta-replay" && throughput::delta::sample(i))
                 throughput::delta::replay(d_x_q8, d_x_sc, B.d_w_out, B.d_s_out, d_act, g1, M, i);
             else if (!is_prefix && throughput::int8_mode(throughput::experiment))
@@ -640,6 +648,9 @@ struct QwenImage21DiT {
             }
         }
 
+#ifdef QWEN_METAL_THROUGHPUT_BENCH
+        } // Fresh attention
+#endif
 #ifdef QWEN_METAL_MLP_BENCH
         if (!is_prefix) {
             if (i == 0) ++mlp_bench_step;

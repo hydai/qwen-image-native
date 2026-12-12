@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "bench_dit_cache.h"
+#include "bench_dit_temporal.h"
 #include "bench_dit_delta.h"
 #include "bench_dit_tokens.h"
 
@@ -36,7 +37,8 @@ inline void int8_residual(const int8_t* x, const float* xs, const int8_t* w, con
                           uint16_t* dst, const float* gate, int rows, int depth, int block);
 
 inline bool qkv_mode(const std::string& mode) {
-    return tokens::plan.mask || cache::plan.kind != cache::Kind::Off || int8_mode(mode) || register_trial(mode) ||
+    return temporal::plan.active() || tokens::plan.mask ||
+           cache::plan.kind != cache::Kind::Off || int8_mode(mode) || register_trial(mode) ||
            mode == "i8-qkv" || mode == "qkv-sweep" || mode == "qkv-fused" ||
            mode == "sdpa-mass" || mode == "attn-combo";
 }
@@ -54,6 +56,7 @@ inline bool run_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, ui
 inline void select(const std::string& name) {
     if (register_trial(name)) throw std::runtime_error("Use i8-reg-steps to replay register gates");
     cache::plan = cache::parse(name);
+    temporal::plan = temporal::parse(name);
     tokens::plan = tokens::parse(name);
     if (name != "replay" && name != "delta" && name != "delta-replay" && name != "control" && name != "rows" &&
         name != "tiles" && name != "tuned" && name != "gates" && name != "blocks" && name != "packed" && !step_mode(name) &&
@@ -61,7 +64,8 @@ inline void select(const std::string& name) {
         throw std::runtime_error("Expected --dit-experiment replay, control, rows, delta, delta-replay, tiles, tuned, gates, blocks, packed, "
                                  "sdpa-sweep, sdpa-mass, sdpa-head, sdpa-b4, sdpa-b32, qkv-sweep, qkv-fused, attn-combo, attn-steps, "
                                  "i8-sweep, i8-gates, i8-registers, i8-refine, i8-qkv, i8-tuned, i8-steps, i8-reg-steps, cache-probe "
-                                 "cache-{v,x,c,r1,r4,r8,r12}-STEPS or tokens-METHOD-EDGE-STEPS");
+                                 "cache-{v,x,c,r1,r4,r8,r12}-STEPS, temporal-probe, temporal-{low,high}-COUNT-STEPS "
+                                 "or tokens-METHOD-EDGE-STEPS");
     experiment = name;
 }
 
@@ -206,9 +210,9 @@ inline void end_step(bool timing_pass = false) {
     }
     if (qkv_mode(experiment)) {
         const bool sweep = experiment == "qkv-sweep";
-        if (qkv_calls != ((!sweep || step == 1) ? 32 : 0))
+        if (qkv_calls + temporal::reused != ((!sweep || step == 1) ? 32 : 0))
             throw std::runtime_error("Incomplete QKV coverage");
-        if (step == 7 && !timing_pass) printf("[check] qkv_blocks=%d\n",sweep ? 32 : 256);
+        if (step == 7 && !timing_pass && !temporal::plan.active()) printf("[check] qkv_blocks=%d\n",sweep ? 32 : 256);
         qkv_calls = 0;
     }
     if (attention_mode(experiment)) {

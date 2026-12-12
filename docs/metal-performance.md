@@ -29,6 +29,7 @@ All experiments below have M5 Max measurements. A matched M4 run is still open. 
 | [19 · Fused DiT generation](#experiment-19--fused-dit-generation) | Paired gate/up, fused QKV on image and text rows, and an early return in the final prefix block | The trial won three of four Tokyo pairs, averaging 30.77 s against 31.43 s. All reference PNGs matched. Keep `--dit-fused` opt-in because process timing varied widely. |
 | [20 · Register gate/up](#experiment-20--gateup-in-cooperative-tensors) | Pair INT32 gate and up results within a lane before SwiGLU | The 64-row variant saved 0.33% and 1.45% in matched eight-step replays. Fresh processes averaged 0.355 s slower. Keep it in the benchmark. |
 | [21 · Attention concentration](#experiment-21--spatial-attention-mass) | Sample 8×8 spatial query tiles across all heads, blocks and steps | Even with full scores available, retaining 99.99% mean attention mass required 124.48 of 150 image tiles on Tokyo and 124.81 on Kyoto. Keep full attention. |
+| [22 · Temporal attention](#experiment-22--temporal-attention-reuse) | Rank blocks by change in quantized attention output, reuse selected blocks on the next step | Ranking recovered 90 of 96 low-drift selections on each prompt. Reusing 16 blocks at step 5 gave SSIM 0.9846 and 0.9907. Keep fresh attention for reference output. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -1533,4 +1534,111 @@ for scene in tokyo kyoto; do
         --json-out "$out/$scene.json" --out-png "$out/$scene.png" > "$out/$scene.log" 2>&1
 done
 python3 tools/analyze_dit_mass.py "$out/tokyo.log" "$out/kyoto.log" --json-out "$out/mass.json"
+```
+
+## Experiment 22 · Temporal attention reuse
+
+Experiment 21 found limited spatial locality at high retained attention mass. Does a block whose attention output changed little on one step still change little on the next? Experiment 15 reused the velocity or a span of residuals. Here the sampler evaluates the network at all eight sigmas. A hit omits only the image QKV projection, RoPE, dense attention and quantization of that attention output. All 256 image output projections, current gates, residual additions and MLPs still run. This approximation is restricted to `bench_dit_throughput`.
+
+### Decision and storage
+
+Let `Y[s,b]` be the input to the attention output projection in step `s`, block `b`, after the usual ConvRot and row quantization. For scoring, multiply each INT8 code by its FP32 row scale. The relative change is
+
+```text
+drift[s,b] = ||Y[s,b] - Y[s-1,b]||₂ / ||Y[s,b]||₂
+```
+
+For a target at step 5, save all 32 blocks in step 3, compare and replace in step 4, then sort by the step 4 scores. On a hit feed the saved step 4 codes and scales directly to the step 5 output projection. Block indices break ties. There is no lookahead or per-block CPU wait. The GPU computes squared sums per row. After the ordinary step synchronization the CPU reduces the sums and chooses the mask. The 32 sets of codes, scales and reductions occupy 1.061 GiB at 8,664 × 4,096. The cache is released after the last step.
+
+Modes follow `temporal-{low,high}-COUNT-STEPS`. The count can be 4, 8, 16 or 32. Each selected step needs two immediately preceding full steps. For example, `temporal-low-4-47` uses fresh pairs 2–3 and 5–6. The second pair sees the trajectory affected by the first hit. `high` tests the opposite ranking at equal cost.
+
+### Predicting the next step
+
+`temporal-probe` retains full attention throughout. For each of 224 adjacent block comparisons per prompt the GPU measured all 35,487,744 values. The diagnostic independently recomputed one row in double precision on the CPU and checked that the stored codes and scale matched. The larger absolute squared-sum error divided by the current row's squared norm stayed below 1.21e-7. Both Metal API Validation runs reproduced the reference PNGs byte for byte.
+
+The table counts how many of the predicted 16 lowest-drift blocks were actually among the 16 lowest at the indicated step on the unmodified trajectory.
+
+| Prompt | Step 3 | 4 | 5 | 6 | 7 | 8 | Total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Tokyo | 14 | 16 | 15 | 16 | 15 | 14 | 90/96 |
+| Kyoto | 15 | 16 | 15 | 16 | 14 | 14 | 90/96 |
+
+With eight predictions per step each prompt gave 41/48. With four each gave 18/24. The ranking forecasts local change. It cannot bound the final pixel error.
+
+### Live generation
+
+The Tokyo and Kyoto runs used 1824×1216, eight Euler updates, W8A8, BF16 attention, seed 42, 62 and 157 prefix tokens respectively. The control uses `qkv-fused` with the paired gate/up path. The table compares the final PNG against the corresponding full reference using the metrics from experiment 15. All reuse modes changed the PNG.
+
+| Prompt | Mode | Fresh QKV + SDPA | RGB PSNR (dB) | Luma SSIM | RGB MAE | Alpha PSNR (dB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Tokyo | `temporal-low-16-5` | 240 | 33.07 | 0.9846 | 1.719 | 74.48 |
+| Tokyo | `temporal-low-8-5` | 248 | 33.25 | 0.9850 | 1.648 | 74.64 |
+| Tokyo | `temporal-high-8-5` | 248 | 31.71 | 0.9785 | 2.150 | 74.01 |
+| Tokyo | `temporal-high-16-5` | 240 | 29.41 | 0.9665 | 2.896 | 72.80 |
+| Tokyo | `temporal-low-32-5` | 224 | 32.53 | 0.9829 | 1.851 | 74.12 |
+| Tokyo | `temporal-low-4-47` | 248 | 32.84 | 0.9812 | 1.980 | 72.83 |
+| Kyoto | `temporal-low-16-5` | 240 | 37.94 | 0.9907 | 1.043 | 72.59 |
+| Kyoto | `temporal-high-16-5` | 240 | 35.65 | 0.9820 | 1.652 | 69.70 |
+
+At equal counts the low-drift group gave the closer result in each comparison. Tokyo's low 16 at step 5 were blocks 0–5 and 22–31. The high 16 were blocks 6–21. Reusing all 32 gave higher SSIM than reusing just the high 16. Local errors interact as the hidden states propagate. A smaller hit count alone does not ensure better fidelity.
+
+### Process and step timing
+
+A used `qkv-fused` and B used `temporal-low-16-5`. Each ran in a fresh process on the same M5 Max with `--metal-latency-trial` and no validation, profiling or warm-up. The order was AB, four other Tokyo candidates, then BA. Wall time covers launch through PNG write and exit. Step times include Euler. The sum for steps 3–5 includes the capture and reduction kernels. CPU ranking after step 4 is in the DiT total. The two B PNGs were byte-identical to each other.
+
+| Order | A wall (s) | B wall (s) | A DiT (s) | B DiT (s) | A step 5 (s) | B step 5 (s) | A steps 3–5 (s) | B steps 3–5 (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| AB | 53.47 | 45.38 | 41.6481 | 36.1700 | 4.9487 | 2.8810 | 15.4621 | 13.4866 |
+| BA | 37.08 | 37.90 | 31.2311 | 32.3725 | 3.9200 | 3.0212 | 11.8390 | 11.0863 |
+
+B saved 8.09 s in AB and lost 0.82 s in BA. The average wall saving was 3.635 s, of which 2.271 s fell outside the three affected step timers. The direction of the full-process result is unstable.
+
+A separate local replay started from the same Tokyo latent just before step 3. Each pass copied this latent, evaluated steps 3–5 with their Euler updates and discarded the resulting latent. Four pairs ran in AB, BA, BA, AB order. Each B pass allocated a fresh cache, computed its own ranking, reused the selected outputs and released the cache. The timers include allocation, GPU completion, ranking, coverage checks and release. They exclude the initial latent copy and the independent velocity comparison.
+
+| Mean across four passes | A (s) | B (s) | A − B (s) |
+| --- | ---: | ---: | ---: |
+| Step 3 | 4.0029 | 4.1058 | −0.1029 |
+| Step 4 | 4.0760 | 4.0693 | 0.0068 |
+| Step 5 | 3.9824 | 2.9252 | 1.0572 |
+| Steps 3–5 | 12.0614 | 11.1003 | 0.9611 |
+
+The three-step interval saved 0.5925, 1.3172, 1.0397 and 0.8952 s across the four pairs, or 7.97% on average. Each step's 554,496 FP32 velocities repeated exactly within a variant. Steps 3 and 4 matched across variants. Step 5 had a relative velocity error of 0.061085. The ordinary eight-step control continued from the unmodified latent and reproduced Tokyo. The replay measures a local saving at a fidelity cost. Keep the approximation out of the regular CLI.
+
+### Reproduction
+
+Use a checkout with the two prepared fixtures. Python requires NumPy and Pillow. The analyzer reconstructs the masks from earlier scores, checks coverage and confirms the digest of each probe and control. Exclude validation and diagnostic runs from timing.
+
+```bash
+set -e
+make -j4 build/bench_dit_throughput
+out=$(mktemp -d build/dit-temporal.XXXXXX)
+run_temporal() {
+    local tag=$1 mode=$2 input=build/tokyo-1824
+    if [[ "$tag" == k-* ]]; then input=build/kyoto-fox-wagasa-semi-realistic; fi
+    local cmd=(./build/bench_dit_throughput --mode generate --ref-dir "$input"
+               --width 1824 --height 1216 --steps 8 --metal-latency-trial
+               --dit-experiment "$mode" --json-out "$out/$tag.json" --out-png "$out/$tag.png")
+    if [[ "$tag" == *probe || "$tag" == *debug* ]]; then
+        MTL_DEBUG_LAYER=1 "${cmd[@]}" > "$out/$tag.log" 2>&1
+    else
+        /usr/bin/time -p "${cmd[@]}" > "$out/$tag.log" 2>&1
+    fi
+}
+run_temporal t-probe temporal-probe
+run_temporal k-probe temporal-probe
+run_temporal t-ab-a qkv-fused
+run_temporal t-ab-b temporal-low-16-5
+run_temporal t-low8 temporal-low-8-5
+run_temporal t-high8 temporal-high-8-5
+run_temporal t-high16 temporal-high-16-5
+run_temporal t-all temporal-low-32-5
+run_temporal t-ba-b temporal-low-16-5
+run_temporal t-ba-a qkv-fused
+run_temporal k-debug-low16 temporal-low-16-5
+run_temporal k-debug-high16 temporal-high-16-5
+run_temporal t-debug-two temporal-low-4-47
+for scene in t k; do
+    python3 tools/analyze_dit_cache.py "$out/$scene-probe.png" "$out"/"$scene"-*.log \
+        --json-out "$out/$scene.json"
+done
 ```

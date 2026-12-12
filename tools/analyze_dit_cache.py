@@ -83,6 +83,64 @@ def check_tokens(text, mode):
     return dict(qkv_rows=qkv, mlp_rows=mlp)
 
 
+def check_temporal(text, mode):
+    """Rebuild each next-step mask solely from the earlier logged scores."""
+    probe = mode == "temporal-probe"
+    match = re.fullmatch(r"temporal-(low|high)-(4|8|16|32)-([3-8]+)", mode)
+    if not match and not probe:
+        raise ValueError("Invalid temporal mode")
+    targets = [] if probe else list(map(int, match[3]))
+    if any(b-a < 3 for a, b in zip(targets, targets[1:])):
+        raise ValueError("Each target needs two fresh preceding steps")
+    count = 0 if probe else int(match[2])
+    scoring = range(2, 9) if probe else [t-1 for t in targets]
+    samples = [(s, b) for s in scoring for b in range(32)]
+    scores = entries(text, "drift")
+    checks = entries(text, "drift-check")
+    for data, expected in ((scores, samples), (checks, samples if probe else [])):
+        if [(int(r["step"]), int(r["block"])) for r in data] != expected:
+            raise ValueError("Missing or misordered attention drift measurements")
+    for r, (s, b) in zip(checks, samples):
+        if (int(r["row"]) != ((s-1)*977 + b*271) % 8664 or
+                not 0 <= float(r["error"]) < 1e-5):
+            raise ValueError("Invalid CPU drift comparison")
+    drift = {s: [] for s in scoring}
+    for r in scores:
+        val = float(r["rel"])
+        if not 0 <= val < math.inf:
+            raise ValueError("Invalid attention drift")
+        drift[int(r["step"])].append(val)
+
+    steps = entries(text, "temporal")
+    if [int(r["step"]) for r in steps] != list(range(1, 9)):
+        raise ValueError("Missing temporal step")
+    selected = {}
+    for s, r in enumerate(steps, 1):
+        mask = 0
+        if s in targets:
+            order = sorted(range(32), key=drift[s-1].__getitem__, reverse=match[1] == "high")
+            selected[s] = order[:count]
+            mask = sum(1 << b for b in selected[s])
+        save = probe or s+1 in targets or s+2 in targets
+        if (r["mask"] != f"{mask:08x}" or int(r["reused"]) != (count if mask else 0) or
+                int(r["saved"]) != (32 if save else 0)):
+            raise ValueError(f"Incorrect temporal cache coverage at step {s}")
+    hits = count * len(targets)
+    summary = f"[check] euler=8 qkv_sdpa={256-hits} reused={hits} output_mlp=256"
+    if ([line for line in text.splitlines() if line.startswith("[check] euler=")] != [summary] or
+            entries(text, "cache") or entries(text, "tokens") or "[check] qkv_blocks=" in text or
+            text.count("[check] paired_image=256 paired_prefix=32 paired_weights=32 ") != 1):
+        raise ValueError("Incomplete temporal generation")
+    # On the unmodified trajectory, check whether the previous step's ranking
+    # predicts the next step. These scores never enter the sampler.
+    overlap = {}
+    if probe:
+        rank = {s: sorted(range(32), key=vals.__getitem__) for s, vals in drift.items()}
+        for k in (4, 8, 16):
+            overlap[k] = [len(set(rank[s-1][:k]) & set(rank[s][:k])) for s in range(3, 9)]
+    return dict(qkv_sdpa=256-hits, selected=selected, drift=drift, overlap=overlap)
+
+
 def check_steps(text, mode):
     rows = entries(text, "cache")
     if mode == "qkv-fused" or mode.startswith("tokens-"):
@@ -156,20 +214,29 @@ def verify(path, reference, ref):
                "Saved native PNG", f"S_keep={REFERENCES[reference]})", f"[throughput] experiment={mode} ")
     if any(data[k] != v for k, v in config.items()) or any(m not in text for m in markers):
         raise ValueError(f"Unexpected fixture, flags or coverage in {path}")
-    blocks = check_steps(text, mode)
-    coverage = check_tokens(text, mode) if mode.startswith("tokens-") else {}
+    if mode.startswith("temporal-"):
+        blocks, coverage = 256, check_temporal(text, mode)
+        times = data["dit_step_ms"]
+        if (len(times) != 8 or not all(0 < t < math.inf for t in times) or
+                not sum(times)/1000 <= data["dit_total_s"] + .001 < math.inf):
+            raise ValueError("Invalid temporal step timings")
+    else:
+        if any(entries(text, tag) for tag in ("temporal", "drift", "drift-check")):
+            raise ValueError("Unexpected temporal measurements in another experiment")
+        blocks = check_steps(text, mode)
+        coverage = check_tokens(text, mode) if mode.startswith("tokens-") else {}
     matches = re.findall(r"^real\s+([0-9.]+)$", text, re.M)
     if len(matches) > 1:
         raise ValueError("Expected at most one process time")
     wall = float(matches[0]) if matches else None
     if wall is not None and (not data["e2e_compute_s"] <= wall < math.inf or "Validation Enabled" in text):
         raise ValueError(f"Invalid or instrumented process time in {path}")
-    if mode == "cache-probe":
+    if mode in ("cache-probe", "temporal-probe"):
         wall = None
     png = path.with_suffix(".png")
     sha = digest(png)
     identity = mode.startswith("tokens-") and "-id-" in mode
-    if (mode in ("cache-probe", "qkv-fused") or identity) and sha != reference:
+    if (mode in ("cache-probe", "temporal-probe", "qkv-fused") or identity) and sha != reference:
         raise ValueError(f"Drift in control {path}")
     got = rgba(png)
     psnr, ssim, mae, _ = metrics(ref[:, :, :3], got[:, :, :3])
@@ -201,6 +268,10 @@ def main():
         wall = "-" if r["wall"] is None else f"{r['wall']:.2f}"
         print(f"{name}\t{mode}\t{r['blocks']}\t{wall}\t{r['dit']:.4f}\t{r['psnr']:.2f}\t"
               f"{r['ssim']:.4f}\t{r['mae']:.3f}\t{r['alpha_psnr']:.2f}\t{r['exact']}")
+        if mode == "temporal-probe":
+            print("  Next-step overlap for steps 3–8", r["overlap"])
+        elif "selected" in r:
+            print("  QKV + SDPA calls", r["qkv_sdpa"], "reused blocks by step", r["selected"])
         results.append(r)
     if args.json_out:
         args.json_out.write_text(json.dumps(results, indent=2, allow_nan=False)+"\n")
