@@ -1,4 +1,4 @@
-"""Verify cache coverage and compare completed PNGs to a known eight-step control."""
+"""Verify cache or token coverage and compare completed PNGs to a known eight-step control."""
 import argparse
 import hashlib
 import json
@@ -33,10 +33,42 @@ def entries(text, tag):
             for line in text.splitlines() if line.startswith(f"[{tag}] ")]
 
 
+def check_tokens(text, mode):
+    match = re.fullmatch(r"tokens-(id|grid|near|pair|quad|mlp|mlpnear)-(0|1|4|8|12)-([1-8]+)", mode)
+    if not match or list(match[3]) != sorted(set(match[3])):
+        raise ValueError(f"Invalid token schedule {mode}")
+    kind, edge, steps = match[1], int(match[2]), set(map(int, match[3]))
+    mlp_only = kind.startswith("mlp")
+    groups = dict(id=4, grid=2, near=3, pair=2, quad=1, mlp=2, mlpnear=3)[kind]
+    cells, full = 57*38, 114*76
+    rows = entries(text, "tokens")
+    if [int(r["step"]) for r in rows] != list(range(1, 9)):
+        raise ValueError("Expected exactly eight ordered token steps")
+    qkv = mlp = 0
+    for s, row in enumerate(rows, 1):
+        span = 32-2*edge if s in steps else 0
+        compact = groups*cells if span else full
+        packs = span if mlp_only else int(bool(span))
+        v_limit = (4-groups)*cells if span and kind in ("near", "pair", "mlp", "mlpnear") else 0
+        gate = 32*full-span*(full-compact)
+        attn = 32*full if mlp_only else gate
+        expected = dict(span=span, rows=compact, packs=packs, qkv=attn, mlp=gate)
+        if (any(int(row[k]) != v for k, v in expected.items()) or
+                not 0 <= int(row["vertical"]) <= v_limit or
+                (groups == 2 and int(row["vertical"]) % 2) or not 0 < float(row["ms"]) < math.inf):
+            raise ValueError(f"Invalid token counts or timing at step {s}")
+        qkv += attn
+        mlp += gate
+    summary = f"[check] euler=8 image_blocks=256 qkv_rows={qkv} mlp_rows={mlp}"
+    if text.splitlines().count(summary) != 1:
+        raise ValueError("Inconsistent projection row totals")
+    return dict(qkv_rows=qkv, mlp_rows=mlp)
+
+
 def check_steps(text, mode):
     rows = entries(text, "cache")
-    if mode == "qkv-fused":
-        if (rows or "[check] qkv_blocks=256\n" not in text or
+    if mode == "qkv-fused" or mode.startswith("tokens-"):
+        if (rows or (mode == "qkv-fused" and entries(text, "tokens")) or "[check] qkv_blocks=256\n" not in text or
                 "[check] paired_image=256 paired_prefix=32 paired_weights=32 " not in text):
             raise ValueError("Incomplete fused control")
         return 256
@@ -105,6 +137,7 @@ def verify(path, reference, ref):
     if any(data[k] != v for k, v in config.items()) or any(m not in text for m in markers):
         raise ValueError(f"Unexpected fixture, flags or coverage in {path}")
     blocks = check_steps(text, mode)
+    coverage = check_tokens(text, mode) if mode.startswith("tokens-") else {}
     matches = re.findall(r"^real\s+([0-9.]+)$", text, re.M)
     if len(matches) > 1:
         raise ValueError("Expected at most one process time")
@@ -115,7 +148,7 @@ def verify(path, reference, ref):
         wall = None
     png = path.with_suffix(".png")
     sha = digest(png)
-    if mode in ("cache-probe", "qkv-fused") and sha != reference:
+    if (mode in ("cache-probe", "qkv-fused") or mode.startswith("tokens-id-")) and sha != reference:
         raise ValueError(f"Drift in control {path}")
     got = rgba(png)
     psnr, ssim, mae, _ = metrics(ref[:, :, :3], got[:, :, :3])
@@ -124,7 +157,7 @@ def verify(path, reference, ref):
         raise ValueError("Nonfinite image comparison")
     return dict(name=path.stem, mode=mode, blocks=blocks, wall=wall, dit=data["dit_total_s"],
                 setup=data["setup_s"], vae=data["vae_run_ms"]/1000, psnr=psnr, ssim=ssim,
-                mae=mae, alpha_psnr=alpha, exact=sha == reference, sha256=sha)
+                mae=mae, alpha_psnr=alpha, exact=sha == reference, sha256=sha, **coverage)
 
 
 def main():

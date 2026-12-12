@@ -109,8 +109,10 @@ inline bool run_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, ui
 inline void run_qkv(const QwenDiTBlock& b, const int8_t* x, const float* xs,
                     const float* cs, const float* sn, uint16_t* q, uint16_t* k, uint16_t* v,
                     int rows, int keys, int block) {
-    if (block != cache::plan.index(step,qkv_calls++) || rows != 8664 || keys < rows)
+    if (block != cache::plan.index(step,qkv_calls++) ||
+        rows != tokens::plan.rows(step,block,false) || keys < rows)
         throw std::runtime_error("Unexpected QKV layout or block");
+    if (tokens::plan.mask) tokens::attention_rows += rows;
     struct Variant {
         const char* label;
         Kernel separate;

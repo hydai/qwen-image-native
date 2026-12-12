@@ -10,6 +10,7 @@
 
 #include "bench_dit_cache.h"
 #include "bench_dit_delta.h"
+#include "bench_dit_tokens.h"
 
 struct QwenDiTBlock;
 
@@ -30,7 +31,7 @@ inline void int8_residual(const int8_t* x, const float* xs, const int8_t* w, con
                           uint16_t* dst, const float* gate, int rows, int depth, int block);
 
 inline bool qkv_mode(const std::string& mode) {
-    return cache::plan.kind != cache::Kind::Off || int8_mode(mode) || mode == "i8-qkv" ||
+    return tokens::plan.mask || cache::plan.kind != cache::Kind::Off || int8_mode(mode) || mode == "i8-qkv" ||
            mode == "qkv-sweep" || mode == "qkv-fused" || mode == "attn-combo";
 }
 inline bool uses_packed() {
@@ -46,13 +47,14 @@ inline bool run_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, ui
 
 inline void select(const std::string& name) {
     cache::plan = cache::parse(name);
+    tokens::plan = tokens::parse(name);
     if (name != "replay" && name != "delta" && name != "delta-replay" && name != "control" && name != "rows" &&
         name != "tiles" && name != "tuned" && name != "gates" && name != "blocks" && name != "packed" && !step_mode(name) &&
         !attention_mode(name) && !qkv_mode(name))
         throw std::runtime_error("Expected --dit-experiment replay, control, rows, delta, delta-replay, tiles, tuned, gates, blocks, packed, "
                                  "sdpa-sweep, sdpa-head, sdpa-b4, sdpa-b32, qkv-sweep, qkv-fused, attn-combo, attn-steps, "
                                  "i8-sweep, i8-gates, i8-refine, i8-qkv, i8-tuned, i8-steps, cache-probe "
-                                 "or cache-{v,x,c,r1,r4,r8,r12}-STEPS");
+                                 "cache-{v,x,c,r1,r4,r8,r12}-STEPS or tokens-METHOD-EDGE-STEPS");
     experiment = name;
 }
 

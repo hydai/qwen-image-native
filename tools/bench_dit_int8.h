@@ -132,6 +132,10 @@ inline void packed_gate(const int8_t* x, const float* xs, const int8_t* w, const
     if (prefix) ++packed_prefix;
     else {
         int block = replaced++;
+        if (tokens::plan.mask) {
+            if (m != tokens::plan.rows(step,block,true)) throw std::runtime_error("Wrong MLP token count");
+            tokens::gate_rows += m;
+        }
         if (int8_mode(experiment) && int8_gate(x,xs,w,ws,dst,m,block)) return;
     }
     metal::dispatch("gate_paired_grouped", MTLSizeMake(12288/64, (m+63)/64, 1),

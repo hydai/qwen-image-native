@@ -664,6 +664,8 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
                 throughput::end_step();
                 if (throughput::cache::plan.kind != throughput::cache::Kind::Off)
                     throughput::cache::state.finish(s,sigma,sigma_next-sigma,d_v,lat_elems,ms);
+                if (throughput::tokens::plan.mask)
+                    throughput::tokens::finish(s,d_v,lat_elems,ms);
 #endif
                 dit_step_ms.push_back(ms);
                 if (s == 0) dit_step0_ms = ms;

@@ -23,6 +23,7 @@ All experiments below have M5 Max measurements. A matched M4 run is still open. 
 | [13 · INT8 projection stores](#experiment-13--int8-projection-stores) | Cooperative register output, tile order, SIMD groups and adjacent output channels | Processing four channels per thread saved 10.51–11.00% in attention output and 5.63–6.47% in MLP down in matched tests. Keep the fused QKV kernel from experiment 12. |
 | [14 · Exact INT8 deltas](#experiment-14--exact-int8-deltas) | Temporal and spatial matches, per-row differences and grouped reductions | No unchanged 64×128 tile in either input. Reordering skipped at most 3.09% of a sampled projection. Keep ordinary W8A8 multiplication. |
 | [15 · Cross-step DiT cache](#experiment-15--cross-step-dit-cache) | Hold, velocity extrapolation, corrected updates and middle-block residuals | Reusing six steps reached 9.98 s on Tokyo with SSIM 0.5784. Correcting a single step retained far more detail. Keep eight complete evaluations for reference output. |
+| [16 · Spatial DiT token merging](#experiment-16--spatial-dit-token-merging) | Fixed and adaptive 2×2 merges across full blocks or MLP alone | One MLP-only step kept SSIM at 0.9925 on Tokyo and 0.9917 on Kyoto, removing 1.62% of projection work. Four-way merging in all blocks reduced Tokyo SSIM to 0.3379. Keep full rows. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -1084,4 +1085,112 @@ for mode in qkv-fused cache-probe cache-v-4 cache-x-4 cache-r4-4 cache-r12-4 cac
         --json-out "$out/$mode.json" > "$out/$mode.log" 2>&1
 done
 python3 tools/analyze_dit_cache.py "$out/qkv-fused.png" "$out"/*.log --json-out "$out/results.json"
+```
+
+## Experiment 16 · spatial DiT token merging
+
+Experiment 15 reduced network evaluations. Here each run keeps all eight evaluations and 256 image blocks but varies the number of image rows within each block. The M5 Max control is `qkv-fused` with packed gate/up, 1824×1216 W8A8, BF16 attention, wide down, native VAE mid attention, all five MPS upsamplers, the latency trial and no warm-up. The normal generator has no token merging path.
+
+### Spatial grouping and restoration
+
+`tokens-METHOD-EDGE-STEPS` selects a contiguous span with `EDGE` full blocks at each end (0, 1, 4, 8 or 12). Step digits increase from 1 to 8. For example, `tokens-pair-4-456` changes the middle 24 blocks at steps 4, 5 and 6. All methods keep the text prefix intact. The 114×76 image grid contains 2,166 disjoint 2×2 cells.
+
+| Method | Rows per affected projection | Grouping within a cell |
+| --- | ---: | --- |
+| `id` | 8,664 | Copy in raster order, including rotation tables, and restore full rows. |
+| `grid` | 4,332 | Two horizontal pairs. |
+| `pair` | 4,332 | Select horizontal or vertical pairs by the sum of the two cosine similarities. |
+| `near` | 6,498 | Merge the most similar horizontal or vertical pair and keep both remaining rows. |
+| `quad` | 2,166 | Average the four rows. |
+| `mlp`, `mlpnear` | 4,332 or 6,498 | Repeat `pair` or `near` for each MLP after full attention. |
+
+The pack kernel averages the BF16 features in FP32 and stores BF16 representatives. Similarity uses all 4,096 input channels. For attention, the code averages rotary phases on the unit circle. It uses one key per representative, so the attention weights can shift relative to text and to unmerged positions. After the selected span, each original row receives the change in its representative. Singletons copy the output exactly. The MLP-only paths repeat grouping and restoration for each affected block, avoiding changes to attention length at the cost of additional memory traffic.
+
+A separate synthetic test covers all four best-edge choices, checks the expected owner of each position, checks per-channel means and rotary phases, and verifies reconstruction after adding a known residual. The generation path verifies all 32 QKV and gate/up row counts per step, the final grouping in each selected step, finite output velocities and paired prefix coverage. The analyzer reconstructs expected totals from the schedule and checks repeated PNG hashes.
+
+We count image projection products in units of 4096² multiply-accumulates. Each attention row contributes four units (QKV and output), each MLP row nine (gate/up and down). The reduction is `1 - (4*qkv_rows + 9*mlp_rows)/(13*256*8664)`. This excludes attention scores, normalization, packing, restoration, text and VAE. The time saved must be measured separately.
+
+### Single-step quality
+
+Both identity passes through the middle 24 blocks at all eight steps reproduced the respective Tokyo and Kyoto PNG byte for byte. Here are the final Tokyo PNGs after changing just step 5. PSNR and MAE use RGB, SSIM uses non-overlapping 8×8 luma blocks.
+
+| Method, edge 4 | Projection reduction | PSNR (dB) | SSIM | MAE |
+| --- | ---: | ---: | ---: | ---: |
+| `grid` | 4.69% | 30.57 | 0.9734 | 2.450 |
+| `pair` | 4.69% | 32.64 | 0.9813 | 2.001 |
+| `near` | 2.34% | 33.09 | 0.9861 | 1.672 |
+| `quad` | 7.03% | 29.84 | 0.9678 | 2.895 |
+| `mlp` | 3.25% | 31.04 | 0.9780 | 2.172 |
+| `mlpnear` | 1.62% | 36.23 | 0.9925 | 1.170 |
+
+Adaptive orientation improved similarity at the same projection count as horizontal pairs. Keeping full attention helped when merging just one pair per cell. When merging two pairs per cell, repeating the grouping before each MLP reduced similarity compared with the shared span.
+
+### Extending the schedule
+
+The single-step MLP-only winner on Tokyo also gave 40.33 dB, 0.9917 SSIM and 0.866 MAE on Kyoto. Extending it to three steps reduced similarity on both fixtures. The table includes the same test with shared representatives across attention and MLP.
+
+| Mode | Projection reduction | Tokyo PSNR | Tokyo SSIM | Kyoto PSNR | Kyoto SSIM |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `tokens-mlpnear-4-5` | 1.62% | 36.23 | 0.9925 | 40.33 | 0.9917 |
+| `tokens-mlpnear-4-456` | 4.87% | 29.54 | 0.9680 | 31.27 | 0.9593 |
+| `tokens-near-4-456` | 7.03% | 25.74 | 0.9376 | 27.95 | 0.9406 |
+| `tokens-pair-4-456` | 14.06% | 26.58 | 0.9352 | — | — |
+
+### Matched process timings
+
+All process times use `/usr/bin/time -p` from a fresh launch through setup, computation, PNG output and exit. The first Tokyo sweep opened and closed with `qkv-fused` controls of 49.09 s and 38.61 s. Their setup times alone were 3.84 s and 1.01 s. We therefore repeated the most faithful Tokyo candidate with a fresh pair in each order. A is `qkv-fused`. B is `tokens-mlpnear-4-5`. All runs used the same executable. The controls reproduced the reference and the B runs reproduced the initial B image.
+
+| Order | A wall (s) | B wall (s) | A DiT (s) | B DiT (s) | A setup (s) | B setup (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| AB | 43.53 | 38.13 | 36.6039 | 30.9302 | 2.1496 | 2.9812 |
+| BA | 38.34 | 39.77 | 31.7635 | 34.1667 | 1.9140 | 0.9671 |
+| Mean | 40.94 | 38.95 | 34.1837 | 32.5485 | 2.0318 | 1.9741 |
+
+B finished 5.40 s earlier in AB and 1.43 s later in BA. In the first B run the affected step took 3.5655 s against 3.7375 s for the mean of its two neighbors. In the second it took 4.4849 s against 4.0493 s. These neighboring steps only provide a local measure of timing variation. With just 1.62% fewer projection products and a different relative result in each B run, these process timings cannot establish a repeatable speedup.
+
+### Stress tests
+
+The two 56.25% schedules each use 970,368 QKV and 970,368 MLP rows across eight steps. Keeping steps 1 and 8 at full length retained more structure on Tokyo than keeping the first and last four blocks at full length in every step. Both lost substantial detail. Each process time is a single observation unless two are shown.
+
+| Mode | Projection reduction | Wall (s) | DiT (s) | RGB PSNR | SSIM |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `tokens-quad-4-12345678` | 56.25% | 17.67 | 12.5744 | 15.25 | 0.5811 |
+| `tokens-quad-0-234567` | 56.25% | 16.46 | 11.4800 | 15.90 | 0.6374 |
+| `tokens-quad-0-1234567` | 65.63% | 14.55 | 8.6635 | 14.85 | 0.6157 |
+| `tokens-quad-0-2345678` | 65.63% | 15.53 | 9.4772 | 14.92 | 0.3436 |
+| `tokens-quad-0-12345678` | 75.00% | 10.77 / 10.91 | 5.1156 / 5.8905 | 14.18 | 0.3379 |
+
+At a fixed 65.625% reduction, preserving the last step gave much higher luma SSIM than preserving the first, even though RGB PSNR was slightly lower. The last step also improved alpha PSNR from 44.67 dB to 69.48 dB. When all steps were compressed the PNG was covered in colored speckles, obscuring the face and umbrella. Both runs of this extreme schedule produced identical output. Neither run met 10 s. None of the reduced-row schedules reproduced the reference. These results cover two inputs only. Keep the full grid for normal generation.
+
+### Reproduction
+
+Build from a checkout with the prepared fixtures and checkpoints. Run the tests with Metal validation and leave it disabled for timings. Keep each PNG, JSON and log together. Use Python with NumPy and Pillow for analysis.
+
+```bash
+set -e
+make -j4 build/bench_dit_throughput build/metal_test_dit_tokens
+MTL_DEBUG_LAYER=1 ./build/metal_test_dit_tokens
+out=$(mktemp -d build/dit-tokens.XXXXXX)
+bin=./build/bench_dit_throughput
+args=(--mode generate --width 1824 --height 1216 --steps 8 --metal-latency-trial)
+run_one() {
+    /usr/bin/time -p "$bin" "${args[@]}" --ref-dir "$fixture" --dit-experiment "$2" \
+        --out-png "$out/$1.png" --json-out "$out/$1.json" > "$out/$1.log" 2>&1
+}
+fixture=build/tokyo-1824
+for mode in qkv-fused tokens-id-4-12345678 tokens-{grid,pair,near,quad,mlp,mlpnear}-4-5 \
+            tokens-{mlpnear,near,pair}-4-456 tokens-quad-4-12345678 \
+            tokens-quad-0-{234567,1234567,2345678,12345678}; do
+    run_one "t-$mode" "$mode"
+done
+run_one t-ab-a qkv-fused
+run_one t-ab-b tokens-mlpnear-4-5
+run_one t-ba-b tokens-mlpnear-4-5
+run_one t-ba-a qkv-fused
+python3 tools/analyze_dit_cache.py "$out/t-qkv-fused.png" "$out"/t-*.log --json-out "$out/tokyo.json"
+fixture=build/kyoto-fox-wagasa-semi-realistic
+for mode in qkv-fused tokens-id-4-12345678 tokens-mlpnear-4-5 tokens-{mlpnear,near}-4-456; do
+    run_one "k-$mode" "$mode"
+done
+python3 tools/analyze_dit_cache.py "$out/k-qkv-fused.png" "$out"/k-*.log --json-out "$out/kyoto.json"
 ```

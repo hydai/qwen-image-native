@@ -528,13 +528,26 @@ struct QwenImage21DiT {
         bool is_prefix, hipStream_t st
     ) {
         const auto& B = blocks[i];
+#ifdef QWEN_METAL_THROUGHPUT_BENCH
+        // Only the token benchmark changes the image row count inside a step.
+        const int Sk = is_prefix ? S_prefix : S_prefix + M;
+#else
         const int Sk = is_prefix ? S_prefix : (S_prefix + M_img);
+#endif
         const int kv_stride = Sk;
         const int kv_off = is_prefix ? 0 : S_prefix;
         uint16_t* k_dst = is_prefix ? (d_pfx_k_cache + (size_t)i * S_prefix * DIM) : d_k_full;
         uint16_t* v_dst = is_prefix ? (d_pfx_v_cache + (size_t)i * S_prefix * DIM) : d_v_full;
         const float* rcos = is_prefix ? d_rope_cos_pfx : d_rope_cos_img;
         const float* rsin = is_prefix ? d_rope_sin_pfx : d_rope_sin_img;
+#ifdef QWEN_METAL_THROUGHPUT_BENCH
+        namespace tok = throughput::tokens;
+        const bool reduced = !is_prefix && tok::plan.active(throughput::step,i);
+        if (reduced && !tok::plan.mlp) {
+            rcos = tok::buf->cosine.data;
+            rsin = tok::buf->sine.data;
+        }
+#endif
 
         if (!is_prefix) {
             launch_copy_prefix_kv_headmajor(
@@ -620,6 +633,14 @@ struct QwenImage21DiT {
             }
         }
 #endif
+#ifdef QWEN_METAL_THROUGHPUT_BENCH
+        uint16_t* full_act = d_act;
+        if (reduced && tok::plan.mlp) {
+            tok::compress(d_act,rcos,rsin);
+            d_act = tok::buf->compact.data;
+            M = tok::buf->n;
+        }
+#endif
         // 2a. MLP GateUp + SwiGLU
         if (B.use_i4_gu) {
             const auto& P = B.i4_gu;
@@ -674,6 +695,9 @@ struct QwenImage21DiT {
                 launch_gemm_i8_gate_resid(d_x_q8, d_x_sc, B.d_w_mlp_out, B.d_s_mlp_out, d_act, g2, M, DIM, INTER, st);
             }
         }
+#ifdef QWEN_METAL_THROUGHPUT_BENCH
+        if (reduced && tok::plan.mlp) tok::restore(full_act);
+#endif
     }
 
     // Run prefix text tokens through txt_in + all 32 blocks (t=0, causal) and fill Prefix KV Cache!
@@ -715,6 +739,13 @@ struct QwenImage21DiT {
         for (int i = 0; i < NUM_BLOCKS; ++i) {
 #ifdef QWEN_METAL_THROUGHPUT_BENCH
             if (throughput::cache::state.boundary(throughput::step,i,d_x)) continue;
+            namespace tok = throughput::tokens;
+            if (!tok::plan.mlp && tok::plan.active(throughput::step,i)) {
+                if (i == tok::plan.edge) tok::compress(d_x,d_rope_cos_img,d_rope_sin_img);
+                run_block(i,tok::buf->compact.data,tok::buf->n,s1,g1,s2,g2,false,st);
+                if (i == NUM_BLOCKS-1-tok::plan.edge) tok::restore(d_x);
+                continue;
+            }
 #endif
 #ifdef QWEN_METAL_ANE_BENCH
             if (i == 0) {
