@@ -5,6 +5,10 @@
 #include "qwen_te.hip"
 #include "qwen_dit.hip"
 #include "qwen_vae.hip"
+#ifdef QWEN_METAL_THROUGHPUT_BENCH
+#include "bench_dit_reuse.h"
+#include "bench_dit_throughput.h"
+#endif
 
 #include <chrono>
 #include <cstdio>
@@ -160,6 +164,12 @@ int RunOptions::run(int argc, char** argv) {
 #endif
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
+#ifdef QWEN_METAL_THROUGHPUT_BENCH
+        if (a == "--dit-experiment") {
+            throughput::select(++i < argc ? argv[i] : "");
+            continue;
+        }
+#endif
 #ifdef QWEN_METAL_ANE_BENCH
         if (a == "--ane-experiment") {
             std::string value = ++i < argc ? argv[i] : "";
@@ -355,6 +365,13 @@ int RunOptions::run(int argc, char** argv) {
 #endif
     Models models;
 #ifdef QWEN_METAL
+#ifdef QWEN_METAL_THROUGHPUT_BENCH
+    if (!metal_latency_trial() || !metal_uses_wide_down() || !metal_has_bf16_graph() ||
+        warmup || profile_vae || dit_profile != MetalDiTProfile::Off || !next_images.empty() ||
+        width != 1824 || height != 1216 || mps_up_mask != 31 || mid_attention != MetalVAEAttention::Native)
+        throw std::runtime_error("Throughput replay requires one 1824x1216 --metal-latency-trial "
+                                 "generation without warmup or profiling.");
+#endif
     if (unload && next_images.empty()) {
         fprintf(stderr, "--unload-between-images requires --next-image.\n");
         return 1;
@@ -438,6 +455,11 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
         fprintf(stderr, "Attention replay samples the second denoising step. Use at least two steps.\n");
         return 1;
     }
+#endif
+#ifdef QWEN_METAL_THROUGHPUT_BENCH
+    if (steps != 8) throw std::runtime_error("The throughput benchmark requires eight steps.");
+    printf("[throughput] experiment=%s (timers for replay, tiles and rows include instrumentation)\n",
+           throughput::experiment.c_str());
 #endif
     printf("[NATIVE] Loaded tok_ids=%zu sigmas=%zu (steps=%d) noise=%zu\n", tok_ids.size(), sigmas.size(), steps, noise_h.size());
 
@@ -610,11 +632,21 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
                 bool profile_step = dit_profile != MetalDiTProfile::Off && s == std::min(1, run_steps - 1);
                 if (profile_step) metal_begin_dit_profile(dit_profile);
 #endif
+#ifdef QWEN_METAL_THROUGHPUT_BENCH
+                // Replay uses scratch buffers only. The ordinary step below overwrites
+                // them, leaving the sampler and output PNG available for comparison.
+                throughput::step = s;
+                if (s == 1 && (throughput::experiment == "replay" || throughput::experiment == "tiles"))
+                    throughput::replay(dit, d_lat, sigma);
+#endif
                 dit.forward_step(d_lat, sigma, d_te_out, d_v, st);
                 launch_euler_step(d_lat, d_v, sigma_next - sigma, (int)lat_elems, st);
                 float ms = timer.stop_ms(st);
 #ifdef QWEN_METAL
                 if (profile_step) metal_end_dit_profile();
+#endif
+#ifdef QWEN_METAL_THROUGHPUT_BENCH
+                throughput::end_step();
 #endif
                 dit_step_ms.push_back(ms);
                 if (s == 0) dit_step0_ms = ms;
@@ -726,6 +758,9 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
 #ifdef QWEN_METAL
                         "  \"backend\": \"metal\",\n"
                         "  \"warmup\": %s,\n"
+#ifdef QWEN_METAL_THROUGHPUT_BENCH
+                        "  \"dit_experiment\": \"%s\",\n"
+#endif
 #ifdef QWEN_METAL_ATTENTION_BENCH
                         "  \"attention_experiment\": \"%s\",\n"
 #endif
@@ -751,6 +786,9 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
                     (te_ms + dit_total_ms + vae_ms) / 1000.0f,
 #ifdef QWEN_METAL
                     warmup ? "true" : "false",
+#ifdef QWEN_METAL_THROUGHPUT_BENCH
+                    throughput::experiment.c_str(),
+#endif
 #ifdef QWEN_METAL_ATTENTION_BENCH
                     attention_experiment_name(),
 #endif

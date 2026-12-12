@@ -15,6 +15,9 @@ All experiments below have M5 Max measurements. A matched M4 run is still open. 
 | [5 · Startup and repeated generation](#experiment-5--startup-and-repeat-generation) | Source vs. precompiled Metal library, fresh process, stage unloading, resident models and graphs | Precompilation won two of four process-time pairs. Residency avoided model setup, held about 24.8 GiB of Metal allocations and overlapped fresh-process timings. Keep residency opt-in. |
 | [6 · ANE projections](#experiment-6--ane-projections-with-gpu-attention) | Individual and combined W8A8 projections, plus [g128 W4A4 down with packed, expanded and split weights](#w4a4-down-projection-on-ane) | All four W8A8 projections on ANE took 263–275 ms per block versus 68–78 ms on GPU. The split g128 model ran on ANE and took 381.64 ms per block versus 196.79 ms on GPU. Keep the all-GPU block. |
 | [7 · Single-image latency](#experiment-7--single-image-latency) | Parallel uploads and modulation, SIMD H256 quantization and tiled native VAE operations | The trial saved 4.34 s per image on average across four pairs with identical Tokyo PNGs. Keep it opt-in pending wider validation. |
+| [8 · DiT throughput](#experiment-8--dit-throughput) | Repeated tiles, live INT8 products, real projections, BF16 SDPA and full blocks | Four live raw products alone took 32.67–34.91 ms per block. The 10 s target allows at most 25.32 ms per block at the measured non-DiT cost. |
+| [9 · Exact reuse](#experiment-9--exact-reuse) | Full INT8 image rows at matching positions and layers across adjacent steps | Zero identical rows in 7,762,944 comparisons. Skip a previous-step row cache for this workload. |
+| [10 · Projection tiles](#experiment-10--projection-tiles) | Fixed epilogues and direct traversal at 64×64, 64×128 and 128×64 | 64×64 gate/up saved 0.76 s on average across four pairs. Two wins, one tie and one regression. Keep this in the benchmark. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -599,3 +602,96 @@ cmp build/control.png build/trial.png
 ```
 
 `MTL_DEBUG_LAYER=1 make test-metal` compares the two paths on the M5 Max, including the INT8 codes and FP32 row scales, VAE convolution boundaries, matrix tails across a dispatch stripe and large concatenated weight uploads.
+
+## Experiment 8 · DiT throughput
+
+How much of the 10 s gap can better dispatch, layout and epilogues close? Build the dedicated benchmark on M5 Max. These experiments use the same Tokyo input and the opt-in path from experiment 7. The ordinary executable has no benchmark instrumentation. Use separate process runs for each mode.
+
+```bash
+make -j4 build/bench_dit_throughput
+common=(--mode generate --ref-dir build/tokyo-1824 --width 1824 --height 1216 --steps 8 --metal-latency-trial)
+for mode in replay rows tiles; do
+    ./build/bench_dit_throughput "${common[@]}" --dit-experiment "$mode" \
+      --out-png "build/$mode.png" --json-out "build/$mode.json" > "build/$mode.log"
+    shasum -a 256 "build/$mode.png"
+done
+```
+
+All three modes complete the unmodified denoising schedule after their probes. Each output matched the reference PNG. Their generation timers include diagnostic work. Use only the individual replay intervals for comparisons. For each block, the benchmark warms up each case once, then rotates timed cases over six runs. Each interval includes command encoding and GPU completion. Data restoration and output checks run outside the interval.
+
+### Repeated operands
+
+Six configurations per precision repeat one pair of input tiles for the equivalent of an 8,192×8,192×4,096 product. Depth is 4,096. Each output contributes to a checksum. The benchmark verifies every tile against CPU column sums. Small signed integer operands keep the BF16 calibration exactly representable. The highest median rates in the first sweep were 120.510 TOPS for INT8 (128×64, register output) and 63.842 TFLOPS for BF16 (64×64, threadgroup output). The second sweep reached 117.241 and 62.015 respectively.
+
+Count a multiply and an add separately. With 8,664 image tokens and 62 text tokens, the 256 image blocks require the following work.
+
+| Products | Eight-step work in operations | Time at the first sweep's best medians |
+| --- | ---: | ---: |
+| INT8 projections | 256 × 2 × 8,664 × 4,096² × (3 + 1 + 6 + 3) = 967.50 trillion | 8.028 s |
+| BF16 QK and PV | 256 × 4 × 8,664 × 8,726 × 4,096 = 317.10 trillion | 4.967 s |
+
+That gives a **12.995 s estimate** for serial products with favorable operand reuse. It excludes softmax, quantization, activation functions, other DiT work, setup, text encoding, VAE and PNG output. This extrapolation does not establish a hardware limit or measure image latency.
+
+### Live tensors
+
+Replay blocks 0 and 16 at denoising step 2. The full block restores the original input residual before each timed pass. The four isolated projections use frozen activations and scales from that same block. They include layout, rescaling, SwiGLU and residual stores. SDPA uses the real head-major Q, K and V. All checks of normalized queries, keys, values, SwiGLU, SDPA and block output matched byte for byte.
+
+| Median in ms | Block 0 | Block 16 |
+| --- | ---: | ---: |
+| Full block | 61.442 | 65.900 |
+| Duplicate control | 61.427 | 65.410 |
+| Four production projections | 36.620 | 39.687 |
+| MPSGraph SDPA | 24.274 | 24.889 |
+| Raw 64×64 products | 36.561 | 39.132 |
+| Raw 64×128 products | 32.674 | 34.913 |
+
+The raw variants read real activations and weights and emit checksums only. The first and last tile of each product pass a CPU checksum comparison. Those variants cannot generate an image. Even the faster variant exceeds the entire per-block budget of 6.483 s / 256 = 25.32 ms before attention. The full block needs a 2.43–2.60× speedup at the sampled rates, with further allowance for prefix and other work.
+
+## Experiment 9 · exact reuse
+
+Could a previous-step cache avoid enough projections to close that gap? The `rows` mode checks every image token at the same block and position across the seven adjacent pairs. It compares the 4,096 INT8 codes in each QKV, attention output and gate/up row, and all 12,288 INT8 codes for MLP down. It also checks the FP32 scale when codes match. This captures even cases where one could reuse an unscaled integer dot product and apply a different scale.
+
+The benchmark checks all 128 projection calls per step in order and copies the previous step's codes and scales into about 6.35 GiB of host memory. It synchronizes before every comparison and skips text tokens. Across 7 × 32 × 4 × 8,664 = **7,762,944** row pairs, there were **zero identical code rows**. This rules out direct reuse at those coordinates on this input. It says nothing about approximate caching, non-adjacent steps or other prompts.
+
+## Experiment 10 · projection tiles
+
+The raw 64×128 products in experiment 8 suggested a potential gain. Restore all output writes, keep the original weight layout and compare the existing kernels with a 64×128 generic kernel and three kernels specialized by epilogue. The specialized kernels use direct tile order. The generic 64×128 version visits up to eight adjacent token tiles together. The two production controls occupy different positions in the rotation.
+
+An early version that multiplied the dot product by the weight scale first changed 194 of 35,487,744 BF16 query values in block 0. Multiplying both scales first changed 196 values. With reassociation disabled in the specialized kernel, multiplying the dot product by the input scale first and the weight scale last matched every tested output. The final sweep compares raw Q, K and V, the attention residual, SwiGLU and the final residual on every pass. All six cases passed in both blocks.
+
+| Block and projection, median ms | Control | Generic 64×128 | Specialized 64×64 | Specialized 64×128 | Specialized 128×64 | Repeated control |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 QKV | 17.016 | 16.758 | 16.400 | 16.611 | 16.425 | 17.092 |
+| 0 Attention out | 7.155 | 7.623 | 6.341 | 6.623 | 7.235 | 6.177 |
+| 0 Gate/up | 31.827 | 33.082 | 28.155 | 30.004 | 29.851 | 32.052 |
+| 0 MLP down | 16.778 | 17.652 | 18.422 | 16.620 | 17.744 | 17.042 |
+| 16 QKV | 17.061 | 13.614 | 15.333 | 14.294 | 14.060 | 12.643 |
+| 16 Attention out | 4.865 | 5.126 | 5.129 | 5.266 | 4.947 | 5.981 |
+| 16 Gate/up | 29.629 | 28.992 | 27.016 | 28.088 | 29.802 | 28.754 |
+| 16 MLP down | 14.070 | 14.028 | 15.516 | 13.776 | 15.039 | 14.277 |
+
+The GPU ran at different rates across sweeps. Compare only within each row. The two control columns show substantial variation for some projections. The 64×64 gate/up variant beat both controls in both blocks. The full-image trial below replaces only this kernel at all 256 image blocks. The benchmark checks the number of replacements on each step.
+
+A selects `--dit-experiment control` and B selects `--dit-experiment tuned` in the dedicated executable. Both use `--metal-latency-trial`. Each run uses a fresh process, the shared file cache, the same Tokyo inputs, no warm-up and no profiling. All eight PNGs matched the reference SHA-256. Sampled peak Metal allocation stayed at 10.354 GiB.
+
+| Order | A wall (s) | B wall (s) | A DiT (s) | B DiT (s) | A − B wall (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| AB | 25.44 | 26.68 | 21.8136 | 22.7763 | −1.24 |
+| BA | 32.82 | 29.17 | 28.2772 | 25.2161 | 3.65 |
+| BA | 33.53 | 33.53 | 29.3548 | 28.7803 | 0.00 |
+| AB | 32.82 | 32.19 | 28.6204 | 27.8921 | 0.63 |
+| Mean | 31.1525 | 30.3925 | 27.0165 | 26.1662 | 0.76 |
+
+The mean process saving was 2.44% and the mean DiT saving was 3.15%. One pair accounts for more than the entire net saving. The control slowed from 25.44 s to 32.82 s, and VAE times varied even though its code was unchanged. These four pairs do not establish a consistent gain. Keep this change in the experiment only. Do not subtract this session's savings from experiment 7's faster timings.
+
+To repeat, use the build and `common` arguments from experiment 8. Choose a fresh output directory.
+
+```bash
+out=$(mktemp -d build/dit-pairs.XXXXXX)
+for run in control-a tuned-a tuned-b control-b tuned-c control-c control-d tuned-d; do
+    /usr/bin/time -p ./build/bench_dit_throughput "${common[@]}" --dit-experiment "${run%-*}" \
+        --out-png "$out/$run.png" --json-out "$out/$run.json" > "$out/$run.log" 2>&1 || break
+    cmp "$out/control-a.png" "$out/$run.png" || break
+    grep '^real ' "$out/$run.log"
+done
+```
