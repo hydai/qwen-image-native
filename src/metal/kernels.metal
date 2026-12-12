@@ -723,6 +723,59 @@ kernel void attention_i4(device const uchar* q BUF(0), device const float* qs BU
 }
 
 #ifdef QWEN_TENSOR_INT8
+// The decoder head packs four rows of 144 BF16 weights per spatial tap.
+// Reuse those rows across 32 adjacent pixels. Only left/right image borders
+// need a gather, all interior 8-pixel loads can read NHWC directly.
+kernel void vae_head32(device const bfloat* x BUF(0), device const bfloat2* weights BUF(1),
+                       device const float* bias BUF(2), device ushort* dst BUF(3),
+                       constant int& width BUF(4), constant int& height BUF(5),
+                       uint2 tile GROUP, uint lane LANE) {
+    int x0 = int(tile.x) * 32, y = int(tile.y);
+    simdgroup_float8x8 acc[4];
+    for (int i = 0; i < 4; ++i) acc[i] = simdgroup_float8x8(0.f);
+    threadgroup bfloat2 padded[8 * 72], patch[128];
+    for (int tap = 0; tap < 9; ++tap) {
+        int yy = y + tap / 3 - 1, xx = x0 + tap % 3 - 1;
+        if (yy < 0 || yy >= height) continue;
+        bool border = xx < 0 || xx + 32 > width;
+        // Zero the unused half of the RHS without changing the weight format.
+        for (int j = lane; j < 4 * 72; j += 32) {
+            padded[j] = weights[tap * 4 * 72 + j];
+            padded[j + 4 * 72] = bfloat2(bfloat(0.f));
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (int k = 0; k < 144; k += 8) {
+            simdgroup_bfloat8x8 rhs, lhs[4];
+            simdgroup_load(rhs, (threadgroup bfloat*)padded + k, 144, ulong2(0), true);
+            if (border) {
+                for (int i = 0; i < 4; ++i) {
+                    int col = xx + i * 8 + int(lane) / 4;
+                    int idx = (yy * width + col) * 144 + k + int(lane % 4) * 2;
+                    patch[i * 32 + lane] = col >= 0 && col < width ?
+                        ((device const bfloat2*)x)[idx / 2] : bfloat2(bfloat(0.f));
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                for (int i = 0; i < 4; ++i)
+                    simdgroup_load(lhs[i], (threadgroup bfloat*)patch + i * 64, 8);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            } else {
+                for (int i = 0; i < 4; ++i)
+                    simdgroup_load(lhs[i], x + ((yy * width + xx + i * 8) * 144 + k), 144);
+            }
+            for (int i = 0; i < 4; ++i)
+                simdgroup_multiply_accumulate(acc[i], lhs[i], rhs, acc[i]);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float results[256];
+    for (int i = 0; i < 4; ++i) simdgroup_store(acc[i], results + i * 64, 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = 0; i < 4; ++i) {
+        uint pixel = i * 8 + lane / 4, c = lane % 4;
+        dst[(y * width + x0 + pixel) * 4 + c] = pack(results[pixel * 8 + c] + bias[c]);
+    }
+}
+
 // Preserve the tap and K reduction order of dense. Reuse each BF16 tile
 // across four neighboring 8x8 outputs before rounding the FP32 result.
 template <bool spatial>

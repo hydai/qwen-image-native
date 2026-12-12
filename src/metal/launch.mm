@@ -218,6 +218,10 @@ void launch_vae_conv3x3_gen(const uint16_t* x, const uint16_t* w, const float* b
 }
 void launch_vae_head_conv3x3_144to4(const uint16_t* x, const uint16_t* w, const float* bias, uint16_t* out,
                                     int h, int width, hipStream_t) {
+    if (bias && width % 32 == 0 && metal_latency_trial() && metal_has_vae_head32()) {
+        groups("vae_head32", width / 32, h, 32, x, w, bias, out, width, h);
+        return;
+    }
     dense(x, w, bias, nullptr, out, {h * width, 4, 144, width, h, 0, 4, 144, 0, 0, 1});
 }
 void launch_vae_rmsnorm(const uint16_t* x, const float* gamma, uint16_t* out, int m, int c, bool activate,

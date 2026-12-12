@@ -199,6 +199,7 @@ bool metal_enable_latency_trial() {
     return true;
 }
 bool metal_latency_trial() { return ctx().latency_trial; }
+bool metal_has_vae_head32() { return supports_threadgroup(@"vae_head32", 32); }
 bool metal_has_mlp_row_quant() { return supports_threadgroup(@"mlp_row512", 512); }
 bool metal_enable_wide_down() {
     auto& c = ctx();

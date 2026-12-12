@@ -347,6 +347,23 @@ static std::vector<unsigned char> trial_snapshot() {
         capture(output, rows * n * 2);
         hipFree(x); hipFree(w); hipFree(output);
     }
+    // Cover both horizontal borders in one tile, an interior tile, a
+    // single-row image, and the unaligned-width and missing-bias fallbacks.
+    auto head_w = bf(9 * 4 * 144, 5);
+    auto head_b = upload(std::vector<float>{0.f, -0.125f, 1.25f, -2.f});
+    for (int width : {32, 48, 96, 1824}) {
+        int h = width == 32 ? 1 : 5;
+        auto input = bf(h * width * 144, width);
+        hipMalloc(&output, h * width * 4 * 2);
+        for (int with_bias : {0, 1}) {
+            launch_vae_head_conv3x3_144to4(input, head_w, with_bias ? head_b : nullptr, output, h, width);
+            capture(output, h * width * 4 * 2);
+        }
+        hipFree(input);
+        hipFree(output);
+    }
+    hipFree(head_w);
+    hipFree(head_b);
     // Exercise direct concatenation and the large-copy path.
     constexpr int bytes_per_part = 4096 * 4096;
     std::vector<int8_t> qkv(bytes_per_part * 2);
@@ -362,6 +379,10 @@ static void test_latency_trial() {
     auto baseline = trial_snapshot();
     if (!metal_enable_latency_trial()) {
         fprintf(stderr, "Latency trial kernels unavailable on M5 Max.\n");
+        exit(1);
+    }
+    if (!metal_has_vae_head32()) {
+        fprintf(stderr, "Latency trial decoder head unavailable on M5 Max.\n");
         exit(1);
     }
     auto trial = trial_snapshot();

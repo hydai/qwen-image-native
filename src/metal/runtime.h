@@ -32,6 +32,7 @@ bool metal_has_int8_matmul();
 bool metal_enable_wide_down();
 bool metal_enable_latency_trial();
 bool metal_latency_trial();
+bool metal_has_vae_head32();
 bool metal_has_mlp_row_quant();
 void metal_quantize_mlp_row(const uint16_t* gated, int8_t* q, float* scales, int rows);
 bool metal_uses_wide_down();

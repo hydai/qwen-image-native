@@ -25,6 +25,7 @@ All experiments below have M5 Max measurements. A matched M4 run is still open. 
 | [15 · Cross-step DiT cache](#experiment-15--cross-step-dit-cache) | Hold, velocity extrapolation, corrected updates and middle-block residuals | Reusing six steps reached 9.98 s on Tokyo with SSIM 0.5784. Correcting a single step retained far more detail. Keep eight complete evaluations for reference output. |
 | [16 · Spatial DiT token merging](#experiment-16--spatial-dit-token-merging) | Fixed and adaptive 2×2 merges across full blocks or MLP alone | One MLP-only step kept SSIM at 0.9925 on Tokyo and 0.9917 on Kyoto, removing 1.62% of projection work. Four-way merging in all blocks reduced Tokyo SSIM to 0.3379. Keep full rows. |
 | [17 · Cross-step compensation](#experiment-17--cross-step-compensation-for-merged-tokens) | Saved position differences, partial recovery and blending of group means | The step 5 blend improved SSIM from 0.9678 to 0.9834 on Tokyo and from 0.9690 to 0.9869 on Kyoto. Using the same saved mean for six consecutive steps reduced Tokyo SSIM to 0.5908. Keep the full grid. |
+| [18 · VAE output convolution](#experiment-18--vae-output-convolution) | Compute 32 pixels per SIMD group and reuse four rows of RGBA weights | At 1824×1216 the layer median fell from 84.82 to 5.34 ms with identical BF16 output. The full process won one of two pairs. Keep it in the opt-in M5 Max trial. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -1312,4 +1313,56 @@ for mode in qkv-fused tokens-quad-4-5 tokens-{detail,blend}-quad-4-5 cache-r4-5;
     run_one "k-$mode" "$mode"
 done
 python3 tools/analyze_dit_cache.py "$out/k-qkv-fused.png" "$out"/k-*.log --json-out "$out/kyoto.json"
+```
+
+## Experiment 18 · VAE output convolution
+
+The last 3×3 decoder convolution maps 144 NHWC channels to RGBA at full output resolution. Its four output channels do not qualify for the blocked convolution in experiment 7. The general kernel computes eight pixels per group and stages both operands for each tap and eight-channel slice.
+
+With `--metal-latency-trial`, `vae_head32` assigns a SIMD group to 32 horizontally adjacent pixels. Each tap loads the original four weight rows into threadgroup memory and pads the other four rows with zero. Four 8×8 products reuse these weights. Interior groups load BF16 pixels directly with a stride of 144. The left and right borders use a zero-padded gather. Whole taps outside the top or bottom are skipped. Tap order, eight-channel accumulation order, FP32 accumulation, bias and BF16 output rounding follow the control. The checkpoint format and output buffers stay unchanged.
+
+The trial requires a compatible Metal pipeline with 32 lanes, a bias and width divisible by 32. Other widths, missing bias, unavailable pipelines and ordinary generation retain the general path. The Metal test compares the two paths on identical random inputs, including a single-row 32-pixel image, a 96-pixel row with interior groups, full-width rows at 1,824 pixels and the 48-pixel fallback.
+
+### Live output replay
+
+A separate local replay used the actual normalized feature map left after VAE decode and the original head weights. It checked every BF16 output after every invocation against the live output and verified each final PNG. Each operator time includes dispatch and synchronization. The benchmark excludes the initial pair and alternates the order of the next six pairs. The saved column takes the median of paired differences.
+
+| Input | Values per call | General median (ms) | Trial median (ms) | Saved (ms) | Trial wins | Unequal values |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Tokyo 1824×1216 | 8,871,936 | 84.815 | 5.336 | 79.217 | 6/6 | 0 |
+| Apple 768×768 | 2,359,296 | 28.453 | 2.116 | 26.266 | 6/6 | 0 |
+
+### Full generation
+
+Two M5 Max pairs used 1824×1216 Tokyo, eight steps, W8A8, BF16 attention, all five MPS upsampling stages, native VAE mid attention, wide down, no warm-up and no profiler. A is the source-library build before the change (`c5aa55b`), B includes the new kernel. Both use `--metal-latency-trial`. Each sample launches a fresh process and uses `/usr/bin/time -p` through PNG output and exit.
+
+| Order | A wall (s) | B wall (s) | A VAE (s) | B VAE (s) | A DiT (s) | B DiT (s) | A setup (s) | B setup (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| AB | 39.520 | 37.040 | 3.3310 | 3.2224 | 33.8028 | 30.4460 | 1.2718 | 1.9054 |
+| BA | 36.020 | 38.830 | 3.2334 | 3.2346 | 30.5964 | 31.3451 | 1.6435 | 3.5336 |
+| Mean | 37.770 | 37.935 | 3.2822 | 3.2285 | 32.1996 | 30.8956 | 1.4577 | 2.7195 |
+
+The new kernel reduced VAE time by 108.57 ms in AB and increased it by 1.13 ms in BA. The mean VAE saving was 53.72 ms. The full process took 2.48 s less in AB and 2.81 s more in BA. Variation in DiT and setup times exceeded the decoder saving. These two pairs do not establish a repeatable reduction in process time, so the change stays opt-in.
+
+All four Tokyo PNGs matched the original W8A8 reference. Kyoto matched its own reference, and the precompiled Metal library reproduced the 768×768 apple control with Metal API validation enabled. This experiment does not enable any DiT approximation.
+
+### Reproduction
+
+Run in a checkout with the M5 Max inputs and use a separate build of the parent revision for A. Keep both executables in place. The example expects `BASELINE` to point to that executable.
+
+```bash
+set -e
+make -j4 all build/qwen_image_native_metallib
+MTL_DEBUG_LAYER=1 make test-metal
+out=$(mktemp -d build/vae-head.XXXXXX)
+trial=./build/qwen_image_native
+for label in ab-a ab-b ba-b ba-a; do
+    bin=$trial
+    if [[ "$label" == *-a ]]; then bin="${BASELINE:?Set BASELINE to the parent executable}"; fi
+    /usr/bin/time -p "$bin" --mode generate --ref-dir build/tokyo-1824 --steps 8 \
+        --width 1824 --height 1216 --metal-latency-trial --out-png "$out/$label.png" \
+        --json-out "$out/$label.json" > "$out/$label.log" 2>&1
+    cmp "$out/ab-a.png" "$out/$label.png"
+done
+shasum -a 256 "$out"/*.png
 ```
