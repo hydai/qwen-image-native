@@ -135,17 +135,17 @@ def matched_steps(log, target, elapsed):
     )
 
 
-def paired_processes(runs):
+def paired_processes(runs, control="D", modes=PIPELINES):
     """Compare one candidate with the default, using only adjacent pairs in the same block."""
     arms = {r["case"] for r in runs}
-    if len(arms) != 2 or "D" not in arms or not arms <= PIPELINES.keys() or len(runs) % 2:
+    if len(arms) != 2 or control not in arms or not arms <= modes.keys() or len(runs) % 2:
         return None
-    candidate = (arms - {"D"}).pop()
+    candidate = (arms - {control}).pop()
     pairs = []
     for a, b in zip(runs[::2], runs[1::2]):
         if a["case"] == b["case"] or a["block"] != b["block"]:
             return None
-        base, trial = (a, b) if a["case"] == "D" else (b, a)
+        base, trial = (a, b) if a["case"] == control else (b, a)
         pairs.append(
             dict(
                 order=a["case"] + b["case"],

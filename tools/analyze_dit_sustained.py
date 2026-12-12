@@ -7,7 +7,7 @@ from pathlib import Path
 from statistics import mean, median
 
 from analyze_dit_pipeline import check_pipelines, paired_processes
-from bench_dit_sustained import CASES, FIELDS, FILES, PIPELINES, PREFIXES, TE_CASES, TOKYO, digest, write
+from bench_dit_sustained import CASES, FIELDS, FILES, LAYOUTS, PIPELINES, PREFIXES, TE_CASES, TOKYO, digest, write
 
 
 def require(condition, what):
@@ -112,6 +112,19 @@ def check_te_load(log, case, fresh):
     return values
 
 
+def check_layout(log, case):
+    """Check the actual dispatch counts, including stages that should stay on the control path."""
+    expected = {}
+    if case in ("V", "J"):
+        expected.update(vector_gates=256, residual_calls=512)
+    if case in ("H", "J"):
+        expected.update(sdpa_blocks=256)
+    for key in ("vector_gates", "residual_calls", "sdpa_blocks"):
+        matches = re.findall(rf"^\[check\] {key}=(.*)$", log, re.M)
+        require(matches == ([str(expected[key])] if key in expected else []), f"Unexpected {key} coverage")
+    require("[joint]" not in log and "[steps-ms]" not in log, "Replay in process timing")
+
+
 def check_generation(meta, log, case, events):
     fused = case in ("F", "M") or case in TE_CASES or case in PIPELINES
     expected = dict(
@@ -131,7 +144,7 @@ def check_generation(meta, log, case, events):
         vae_mid_attention="native",
     )
     require(all(meta[k] == v for k, v in expected.items()), "Unexpected generation settings")
-    mode = CASES[case][-1] if case in ("Q", "N", "U") else None
+    mode = CASES[case][-1] if CASES[case][0] == "bench_dit_throughput" else None
     require(meta.get("dit_experiment") == mode, "Unexpected experiment")
     require(meta.get("pipeline_experiment") == PIPELINES.get(case), "Unexpected pipeline experiment")
     if case in PIPELINES:
@@ -152,6 +165,8 @@ def check_generation(meta, log, case, events):
         "Unexpected launch, fixture or instrumentation",
     )
     if mode:
+        if case in LAYOUTS:
+            check_layout(log, case)
         require(
             log.count("[check] qkv_blocks=256\n") == 1
             and log.count("[check] paired_image=256 paired_prefix=32 paired_weights=32 ") == 1
@@ -366,7 +381,7 @@ def analyze(folder):
                 te=meta["te_run_ms"] / 1000,
                 te_load=te_load,
                 setup=meta["setup_s"],
-                gate_upload_s=gate_upload(log, meta["setup_s"]) if case in ("Q", "N", "U") else None,
+                gate_upload_s=gate_upload(log, meta["setup_s"]) if policy or case in LAYOUTS else None,
                 png=events["png"] - events["start"],
                 process=window(rows, events["start"], end),
                 dit=dit,
@@ -395,6 +410,8 @@ def analyze(folder):
     )
     if pairs := paired_processes(results):
         report["paired_pipeline"] = pairs
+    if pairs := paired_processes(results, "Q", LAYOUTS):
+        report["paired_layout"] = pairs
     return report
 
 
@@ -435,8 +452,9 @@ if __name__ == "__main__":
         print(f"{paired['candidate']} minus L, median paired difference in seconds")
         for key, value in paired["median_delta"].items():
             print(f"{key:8} {value:+.4f} s, {paired['wins'][key]}/{len(paired['pairs'])} wins")
-    if paired := report.get("paired_pipeline"):
-        print(f"{paired['candidate']} minus D, paired differences in seconds or millions of active GPU cycles")
+    if paired := report.get("paired_pipeline") or report.get("paired_layout"):
+        control = "D" if "paired_pipeline" in report else "Q"
+        print(f"{paired['candidate']} minus {control}, paired differences in seconds or millions of active GPU cycles")
         for key, value in paired["median_delta"].items():
             print(
                 f"{key:8} median {value:+.4f}, mean {paired['mean_delta'][key]:+.4f}, "

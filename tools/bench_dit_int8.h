@@ -77,7 +77,7 @@ inline void int8_residual(const int8_t* x, const float* xs, const int8_t* w, con
                             MTLSizeMake(t.groups*32,1,1), true, x,xs,w,ws,out,gate,rows,depth);
         }
     };
-    if (experiment == "i8-tuned") {
+    if (vector_stores(experiment)) {
         apply(down ? Int8Tile{"down_v4",64,128,4} : Int8Tile{"out_v4",64,64,4},dst);
     } else if (experiment == "i8-refine" && step == 1) {
         constexpr Int8Tile out_cases[] = {
@@ -97,7 +97,7 @@ inline void int8_residual(const int8_t* x, const float* xs, const int8_t* w, con
 
 inline bool int8_gate(const int8_t* x, const float* xs, const int8_t* w, const float* ws,
                       uint16_t* dst, int rows, int block) {
-    if (experiment == "i8-tuned") {
+    if (vector_stores(experiment)) {
         if (rows != 8664 || block != vector_gates++)
             throw std::runtime_error("Unexpected INT8 gate tile order");
         metal::dispatch("guvec4", MTLSizeMake(12288/64,(rows+63)/64,1),

@@ -20,13 +20,19 @@ struct QwenDiTBlock;
 
 namespace throughput {
 inline std::string experiment = "replay";
+inline bool joint_steps(const std::string& mode) {
+    return mode == "joint-steps" || mode == "joint-shift";
+}
+inline bool vector_stores(const std::string& mode) {
+    return mode == "i8-tuned" || mode == "joint-layout";
+}
 inline bool attention_mode(const std::string& mode) {
     return overlap::active(mode) || query::plan.mask || mode == "sdpa-mass" || mode == "sdpa-sweep" || mode == "sdpa-head" || mode == "sdpa-b4" ||
-           mode == "sdpa-b32" || mode == "attn-combo";
+           mode == "sdpa-b32" || mode == "attn-combo" || mode == "joint-layout";
 }
 inline bool int8_mode(const std::string& mode) {
     return mode == "i8-sweep" || mode == "i8-gates" || mode == "i8-refine" ||
-           mode == "i8-registers" || mode == "i8-tuned";
+           mode == "i8-registers" || vector_stores(mode);
 }
 // Register pairing is GPU-layout dependent. Only replay it against a
 // reference velocity, never use it to advance a standalone generation.
@@ -34,7 +40,7 @@ inline bool register_trial(const std::string& mode) {
     return mode == "greg64v4" || mode == "greg128v4";
 }
 inline bool step_mode(const std::string& mode) {
-    return mode == "overlap-steps" || mode == "h256-steps" ||
+    return joint_steps(mode) || mode == "overlap-steps" || mode == "h256-steps" ||
            mode == "attn-steps" || mode == "i8-steps" || mode == "i8-reg-steps";
 }
 inline int residual_calls = 0, vector_gates = 0;
@@ -76,7 +82,8 @@ inline void select(const std::string& name) {
                                  "h256-sweep, h256-gate, h256-v4, h256-v16, h256-steps, "
                                  "overlap-sweep, overlap-steps, overlap-{single,barrier,early}{2,4,19}, "
                                  "sdpa-sweep, sdpa-mass, sdpa-head, sdpa-b4, sdpa-b32, qkv-sweep, qkv-fused, qkv-normal, qkv-user, attn-combo, attn-steps, "
-                                 "i8-sweep, i8-gates, i8-registers, i8-refine, i8-qkv, i8-tuned, i8-steps, i8-reg-steps, cache-probe "
+                                 "i8-sweep, i8-gates, i8-registers, i8-refine, i8-qkv, i8-tuned, i8-steps, i8-reg-steps, "
+                                 "joint-layout, joint-steps, joint-shift, cache-probe "
                                  "cache-{v,x,c,r1,r4,r8,r12}-STEPS, temporal-probe, temporal-{low,high}-COUNT-STEPS "
                                  "skip-{low,high,relative,center,inner,tail}-WIDTH-STEPS, skip-probe-WIDTH, "
                                  "query-{hold,half,delta,check}-{2,4}-STEPS or tokens-METHOD-EDGE-STEPS");
@@ -215,7 +222,7 @@ inline void end_step(bool timing_pass = false) {
     if (step == 7 && !timing_pass && (overlap::active(experiment) || experiment == "overlap-steps"))
         overlap::scratch = {};
     if (step_mode(experiment)) return; // Each inner pass was already checked.
-    if (experiment == "i8-tuned" || register_trial(experiment)) {
+    if (vector_stores(experiment) || register_trial(experiment)) {
         if (vector_gates != 32) throw std::runtime_error("Incomplete INT8 gate coverage");
         vector_gates = 0;
         if (step == 7 && !timing_pass) puts("[check] vector_gates=256");

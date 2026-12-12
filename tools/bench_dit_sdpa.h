@@ -208,6 +208,7 @@ template<size_t N>
 inline void compare_steps(const char* const (&modes)[N], DiT& d, const float* latent, float sigma,
                           const float* te, float* velocity, size_t elements) {
     const std::string study = experiment;
+    const bool joint = joint_steps(study);
     constexpr int count = N;
     Buffer<float> trial(elements);
     std::vector<float> expected(elements);
@@ -219,15 +220,21 @@ inline void compare_steps(const char* const (&modes)[N], DiT& d, const float* la
     auto run = [&](int j, int rep) {
         experiment = modes[j];
         auto dst = j ? trial.data : velocity;
+        if (joint) std::memset(dst,0xff,bytes);
         GpuTimer timer;
+        const double start = joint ? uptime_seconds() : 0.;
         timer.start();
         d.forward_step(latent,sigma,te,dst);
         double ms = timer.stop_ms();
+        const double end = joint ? uptime_seconds() : 0.;
         end_step(true);
         if (first) memcpy(expected.data(),dst,bytes);
         else if (memcmp(expected.data(),dst,bytes))
             throw std::runtime_error("Velocity mismatch at step " + std::to_string(step+1) + " " + experiment);
         first = false;
+        if (joint)
+            printf("[joint] step=%d rep=%d mode=%s start=%.9f end=%.9f ms=%.4f\n",
+                   step+1,rep,experiment.c_str(),start,end,ms);
         if (rep >= 0) times[j][rep] = ms;
     };
     // Warm the endpoints, covering all graph layouts and kernels in this study.
@@ -235,9 +242,16 @@ inline void compare_steps(const char* const (&modes)[N], DiT& d, const float* la
         run(0,-1);
         run(count-1,-1);
     }
-    for (int rep = 0; rep < 2; ++rep)
-        for (int j = 0; j < count; ++j)
-            run((step+(rep ? count-1-j : j))%count,rep);
+    // For the two-factor study, balance the preceding mode within each set
+    // of four steps. Swap inner and outer positions on the second trajectory.
+    constexpr int order[] = {0,1,3,2};
+    for (int rep = 0; rep < 2; ++rep) {
+        for (int j = 0; j < count; ++j) {
+            const int pos = rep ? count-1-j : j;
+            const int offset = joint ? order[(pos + (study == "joint-shift" ? 2 : 0)) % 4] : pos;
+            run((step+offset)%count,rep);
+        }
+    }
     experiment = study;
     printf("[steps-ms] step=%d elements=%zu exact=1", step+1,elements);
     for (int j = 0; j < count; ++j)
@@ -250,10 +264,13 @@ inline void compare_steps(DiT& d, const float* latent, float sigma, const float*
                           float* velocity, size_t elements) {
     constexpr const char* attention[] = {"packed","sdpa-b4","qkv-fused","attn-combo"};
     constexpr const char* int8[] = {"qkv-fused","i8-tuned"};
+    constexpr const char* joint[] = {"qkv-fused","attn-combo","i8-tuned","joint-layout"};
     constexpr const char* registers[] = {"qkv-fused","greg64v4","greg128v4"};
     constexpr const char* rotations[] = {"qkv-fused","h256-v4","h256-v16"};
     constexpr const char* overlap_modes[] = {"qkv-fused","overlap-barrier19","overlap-early19"};
-    if (experiment == "overlap-steps")
+    if (joint_steps(experiment))
+        compare_steps(joint,d,latent,sigma,te,velocity,elements);
+    else if (experiment == "overlap-steps")
         compare_steps(overlap_modes,d,latent,sigma,te,velocity,elements);
     else if (experiment == "h256-steps")
         compare_steps(rotations,d,latent,sigma,te,velocity,elements);

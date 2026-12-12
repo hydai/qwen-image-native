@@ -37,6 +37,7 @@ All experiments below have M5 Max measurements. A matched M4 run is still open. 
 | [27 · Sustained DiT performance](#experiment-27--sustained-dit-performance) | Two five-image bursts, continuous GPU samples and eight paired main-thread QoS trials | User-initiated QoS won five wall pairs and three DiT pairs. Mean wall time increased by 0.326 s. Keep the default QoS. |
 | [28 · Text encoder read-ahead](#experiment-28--text-encoder-read-ahead) | File order and one-layer read-ahead with measured page residency | With zero resident samples, adaptive read-ahead saved a median 2.55 s of TE load across four pairs and won 4/4 wall comparisons. Keep it in the benchmark. |
 | [29 · DiT pipeline threadgroup sizes](#experiment-29--dit-pipeline-threadgroup-sizes) | Four descriptor settings with unchanged 128-thread dispatches | Capping at 128 saved 0.37% on the projection total in one sweep and cost 0.04% in the next. Two of four wall wins. Keep the default pipelines. |
+| [30 · Head-major attention and INT8 projection stores](#experiment-30--head-major-attention-and-int8-projection-stores) | Four layouts on the same latent, then two series of fresh launches | Matched DiT time fell 3.97%. The combination won 6/8 PNG pairs. Keep both changes in the benchmark. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -2378,4 +2379,116 @@ pipeline_probe before steps-cap
 python3 -B tools/bench_dit_sustained.py "$out/fresh" --order DCCDCDDC --interval 500
 python3 -B tools/analyze_dit_sustained.py "$out/fresh" --json-out "$out/fresh-summary.json"
 pipeline_probe after steps-cap
+```
+
+## Experiment 30 · Head-major attention and INT8 projection stores
+
+Experiments [12](#experiment-12--attention-layouts-and-qkv-fusion) and [13](#experiment-13--int8-projection-stores) tested these two changes separately. Do the savings add up when the attention output feeds the specialized INT8 projection directly? This experiment combines the existing kernels in `bench_dit_throughput`. It changes no shader source. All four paths use the same W8A8 weights, all 8,664 image rows, 32 BF16 heads, grouped fused image QKV, paired gate/up weights, wide down, the latency trial, native VAE mid attention and all five MPS upsampling stages.
+
+| Arm | `--dit-experiment` | SDPA output and H256 input | INT8 projection stores |
+| --- | --- | --- | --- |
+| Q | `qkv-fused` | Token-major, 1 × 32 heads | Original |
+| H | `attn-combo` | Head-major, 4 × 8 heads | Original |
+| V | `i8-tuned` | Token-major, 1 × 32 heads | Four adjacent channels per thread |
+| J | `joint-layout` | Head-major, 4 × 8 heads | Four adjacent channels per thread |
+
+H and J use one MPSGraph call for all heads. H256 reads adjacent heads and emits token-major INT8 codes with one FP32 scale per token. V and J specialize the attention output, gate/up and MLP down stores. QKV and the text prefix are common to all arms. Q uses the throughput benchmark's prefix path, which still executes the last prefix block in full. The generation executable's `--dit-fused` path has a different prefix implementation. Compare arms within this binary.
+
+### Matched eight-step comparisons
+
+The M5 Max ran the Tokyo seed-42 fixture at 1824×1216 on macOS 26.7.3. Each step repeats the four complete image forward passes in both orders on the same latent. The first four orders are QHJV, HVQJ, VJHQ and JQVH. Each is followed by its reverse. Steps 5–8 repeat the schedule. The second trajectory rotates every order by two positions. Across trajectories each arm occupies each of the four positions exactly once per step. Two extra passes per trajectory warm Q and J after prefix preparation. All 128 measured passes and four warm-ups matched the 554,496 FP32 velocity values for their step. Only Q advances Euler.
+
+Times include encoding and GPU completion. They exclude prefix preparation, warm-up, validation, Euler updates, decoding and PNG writing. Average the two passes per arm per step, then sum over steps. The combined row uses all four observations per step. The interaction is J − H − V + Q. A negative value means the combination saved more than the two separate changes predict. Wins count the steps where J beat Q.
+
+| Replay | Q (s) | H (s) | V (s) | J (s) | J − Q | Interaction | J wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before | 28.7012 | 28.1092 | 28.1133 | 27.5685 | -1.1326 | 0.0471 | 7/8 |
+| Shifted | 27.2846 | 27.1515 | 25.8558 | 26.1959 | -1.0887 | 0.4732 | 7/8 |
+| Pooled | 27.9929 | 27.6304 | 26.9845 | 26.8822 | -1.1107 | 0.2601 | 8/8 |
+
+Compared with Q, H saved 1.30%, V saved 3.60% and J saved 3.97% in the pooled replays. J saved 0.2601 s less than the sum of the two individual savings. It beat Q in seven steps in each trajectory and in all eight after pooling. Compared with V, J was 0.5448 s faster before the independent launches but 0.3401 s slower after them. Only three pooled steps favored J over V. The data support an improvement over Q. They do not show a consistent additional saving from head-major SDPA once four-channel stores are enabled.
+
+The cycle estimates use system-wide `macmon 0.12.2` samples requested every 500 ms. Multiply frequency by active fraction and time inside each interval, clipping both ends against the native monotonic clock. Other GPU clients contribute to these estimates. The table uses billions of active GPU cycles.
+
+| Replay | Q (Gcycles) | H (Gcycles) | V (Gcycles) | J (Gcycles) | J − Q | Interaction | J wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before | 24.7266 | 24.6054 | 24.3807 | 24.1974 | -0.5292 | -0.0621 | 8/8 |
+| Shifted | 24.8025 | 24.5508 | 23.6510 | 23.5918 | -1.2107 | 0.1926 | 7/8 |
+| Pooled | 24.7646 | 24.5781 | 24.0159 | 23.8946 | -0.8700 | 0.0652 | 8/8 |
+
+Q / J averaged 862.4 / 878.1 MHz before the first series of launches and 910.1 / 905.5 MHz afterward, weighted by active time. Shifting the intervals by ±250 ms gave J cycle savings from +1.57% to +5.52% across the two trajectories, including the unshifted estimates. The four traces had 1,926 readings in total. The longest gap was 592.5 ms.
+
+### Independent launches
+
+The first eight fresh processes (A) ran between the two matched comparisons in QJJQJQQJ order. The first Q spent 6.9322 s in setup, compared with 0.8699 s for the next J. This gap prompted a second series (B) in JQQJQJJQ order after the shifted comparison. All 16 processes ran with the same executable, shared OS file cache and no warm-up, profiling, API validation or explicit cache manipulation. Series B started 218.7 s after the shifted trace ended. Both series include every launch. PNG time ends at the save marker. Wall time includes exit, measured with `/usr/bin/time -p`. GPU MHz is weighted by active time during DiT.
+
+| Run | Setup (s) | DiT (s) | GPU MHz | Gcycles | VAE (s) | PNG (s) | Wall (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A01-Q | 6.932 | 24.0275 | 1015.2 | 24.277 | 2.738 | 34.611 | 34.63 |
+| A02-J | 0.870 | 22.9447 | 1039.6 | 23.637 | 2.731 | 27.401 | 27.43 |
+| A03-J | 0.946 | 24.3147 | 958.4 | 23.143 | 2.658 | 28.323 | 28.35 |
+| A04-Q | 0.914 | 26.1775 | 921.2 | 23.919 | 2.925 | 30.432 | 30.47 |
+| A05-J | 1.090 | 26.0945 | 930.6 | 24.080 | 3.003 | 30.652 | 30.69 |
+| A06-Q | 1.268 | 27.2314 | 938.2 | 25.486 | 3.158 | 32.002 | 32.03 |
+| A07-Q | 0.984 | 27.1528 | 935.5 | 25.309 | 2.942 | 31.400 | 31.43 |
+| A08-J | 0.843 | 23.9811 | 980.6 | 23.369 | 2.724 | 27.839 | 27.87 |
+| B01-J | 0.895 | 16.4675 | 1466.8 | 23.962 | 2.337 | 20.056 | 20.08 |
+| B02-Q | 0.957 | 18.6224 | 1313.6 | 24.303 | 2.356 | 22.307 | 22.33 |
+| B03-Q | 1.416 | 21.5804 | 1161.2 | 24.777 | 2.445 | 25.933 | 25.97 |
+| B04-J | 1.504 | 19.7507 | 1204.2 | 23.535 | 2.703 | 24.495 | 24.53 |
+| B05-Q | 1.447 | 23.0635 | 1087.1 | 24.745 | 2.708 | 27.755 | 27.80 |
+| B06-J | 1.565 | 28.6695 | 858.2 | 24.558 | 3.499 | 34.226 | 34.26 |
+| B07-J | 0.959 | 27.8425 | 839.6 | 23.171 | 3.052 | 32.273 | 32.30 |
+| B08-Q | 0.890 | 26.8472 | 877.8 | 23.447 | 3.031 | 31.142 | 31.17 |
+
+| Series | Q PNG (s) | J PNG (s) | Q DiT (s) | J DiT (s) | J PNG wins | J DiT wins | J cycle wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 32.111 | 28.554 | 26.147 | 24.334 | 4/4 | 4/4 | 4/4 |
+| B | 26.784 | 27.763 | 22.528 | 23.183 | 2/4 | 2/4 | 4/4 |
+| Pooled | 29.448 | 28.158 | 24.338 | 23.758 | 6/8 | 6/8 | 8/8 |
+
+Across both series Q averaged 29.479 s through exit and J averaged 28.189 s. The mean J minus Q differences were -0.767 s in setup, -0.580 s in DiT and -1.290 s through PNG. The median paired PNG difference was -1.773 s. Omitting each pair in turn gave mean PNG differences from -2.398 to -0.444 s.
+
+Average estimated DiT cycles fell from 24.533 to 23.682 billion (3.47%). The series gave different estimates. J minus Q averaged -3.557 s through PNG in A and +0.978 s in B. In B's third pair GPU frequency during DiT averaged 1,087 MHz on Q and 858 MHz on J. J used slightly fewer estimated active cycles but needed 5.606 s longer in DiT and 6.47 s longer through PNG. The variability in frequency and setup makes the pooled process difference an unreliable estimate of the kernel change alone.
+
+### Segment checks
+
+A separate local build wrapped the existing block code in the same throughput benchmark. It sampled four blocks per step, visiting each layer once. Both segments started from the original BF16 residual for that segment. The first ran SDPA, H256 quantization and the attention output projection through its gated residual. QKV was already available. The second ran AdaLN, both quantizations, gate/up, SwiGLU and MLP down through the next residual. Only V changes the MLP. Each segment includes dispatch and one final wait, with no added synchronization between operators. Restoration and checks are outside the timer.
+
+Each setting ran four times per sample, alternating the rotated order and its reverse. Two copies of Q provide a control gap. The control is the mean of their per-block medians. Savings use paired differences before taking the median over the 32 blocks. Wins require beating both controls. All 1,024 timed replays matched the BF16 attention or SwiGLU output, the INT8 projection inputs, FP32 scale bits and updated residual. Head-major comparisons used a byte permutation of the reference.
+
+| Segment | Arm | Control (ms) | Gap | Saved (ms) | Saving | P25 / P75 | Wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Attention | H | 49.814 | 1.96% | +0.615 | +1.33% | -1.37% / +3.59% | 14/32 |
+| Attention | V | 49.814 | 1.96% | +0.156 | +0.40% | -2.61% / +2.97% | 13/32 |
+| Attention | J | 49.814 | 1.96% | +0.773 | +1.56% | -0.14% / +3.80% | 16/32 |
+| MLP | V | 36.201 | 2.59% | +1.093 | +4.26% | -0.01% / +6.73% | 23/32 |
+
+J saved a median 1.56% in the attention segment, below the 1.96% gap between identical controls. The MLP segment showed a clearer effect. Four-channel stores saved a median 4.26% and beat both controls on 23 of 32 inputs. Compare each segment within its own run because the extra waits and different GPU frequencies prevent adding those medians to predict a complete image.
+
+Keep `joint-layout` in the benchmark. The rebuilt release binaries, TE and pipeline benchmarks and shader sources matched the merged baseline byte for byte. All 19 Tokyo outputs and a separate Kyoto generation with Metal API Validation and 157 prefix tokens matched their reference PNGs. A focused follow-up can compare the MLP changes alone against the generation executable's fused prefix path.
+
+The fastest launch (B01-J) reached the PNG marker in 20.056 s and exited in 20.08 s. DiT took 16.4675 s. With the other 3.589 s held fixed, the 10 s PNG goal leaves 6.411 s for DiT, requiring a further 61.1% reduction. That is 25.04 ms per image block including a share of the remaining DiT work.
+
+### Reproduction
+
+Use Bash on M5 Max with Python 3.11 or newer, macmon and the two prepared inputs. The commands below reproduce the matched trajectories, independent launches and Kyoto validation. Keep the step replay processes out of generation latency figures.
+
+```bash
+set -e
+make -j4 build/bench_dit_throughput
+python3 -B tools/test_dit_joint.py
+out=$(mktemp -d build/dit-joint.XXXXXX)
+python3 -B tools/bench_dit_joint.py "$out/before" --capture joint-steps
+python3 -B tools/bench_dit_sustained.py "$out/fresh" --order QJJQJQQJ --interval 500
+python3 -B tools/bench_dit_joint.py "$out/after" --capture joint-shift
+python3 -B tools/bench_dit_sustained.py "$out/reverse" --order JQQJQJJQ --interval 500
+python3 -B tools/bench_dit_joint.py "$out/before" "$out/after" --json-out "$out/matched.json"
+for series in fresh reverse; do
+    python3 -B tools/analyze_dit_sustained.py "$out/$series" --json-out "$out/$series.json"
+done
+MTL_DEBUG_LAYER=1 ./build/bench_dit_throughput --mode generate \
+    --ref-dir build/kyoto-fox-wagasa-semi-realistic --width 1824 --height 1216 --steps 8 \
+    --metal-latency-trial --dit-experiment joint-layout --out-png "$out/kyoto.png"
+cmp "$out/kyoto.png" build/kyoto-fox-wagasa-semi-realistic.png
 ```

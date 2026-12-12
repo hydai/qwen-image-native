@@ -25,10 +25,11 @@ FILES = {
 }
 TE_CASES = {"L": "normal", "R": "ahead", "S": "ordered", "T": "ordered-ahead", "A": "adaptive"}
 PIPELINES = {"D": "base", "I": "simd", "C": "cap", "X": "fixed", "P": "all"}
+LAYOUTS = {"Q": "qkv-fused", "H": "attn-combo", "V": "i8-tuned", "J": "joint-layout"}
 CASES = {
     **{k: ("bench_dit_pipeline", "--dit-fused", "--pipeline-experiment", v) for k, v in PIPELINES.items()},
     **{k: ("bench_te_load", "--dit-fused", "--te-experiment", v) for k, v in TE_CASES.items()},
-    "Q": ("bench_dit_throughput", "--dit-experiment", "qkv-fused"),
+    **{k: ("bench_dit_throughput", "--dit-experiment", v) for k, v in LAYOUTS.items()},
     "N": ("bench_dit_throughput", "--dit-experiment", "qkv-normal"),
     "U": ("bench_dit_throughput", "--dit-experiment", "qkv-user"),
     "F": ("qwen_image_native", "--dit-fused"),
@@ -223,7 +224,8 @@ def main():
     parser.add_argument(
         "--order",
         default="QQQQQ",
-        help="Q qkv-fused, N instrumented default QoS, U instrumented user-initiated QoS, "
+        help="Q qkv-fused, H head-major SDPA, V vector stores, J both layouts, "
+        "N instrumented default QoS, U instrumented user-initiated QoS, "
         "B latency trial, F fused, M precompiled fused, "
         "L normal TE, R read ahead, S file order, T file order with read-ahead, A adaptive, "
         "D default pipelines, I SIMD multiple, C cap 128, X fixed 128, P all three",
