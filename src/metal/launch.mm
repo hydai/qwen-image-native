@@ -27,6 +27,14 @@ static void quantize(const void* x, const float* w, const float* smooth, void* q
     if (!group && rows > 512 && metal_latency_trial() &&
         ((kind == AdaLN && k == 4096) ||
          (kind == BF16 && (k == 4096 || k == 12288)))) {
+#ifdef QWEN_METAL_THROUGHPUT_BENCH
+        if (rows == 8664 && throughput::hadamard::active(throughput::experiment)) {
+            throughput::hadamard::run(throughput::experiment,throughput::step,
+                                      {static_cast<const uint16_t*>(x),w,rows,k,eps},
+                                      static_cast<int8_t*>(q),scales);
+            return;
+        }
+#endif
         groups(kind == AdaLN ? "rotate_ada" : k == 4096 ? "rotate_out" : "rotate_mlp",
                rows, 1, k / 16, x, w, q, scales, eps);
         return;

@@ -32,6 +32,7 @@ All experiments below have M5 Max measurements. A matched M4 run is still open. 
 | [22 · Temporal attention](#experiment-22--temporal-attention-reuse) | Rank blocks by change in quantized attention output, reuse selected blocks on the next step | Ranking recovered 90 of 96 low-drift selections on each prompt. Reusing 16 blocks at step 5 gave SSIM 0.9846 and 0.9907. Keep fresh attention for reference output. |
 | [23 · Sampled queries](#experiment-23--spatial-updates-for-cached-attention) | Refresh half or a quarter of image queries with full K/V and interpolate changes from the preceding step | Matched steps 4–5 saved 10.41% or 24.82% with half gain. Every live candidate changed the PNG. Keep dense attention. |
 | [24 · Skipping DiT blocks](#experiment-24--skipping-contiguous-dit-blocks) | Reuse a contiguous residual selected by drift or a fixed suffix | Reusing the last 16 blocks at step 5 saved 14.73% on matched steps 3–5. Skipping 96 of 256 blocks took 27.17 s with SSIM 0.7194 on Tokyo. Keep dense generation. |
+| [25 · H256 input quantization](#experiment-25--h256-input-quantization) | Rotate groups of 4 or 16 adjacent channels and combine paired gate/up with H256 | Both layouts preserved the PNG but increased mean wall time. Both fused gate variants lost all 32 blocks. Keep the original row quantizer. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -1902,4 +1903,117 @@ cmp "$out/t-center.png" "$out/t-center-old.png"
 cmp "$out/k-debug-low.png" "$out/k-debug-tail.png"
 python3 tools/analyze_dit_cache.py "$out/t-probe.png" "$out"/t-*.log --json-out "$out/tokyo.json"
 python3 tools/analyze_dit_cache.py "$out/k-probe.png" "$out"/k-*.log --json-out "$out/kyoto.json"
+```
+
+## Experiment 25 · H256 input quantization
+
+The latency trial from experiment 7 already normalizes, rotates and quantizes an entire row in one dispatch. This experiment tests how the SIMD lanes share channels and where to put the rotation between the paired gate projection and MLP down. The control is `qkv-fused` from experiment 12. All modes use the same W8A8 weights, BF16 attention, seed 42, 1824×1216 and eight Euler updates on the M5 Max. Only the throughput benchmark includes the new kernels.
+
+### Reassigning channels
+
+Each half SIMD group owns a 256-channel segment. Each of its 16 lanes still processes 16 values. Each H4 stage combines sets of four channels. The last stage needs a different addition order to match the reference on this device.
+
+| Version | Ownership within the segment | H4 stages 1 through 4 |
+| --- | --- | --- |
+| Control | Every sixteenth element | Shuffle, shuffle, local, local |
+| `h256-v4` | Four groups of four adjacent elements, 64 apart | Local, shuffle, shuffle, local |
+| `h256-v16` | Sixteen adjacent elements | Local, local, shuffle, shuffle |
+
+Both trials read BF16 inputs in groups of four for attention output and MLP down, and write four adjacent INT8 codes per store. Before QKV and gate/up, AdaLN retains the original input loads and reduction order, then reads the normalized values in the new layout. All versions compute one FP32 scale per row with the original floor of 1e-12.
+
+`h256-sweep` replays four quantizers per image block at step 2 on actual model inputs. Each invocation checks all 8,664 scales and either 35,487,744 or 106,463,232 codes against the ordinary result. An untimed initial pass warms each stage. Four timed passes rotate and reverse the order, with two copies of the control. Each interval includes dispatch and synchronization. Filling the destination with sentinel values and comparing bytes occur outside the timer.
+
+Within each block take the median of the four samples per case. The reference is the mean of the two control medians. Each percentage is the median of the 32 paired percentage savings. The last column compares the two controls using the median absolute percentage gap relative to their mean. For the sum, add the four stage medians within each block before computing the comparison.
+
+| Sweep | Quantizer | Reference (ms) | V4 saved | V16 saved | Control gap |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | Pre-QKV AdaLN | 0.6706 | -4.13% | -0.43% | 10.77% |
+| 1 | Attention output | 0.6469 | +6.93% | -0.41% | 16.80% |
+| 1 | Pre-gate AdaLN | 0.6727 | -5.82% | +1.51% | 14.48% |
+| 1 | MLP down input | 1.2029 | -3.01% | -5.31% | 15.54% |
+| 1 | Sum | 3.3844 | -4.77% | -2.14% | 14.48% |
+| 2 | Pre-QKV AdaLN | 0.5390 | +3.11% | +2.50% | 6.33% |
+| 2 | Attention output | 0.4274 | -0.86% | +1.29% | 6.00% |
+| 2 | Pre-gate AdaLN | 0.4317 | -0.33% | +2.35% | 5.21% |
+| 2 | MLP down input | 1.5615 | +0.64% | -1.72% | 5.34% |
+| 2 | Sum | 2.9897 | -0.47% | -0.21% | 3.97% |
+
+The variants each won 12 of 32 blocks on the four-stage sum in the first sweep and 16 in the second. Their median differences were smaller than the control gaps. The sum of isolated timings includes four synchronization points, so it cannot directly predict the saving inside a batched block.
+
+### Combining projection and rotation
+
+Experiment 3's direct fusion used a different order for applying the activation and weight scales. `h256-gate` instead consumes four adjacent pairs of 64-channel gate and up panels. Each 32- or 64-row group completes a 256-channel segment. It applies the activation scale first, then the weight scale, and rounds SwiGLU to BF16 in registers before the V4 transform. A second kernel reduces the 48 partial maxima for each token to one row scale and writes INT8 codes.
+
+The control runs the paired projection followed by the standard H256 kernel. Before timing, replay checks all 106,463,232 intermediate BF16 values, the INT8 codes and all row scales of each candidate at all 32 blocks of step 2. The timed fused path disables intermediate BF16 capture and continues to check codes and scales after each measurement. Only the ordinary result advances generation.
+
+| Gate through quantization | Median (ms) | Paired saving | Faster blocks |
+| --- | ---: | ---: | ---: |
+| Control | 33.7340 | — | — |
+| hgate32 | 39.9119 | -18.36% | 0/32 |
+| hgate64 | 38.9223 | -15.24% | 0/32 |
+
+Fusion removed a 203.06 MiB BF16 handoff but introduced 406.125 MiB of FP32 rotations and 1.59 MiB of maxima. These are intermediate sizes per full image block, excluding diagnostic buffers. The larger handoff and changed matmul scheduling are both potential costs. The two controls differed by a median 0.75%. Keep the separate dispatches.
+
+### Matched replay and complete PNGs
+
+`h256-steps` uses a cached text prefix. It runs the control and V16 once before measurement at step 1. Each step then measures all three variants twice in opposing orders on the same latent. The table sums the eight two-pass averages, excluding Euler and decoding. Every comparison covers all 554,496 velocity values. The control drives the sampler.
+
+| Replay | Control (s) | V4 (s) | V4 saved | V16 (s) | V16 saved |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 37.6905 | 37.2858 | +1.07% | 35.3543 | +6.20% |
+| 2 | 35.7379 | 36.7316 | -2.78% | 35.9936 | -0.72% |
+
+In separate fresh processes A used `qkv-fused`, B used `h256-v4`, and C used `h256-v16`. The same executable ran in both orders with a shared OS file cache and no warm-up, profiling or validation. Wall time includes startup through PNG output and exit.
+
+| Order | A wall (s) | B wall (s) | C wall (s) | A DiT (s) | B DiT (s) | C DiT (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ABC | 34.66 | 39.61 | 39.12 | 30.2321 | 34.5352 | 33.9579 |
+| CBA | 37.43 | 37.10 | 39.34 | 32.2122 | 31.7503 | 33.9276 |
+| Mean | 36.045 | 38.355 | 39.230 | 31.2221 | 33.1427 | 33.9428 |
+
+The control itself ranged from 34.66 to 37.43 s. Mean VAE time also moved from 3.31 s in A to 3.84 s in B and 3.85 s in C despite identical VAE code. B won one order, C won neither. Their mean process times increased by 2.310 and 3.185 s respectively. V16 saved 6.20% in the first matched replay and lost 0.72% in the second. V4 went from a 1.07% saving to a 2.78% loss. These two rounds do not establish a consistent speedup. All timed Tokyo PNGs and both live Kyoto variants under Metal API Validation reproduced the corresponding reference bytes. The two prompts have 62 and 157 text tokens. There is no basis for changing the generation defaults.
+
+### How much time does quantization account for?
+
+A separate local diagnostic replayed every image block of Tokyo step 2 with the same input restored before each measurement. The ordinary path shares scratch between projections. Two additional controls wrote to four separate buffers. This allowed a fourth case to feed those exact codes and scales to their projections while omitting the four quantizer calls. All projections, attention and gate operations still ran. Each replay compared the BF16 attention output, SwiGLU and block residual, covering 177,438,720 values per pass. Only ordinary blocks advanced generation.
+
+Four rotated passes per case gave block medians of 104.871 ms with shared scratch, 103.848 ms with separate buffers and 101.970 ms with the four quantizers omitted. Relative to the average of the two separate-buffer controls in each block, bypass was 1.14% faster at the median and won 25 of 32 blocks. The controls differed by 1.74% at the median. Precomputing activations for the exact same input is useful only as a diagnostic. The timing excludes capture, changes memory reuse and measures a single step.
+
+At the fresh control mean of 36.045 s, work outside DiT accounted for 4.823 s. Holding that constant would leave 5.177 s for DiT to reach 10 s, requiring an 83.42% reduction. The measured cost of these quantizers is far too small to close that gap on its own.
+
+### Reproduction
+
+Use Bash with the two prepared fixtures. The analysis script verifies PNG hashes, rejects malformed timing or coverage data, and keeps instrumented totals out of the process comparison. The first sweep and first matched replay used the vector kernels before the gate experiment was added. The remaining runs used the final benchmark build. The commands repeat both passes on one build.
+
+```bash
+set -e
+make -j4 build/bench_dit_throughput build/metal_test_dit_hadamard
+MTL_DEBUG_LAYER=1 ./build/metal_test_dit_hadamard
+out=$(mktemp -d build/dit-h256.XXXXXX)
+run_h256() {
+    local tag=$1 mode=$2 input=build/tokyo-1824
+    if [[ "$tag" == k-* ]]; then input=build/kyoto-fox-wagasa-semi-realistic; fi
+    local args=(./build/bench_dit_throughput --mode generate --ref-dir "$input"
+                --width 1824 --height 1216 --steps 8 --metal-latency-trial
+                --dit-experiment "$mode" --json-out "$out/$tag.json" --out-png "$out/$tag.png")
+    if [[ "$tag" == *debug* ]]; then
+        MTL_DEBUG_LAYER=1 "${args[@]}" > "$out/$tag.log" 2>&1
+    else
+        /usr/bin/time -p "${args[@]}" > "$out/$tag.log" 2>&1
+    fi
+}
+run_h256 t-sweep h256-sweep
+run_h256 t-steps h256-steps
+run_h256 t-gate h256-gate
+run_h256 t-abc-a qkv-fused
+run_h256 t-abc-b h256-v4
+run_h256 t-abc-c h256-v16
+run_h256 t-cba-c h256-v16
+run_h256 t-cba-b h256-v4
+run_h256 t-cba-a qkv-fused
+run_h256 t-sweep2 h256-sweep
+run_h256 k-debug-v4 h256-v4
+run_h256 k-debug-v16 h256-v16
+run_h256 t-steps2 h256-steps
+python3 tools/analyze_dit_hadamard.py "$out"/*.log --json-out "$out/results.json"
 ```

@@ -251,7 +251,10 @@ inline void compare_steps(DiT& d, const float* latent, float sigma, const float*
     constexpr const char* attention[] = {"packed","sdpa-b4","qkv-fused","attn-combo"};
     constexpr const char* int8[] = {"qkv-fused","i8-tuned"};
     constexpr const char* registers[] = {"qkv-fused","greg64v4","greg128v4"};
-    if (experiment == "i8-reg-steps")
+    constexpr const char* rotations[] = {"qkv-fused","h256-v4","h256-v16"};
+    if (experiment == "h256-steps")
+        compare_steps(rotations,d,latent,sigma,te,velocity,elements);
+    else if (experiment == "i8-reg-steps")
         compare_steps(registers,d,latent,sigma,te,velocity,elements);
     else if (experiment == "i8-steps")
         compare_steps(int8,d,latent,sigma,te,velocity,elements);

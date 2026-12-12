@@ -135,6 +135,52 @@ inline bool int8_gate(const int8_t* x, const float* xs, const int8_t* w, const f
     return true;
 }
 
+// The fused candidates consume the same paired weight panels as the control.
+// Keep dst for the real generation. All timed writes go to separate buffers.
+inline void replay_gate_h256(const int8_t* x, const float* xs, const int8_t* w, const float* ws,
+                             uint16_t* dst, int rows, int block) {
+    if (rows != 8664) throw std::runtime_error("Unexpected gate H256 rows");
+    namespace h = hadamard;
+    constexpr int n = 12288;
+    const size_t count = size_t(rows)*n;
+    h::Input in{dst,nullptr,rows,n,0.f};
+    h::Output ref(in), trial(in);
+    Buffer<uint16_t> bf(count);
+    Buffer<float> rotated(count), peaks(count/256);
+    auto control = [&](uint16_t* gated, h::Output& out) {
+        metal_paired_gate(x,xs,w,ws,gated,rows);
+        h::Input{gated,nullptr,rows,n,0.f}.run(0,out.codes,out.scales);
+    };
+    control(dst,ref);
+    hipDeviceSynchronize();
+    auto apply = [&](int which, bool capture) {
+        if (which == 0 || which == 3) {
+            control(bf.data,trial);
+            return;
+        }
+        int height = which == 1 ? 32 : 64;
+        metal::dispatch(which == 1 ? "hgate32" : "hgate64",
+                        MTLSizeMake(48,(rows+height-1)/height,1),MTLSizeMake(height*4,1,1),true,
+                        x,xs,w,ws,rotated.data,peaks.data,bf.data,rows,int(capture));
+        metal::dispatch("hgate_finish",MTLSizeMake(rows,1,1),MTLSizeMake(256,1,1),true,
+                        rotated.data,peaks.data,trial.codes,trial.scales);
+    };
+    constexpr const char* tags[] = {"base","hgate32","hgate64","repeat"};
+    for (int i : {1,2}) {
+        std::memset(bf.data,0xff,2*count);
+        std::memset(rotated.data,0xff,sizeof(float)*count);
+        std::memset(peaks.data,0xff,sizeof(float)*count/256);
+        trial.poison(in);
+        apply(i,true);
+        hipDeviceSynchronize();
+        if (std::memcmp(dst,bf.data,2*count))
+            throw std::runtime_error(std::string(tags[i])+" changed BF16 SwiGLU");
+        trial.check(in,ref.codes,ref.scales,tags[i]);
+    }
+    h::measure(block,"gate_rotate",tags,in,ref.codes,ref.scales,trial,
+               [&](int i) { apply(i,false); });
+}
+
 inline void packed_gate(const int8_t* x, const float* xs, const int8_t* w, const float* ws,
                         uint16_t* dst, int m, bool prefix) {
     if (prefix) ++packed_prefix;
@@ -143,6 +189,10 @@ inline void packed_gate(const int8_t* x, const float* xs, const int8_t* w, const
         if (tokens::plan.mask) {
             if (m != tokens::plan.rows(step,block,true)) throw std::runtime_error("Wrong MLP token count");
             tokens::gate_rows += m;
+        }
+        if (experiment == "h256-gate" && step == 1) {
+            replay_gate_h256(x,xs,w,ws,dst,m,block);
+            return;
         }
         if (register_trial(experiment)) {
             if (m != 8664 || block != vector_gates++) throw std::runtime_error("Unexpected register gate");

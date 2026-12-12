@@ -9,6 +9,7 @@
 
 #include "bench_dit_cache.h"
 #include "bench_dit_skip.h"
+#include "bench_dit_hadamard.h"
 #include "bench_dit_temporal.h"
 #include "bench_dit_query.h"
 #include "bench_dit_delta.h"
@@ -32,14 +33,15 @@ inline bool register_trial(const std::string& mode) {
     return mode == "greg64v4" || mode == "greg128v4";
 }
 inline bool step_mode(const std::string& mode) {
-    return mode == "attn-steps" || mode == "i8-steps" || mode == "i8-reg-steps";
+    return mode == "h256-steps" || mode == "attn-steps" || mode == "i8-steps" || mode == "i8-reg-steps";
 }
 inline int residual_calls = 0, vector_gates = 0;
 inline void int8_residual(const int8_t* x, const float* xs, const int8_t* w, const float* ws,
                           uint16_t* dst, const float* gate, int rows, int depth, int block);
 
 inline bool qkv_mode(const std::string& mode) {
-    return skip::plan.width || query::plan.mask || temporal::plan.active() || tokens::plan.mask ||
+    return hadamard::active(mode) || mode == "h256-gate" || skip::plan.width ||
+           query::plan.mask || temporal::plan.active() || tokens::plan.mask ||
            cache::plan.kind != cache::Kind::Off || int8_mode(mode) || register_trial(mode) ||
            mode == "i8-qkv" || mode == "qkv-sweep" || mode == "qkv-fused" ||
            mode == "sdpa-mass" || mode == "attn-combo";
@@ -66,6 +68,7 @@ inline void select(const std::string& name) {
         name != "tiles" && name != "tuned" && name != "gates" && name != "blocks" && name != "packed" && !step_mode(name) &&
         !attention_mode(name) && !qkv_mode(name))
         throw std::runtime_error("Expected --dit-experiment replay, control, rows, delta, delta-replay, tiles, tuned, gates, blocks, packed, "
+                                 "h256-sweep, h256-gate, h256-v4, h256-v16, h256-steps, "
                                  "sdpa-sweep, sdpa-mass, sdpa-head, sdpa-b4, sdpa-b32, qkv-sweep, qkv-fused, attn-combo, attn-steps, "
                                  "i8-sweep, i8-gates, i8-registers, i8-refine, i8-qkv, i8-tuned, i8-steps, i8-reg-steps, cache-probe "
                                  "cache-{v,x,c,r1,r4,r8,r12}-STEPS, temporal-probe, temporal-{low,high}-COUNT-STEPS "
@@ -190,6 +193,7 @@ inline void observe(const char* name, const int8_t* codes, const float* scales, 
 }
 
 inline void end_step(bool timing_pass = false) {
+    if (hadamard::active(experiment)) hadamard::finish(step,timing_pass);
     if (cache::plan.kind != cache::Kind::Off || skip::plan.width) {
         int expected = skip::plan.width ? skip::plan.blocks(step) : cache::plan.blocks(step);
         if (qkv_calls != expected || replaced != expected || packed_prefix != 32 || panels_uploaded != 32)
