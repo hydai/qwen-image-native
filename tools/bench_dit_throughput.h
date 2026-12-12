@@ -332,3 +332,5 @@ inline void replay(DiT& d, const float* latent, float sigma) {
     puts("[throughput] Replay complete. Total generation timers include the probes.");
 }
 } // namespace throughput
+
+#include "bench_dit_blocks.h"

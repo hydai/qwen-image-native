@@ -4,6 +4,9 @@
 #endif
 #include "safetensors.h"
 #include "kernels.h"
+#ifdef QWEN_METAL_THROUGHPUT_BENCH
+#include "bench_dit_reuse.h"
+#endif
 #ifdef QWEN_METAL_MLP_BENCH
 #include "bench_dit_mlp.h"
 #endif
@@ -256,6 +259,24 @@ struct QwenImage21DiT {
 
             if (B.use_i4_gu) {
                 load_i4_proj(B.i4_gu, p + "img_mlp.gate_up", 24576, 4096, 64);
+#ifdef QWEN_METAL_THROUGHPUT_BENCH
+            } else if (throughput::experiment == "packed") {
+                const auto gu = p + "img_mlp.gate_up";
+                if (st_i8.has(gu + ".weight")) {
+                    const auto w = static_cast<const int8_t*>(st_i8.data_ptr(gu + ".weight"));
+                    B.d_w_gu = throughput::upload_panels(w, w + INTER * DIM);
+                    B.d_s_gu = st_i8.upload_gpu<float>(gu + ".weight_scale");
+                } else {
+                    const auto g = p + "img_mlp.gate_layer", u = p + "img_mlp.proj";
+                    B.d_w_gu = throughput::upload_panels(
+                        static_cast<const int8_t*>(st_i8.data_ptr(g + ".weight")),
+                        static_cast<const int8_t*>(st_i8.data_ptr(u + ".weight")));
+                    B.d_s_gu = upload_f32_cat({
+                        {static_cast<const float*>(st_i8.data_ptr(g + ".weight_scale")), INTER},
+                        {static_cast<const float*>(st_i8.data_ptr(u + ".weight_scale")), INTER},
+                    });
+                }
+#endif
             } else if (st_i8.has(p + "img_mlp.gate_up.weight")) {
                 B.d_w_gu = pack_and_upload_i8_tiles((const int8_t*)st_i8.data_ptr(p + "img_mlp.gate_up.weight"), 24576, 4096, 128, 64);
                 B.d_s_gu = st_i8.upload_gpu<float>(p + "img_mlp.gate_up.weight_scale");
@@ -586,7 +607,12 @@ struct QwenImage21DiT {
                                   d_swiglu, M, INTER, DIM, i4_group_size, st);
         } else {
             launch_adaln_convrot256_quant_i8(d_act, s2, d_x_q8, d_x_sc, M, EPS, st);
-            launch_gemm_i8_swiglu(d_x_q8, d_x_sc, B.d_w_gu, B.d_s_gu, d_swiglu, M, INTER, DIM, st);
+#ifdef QWEN_METAL_THROUGHPUT_BENCH
+            if (throughput::experiment == "packed")
+                throughput::packed_gate(d_x_q8, d_x_sc, B.d_w_gu, B.d_s_gu, d_swiglu, M, is_prefix);
+            else
+#endif
+                launch_gemm_i8_swiglu(d_x_q8, d_x_sc, B.d_w_gu, B.d_s_gu, d_swiglu, M, INTER, DIM, st);
         }
 
         // 2b. MLP Out + GateResid

@@ -120,3 +120,64 @@ TRIAL_SET("tall", 128, 64);
 #undef TRIAL_SET
 #undef TRIAL_TILE
 #endif
+
+#ifdef QWEN_TENSOR_INT8
+// Keep both products in threadgroup storage until the pointwise epilogue.
+// The paired variant reads adjacent 64-row gate/up panels as a single RHS.
+// The dual variants keep the original checkpoint layout.
+template<bool paired, bool grouped>
+kernel void combined_gate(device int8_t* x BUF(0), device const float* xs BUF(1),
+                          device int8_t* w BUF(2), device const float* ws BUF(3),
+                          device ushort* dst BUF(4), constant int& rows BUF(5),
+                          uint2 tile GROUP, uint tid LANE) {
+    #pragma clang fp reassociate(off)
+    constexpr int bm = 64, bn = 64, k = 4096, n = 12288;
+    if constexpr (grouped) {
+        constexpr uint group_rows = 8, cols = n / bn;
+        uint linear = tile.y * cols + tile.x;
+        uint first = linear / (group_rows * cols) * group_rows;
+        uint height = min(group_rows, (uint(rows) + bm - 1) / bm - first);
+        uint local = linear % (group_rows * cols);
+        tile = uint2(local / height, first + local % height);
+    }
+    int row = int(tile.y) * bm, col = int(tile.x) * bn;
+    using Matrix = tensor<device int8_t, dextents<int, 2>, tensor_inline>;
+    auto a = Matrix(x, dextents<int, 2>(k, rows)).slice(0, row);
+    auto weights = Matrix(w, dextents<int, 2>(k, 2*n));
+    constexpr int width = paired ? 2*bn : bn;
+    matmul2d<matmul2d_descriptor(bm, width, dynamic_extent, false, true),
+             execution_simdgroups<4>> op;
+    threadgroup int sums[2 * bm * bn];
+    using Shape = extents<int, width, bm>;
+    using Acc = tensor<threadgroup int, Shape, tensor_inline>;
+    auto g = weights.slice(0, paired ? 2 * col : col);
+    auto result = Acc(sums, Shape());
+    op.run(a, g, result);
+    if constexpr (!paired) {
+        auto u = weights.slice(0, col + n);
+        auto up = Acc(sums + bm * bn, Shape());
+        op.run(a, u, up);
+    }
+    SYNC;
+    int c = tid % bn;
+    float gs = ws[col+c], us = ws[col+c+n];
+    #pragma unroll
+    for (int r = tid / bn; r < bm; r += 128 / bn) {
+        if (row + r >= rows) continue;
+        float s = xs[row+r];
+        int index = r * width + c;
+        float gate = (float(sums[index]) * s) * gs;
+        float up = (float(sums[index + (paired ? bn : bm*bn)]) * s) * us;
+        dst[(row+r)*n+col+c] = pack(silu(gate)*up);
+    }
+}
+#define COMBINED(name, paired, grouped) \
+    template [[host_name(name)]] kernel void combined_gate<paired, grouped>( \
+        device int8_t*, device const float*, device int8_t*, device const float*, \
+        device ushort*, constant int&, uint2, uint)
+COMBINED("gate_dual", false, false);
+COMBINED("gate_dual_grouped", false, true);
+COMBINED("gate_paired", true, false);
+COMBINED("gate_paired_grouped", true, true);
+#undef COMBINED
+#endif

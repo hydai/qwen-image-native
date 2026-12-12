@@ -1,5 +1,6 @@
 #pragma once
 
+#include <dispatch/dispatch.h>
 #include <array>
 #include <cstring>
 #include <cstdio>
@@ -10,14 +11,82 @@
 namespace throughput {
 inline std::string experiment = "replay";
 inline void select(const std::string& name) {
-    if (name != "replay" && name != "control" && name != "rows" && name != "tiles" && name != "tuned")
-        throw std::runtime_error("Expected --dit-experiment replay, control, rows, tiles or tuned");
+    if (name != "replay" && name != "control" && name != "rows" && name != "tiles" && name != "tuned" &&
+        name != "gates" && name != "blocks" && name != "packed")
+        throw std::runtime_error("Expected --dit-experiment replay, control, rows, tiles, tuned, gates, blocks or packed");
     experiment = name;
 }
 
 enum class Kernel { Base, WideGeneric, Square, Wide, Tall };
 inline Kernel kernel = Kernel::Base;
 inline int replaced = 0;
+inline int packed_prefix = 0;
+inline int panels_uploaded = 0;
+inline double panel_upload_ms = 0;
+
+// Each 64-channel gate panel immediately precedes the matching up panel.
+// Copy straight from the mapped checkpoint to the final shared buffer.
+inline int8_t* upload_panels(const int8_t* gate_src, const int8_t* up_src) {
+    constexpr size_t panel = 64 * 4096;
+    constexpr size_t pairs = 12288 / 64;
+    auto start = GpuTimer::Clock::now();
+    int8_t* dst;
+    hipMalloc(&dst, 2*pairs*panel);
+    dispatch_apply(4, DISPATCH_APPLY_AUTO, ^(size_t part) {
+        for (size_t j = part*(pairs/4); j < (part+1)*(pairs/4); ++j) {
+            memcpy(dst + 2*j*panel, gate_src + j*panel, panel);
+            memcpy(dst + (2*j+1)*panel, up_src + j*panel, panel);
+        }
+    });
+    panel_upload_ms += std::chrono::duration<double, std::milli>(GpuTimer::Clock::now()-start).count();
+    ++panels_uploaded;
+    return dst;
+}
+
+inline void packed_gate(const int8_t* x, const float* xs, const int8_t* w, const float* ws,
+                        uint16_t* dst, int m, bool prefix) {
+    if (prefix) ++packed_prefix;
+    else ++replaced;
+    metal::dispatch("gate_paired_grouped", MTLSizeMake(12288/64, (m+63)/64, 1),
+                    MTLSizeMake(128, 1, 1), true, x, xs, w, ws, dst, m);
+}
+
+// Per-block probes select the image gate/up only. The prefix, remaining
+// projections and ordinary denoising pass keep their production paths.
+enum class Gate { Base, Square, Dual, DualGrouped, Paired, PairedGrouped, Repeat };
+inline constexpr const char* gate_names[] = {
+    "base", "square", "dual", "dual_grouped", "paired", "paired_grouped", "repeat"
+};
+inline Gate gate = Gate::Base;
+inline int8_t* capture_codes = nullptr;
+inline float* capture_scales = nullptr;
+inline const int8_t* paired_panel = nullptr;
+inline int gate_calls = 0;
+inline bool paired(Gate g) { return g == Gate::Paired || g == Gate::PairedGrouped; }
+
+inline bool try_gate(const void* x, const float* xs, const void* w, const float* ws, void* dst,
+                     int m, int n, int k, Kernel& variant) {
+    if (experiment != "blocks" && experiment != "gates") return false;
+    if (k != 4096 || n != 12288) throw std::runtime_error("Unexpected image MLP shape");
+    ++gate_calls;
+    if (capture_codes) {
+        hipDeviceSynchronize();
+        std::memcpy(capture_codes, x, size_t(m)*k);
+        std::memcpy(capture_scales, xs, size_t(m)*sizeof(float));
+    }
+    if (gate == Gate::Base || gate == Gate::Repeat) return false;
+    if (gate == Gate::Square) {
+        variant = Kernel::Square;
+        return false;
+    }
+    const bool combined = paired(gate);
+    if (combined && !paired_panel) throw std::runtime_error("Missing paired weights");
+    auto name = combined ? (gate == Gate::Paired ? "gate_paired" : "gate_paired_grouped")
+                         : (gate == Gate::Dual ? "gate_dual" : "gate_dual_grouped");
+    metal::dispatch(name, MTLSizeMake(n/64, (m+63)/64, 1), MTLSizeMake(128, 1, 1), true,
+                    x, xs, combined ? paired_panel : w, ws, dst, m);
+    return true;
+}
 
 struct Shape {
     const char* name;
@@ -74,6 +143,13 @@ inline void observe(const char* name, const int8_t* codes, const float* scales, 
 }
 
 inline void end_step() {
+    if (experiment == "packed") {
+        if (replaced != 32 || packed_prefix != 32 || panels_uploaded != 32)
+            throw std::runtime_error("Incomplete paired gate/up path");
+        replaced = 0;
+        if (step == 7)
+            printf("[check] paired_image=256 paired_prefix=32 paired_weights=32 upload_ms=%.3f\n", panel_upload_ms);
+    }
     if (experiment == "tuned") {
         if (replaced != 32) throw std::runtime_error("Expected 32 specialized gate/up products per step");
         replaced = 0;

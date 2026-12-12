@@ -83,6 +83,8 @@ static void project(const void* x, const float* xs, const void* w, const float* 
     if (!group && metal_has_int8_matmul()) {
 #ifdef QWEN_METAL_THROUGHPUT_BENCH
         auto variant = throughput::kernel;
+        if (m == 8664 && op == GateUp && throughput::try_gate(x, xs, w, ws, out, m, n, k, variant))
+            return;
         if (m == 8664 && op == GateUp && throughput::experiment == "tuned") {
             variant = throughput::Kernel::Square;
             ++throughput::replaced;

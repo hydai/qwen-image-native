@@ -18,6 +18,7 @@ All experiments below have M5 Max measurements. A matched M4 run is still open. 
 | [8 · DiT throughput](#experiment-8--dit-throughput) | Repeated tiles, live INT8 products, real projections, BF16 SDPA and full blocks | Four live raw products alone took 32.67–34.91 ms per block. The 10 s target allows at most 25.32 ms per block at the measured non-DiT cost. |
 | [9 · Exact reuse](#experiment-9--exact-reuse) | Full INT8 image rows at matching positions and layers across adjacent steps | Zero identical rows in 7,762,944 comparisons. Skip a previous-step row cache for this workload. |
 | [10 · Projection tiles](#experiment-10--projection-tiles) | Fixed epilogues and direct traversal at 64×64, 64×128 and 128×64 | 64×64 gate/up saved 0.76 s on average across four pairs. Two wins, one tie and one regression. Keep this in the benchmark. |
+| [11 · Paired gate/up](#experiment-11--paired-gateup) | Adjacent 64-channel panels, 32-block replay and coalesced weight upload | The grouped 64×128 paired tile reduced median matched gate time by 14.94% and matched block time by 3.63%. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -694,4 +695,63 @@ for run in control-a tuned-a tuned-b control-b tuned-c control-c control-d tuned
     cmp "$out/control-a.png" "$out/$run.png" || break
     grep '^real ' "$out/$run.log"
 done
+```
+
+## Experiment 11 · paired gate/up
+
+Can faster gate/up products reduce the cost of the full block without changing the output? Experiment 10 sampled two blocks, and the earlier [paired experiment](../README.md#dit-operator-and-command-buffer-experiments) interleaved 32 rows of each weight matrix. This trial interleaves 64 rows of gate and 64 rows of up for a single 64×128 product, with one barrier before SwiGLU. The two original scale vectors keep their checkpoint order. The activation scale is applied first, then the weight scale. The grouped version visits up to eight adjacent token tiles before switching weight panels.
+
+### Matched step-two replay
+
+The `gates` mode captures the exact INT8 codes and row scales at each of the 32 image MLPs. The `blocks` mode restores the same incoming BF16 residual for each complete block, including attention, both MLP products, quantization and residual updates. Each mode advances to the next block using the reference path. Replays cannot feed errors into later blocks. The benchmark allocates scratch space and copies the paired weights outside the timed interval. Timed intervals include host encoding and waiting for the GPU.
+
+Each case runs an untimed pass in block 0 and four timed passes per block. The starting case rotates by block. Each rotation is paired with its reverse. The two controls run the same kernel in different positions. For each block, take the mean of the two control medians and compare each candidate's median to that reference. The table shows the median percentage reduction over 32 such comparisons and the interquartile range. The last column counts blocks where the candidate beat **both** controls.
+
+| Scope | Candidate | Median saving | Middle 50% | Wins / 32 |
+| --- | --- | ---: | ---: | ---: |
+| Gate/up | Specialized 64×64 from experiment 10 | 7.62% | 6.94–8.19% | 32 |
+| Gate/up | Two 64×64 products, one barrier | −0.20% | −0.81–1.43% | 9 |
+| Gate/up | Two products, grouped traversal | 2.29% | 1.50–4.13% | 28 |
+| Gate/up | Paired 64×128 | 13.95% | 13.00–15.14% | 32 |
+| Gate/up | Paired 64×128, grouped traversal | 14.94% | 14.06–16.12% | 32 |
+| Full block | Specialized 64×64 | 2.26% | 0.35–3.43% | 22 |
+| Full block | Paired 64×128, grouped traversal | 3.63% | 1.67–5.68% | 26 |
+
+All 896 isolated and 512 full-block timed executions passed the BF16 SwiGLU comparison. Full-block outputs also matched the reference residual byte for byte. The median absolute gap between duplicate controls was 0.83% for gate/up and 1.51% for the full block. Their respective reference medians were 19.084 ms and 120.487 ms. The GPU ran at different rates between these sessions. Use the comparisons within the same block, and exclude the instrumented processes from single-image latency.
+
+### Fresh processes
+
+Reordering the 32 layers in scratch buffers took 255.42 ms during the gate replay and 585.29 ms during the separate block replay. The `packed` experiment instead copies four disjoint groups of weight panels directly from the mapped checkpoint into the final buffer at load time. It verifies 32 weight uploads, 32 prefix projections and 256 image projections per generation. All outputs use the original eight-step schedule. On the Kyoto prompt with 157 prefix tokens, Metal API Validation ran to completion and the packed output matched the existing reference PNG (SHA-256 prefix `6111f2bb63f1d37e`).
+
+A uses the ordinary `control` image path with the latency trial enabled. B selects `packed` with the same binary, Tokyo seed 42, a fresh process per image, shared file cache, no warm-up and no profiler. The timings include the weight upload. Each output matched the Tokyo reference PNG. The sampled peak Metal allocation was 10.354 GiB in all eight runs.
+
+| Order | A wall (s) | B wall (s) | A DiT (s) | B DiT (s) | A setup (s) | B setup (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| AB | 33.74 | 28.72 | 27.1876 | 24.0574 | 3.4772 | 0.9477 |
+| BA | 41.98 | 36.60 | 34.4761 | 31.6214 | 3.3118 | 1.1587 |
+| BA | 41.70 | 39.48 | 36.1415 | 33.6720 | 1.3651 | 1.4295 |
+| AB | 43.75 | 41.89 | 37.9965 | 36.6334 | 1.3166 | 1.2635 |
+| Mean | 40.2925 | 36.6725 | 33.9504 | 31.4961 | 2.3677 | 1.1999 |
+
+All four pairs favored B. The mean DiT saving was 2.4544 s (7.23%) and the mean wall saving was 3.6200 s (8.98%). Setup contributed 1.1678 s of the mean difference. In the last two pairs setup differed by less than 65 ms per pair. The average wall saving in those two was 2.04 s. Control times drifted by over 10 s, so retain this in the dedicated benchmark and avoid extrapolating the savings to the fastest run from experiment 7. Only the combined gate/up checkpoint was tested.
+
+### Reproduction
+
+After building the experiment 8 target, run the following from the directory with the checkpoints and prepared inputs. The analysis checks sample counts and the reference hash before reporting medians.
+
+```bash
+out=$(mktemp -d build/dit-blocks.XXXXXX)
+mkdir "$out/pairs"
+bin=./build/bench_dit_throughput
+args=(--mode generate --width 1824 --height 1216 --steps 8 --metal-latency-trial --ref-dir build/tokyo-1824)
+for mode in gates blocks; do
+    "$bin" "${args[@]}" --dit-experiment "$mode" --out-png "$out/$mode.png" \
+        --json-out "$out/$mode.json" > "$out/$mode.log" 2>&1 || break
+done
+for run in control-a packed-a packed-b control-b packed-c control-c control-d packed-d; do
+    /usr/bin/time -p "$bin" "${args[@]}" --dit-experiment "${run%-*}" \
+        --out-png "$out/pairs/$run.png" --json-out "$out/pairs/$run.json" \
+        > "$out/pairs/$run.log" 2>&1 || break
+done
+python3 tools/analyze_dit_blocks.py "$out/gates.log" "$out/blocks.log" --pairs "$out/pairs"
 ```
