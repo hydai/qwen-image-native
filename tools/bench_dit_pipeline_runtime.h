@@ -11,6 +11,17 @@ static Pipeline states[Count][4];
 static bool active;
 static int calls;
 
+#ifdef QWEN_METAL_STRIDE_BENCH
+static int prefix_qkv, prefix_gate, padded_qkv, padded_gate;
+static const char* stride_name(Mode m, int i) {
+    if (i == 0 && padded(m,false)) return "qkv_pad";
+    if (i == 2 && padded(m,true)) return "gate_pad";
+    if (m == View && i == 0) return "qkv_view";
+    if (m == View && i == 2) return "gate_view";
+    return functions[i];
+}
+#endif
+
 #ifdef QWEN_METAL_STORE_BENCH
 static int prefix_qkv, prefix_gate, vector_gate, vector_down, scalar_down;
 static const char* store_name(Mode m, int i) {
@@ -25,14 +36,18 @@ void prepare() {
     if (@available(macOS 26.0, *)) {
         auto& c = ctx();
         for (int m = 0; m < Count; ++m) {
-#ifndef QWEN_METAL_STORE_BENCH
+#if !defined(QWEN_METAL_STORE_BENCH) && !defined(QWEN_METAL_STRIDE_BENCH)
             if (!sweep && m != Base && m != selected) continue;
 #endif
             for (int i = 0; i < 4; ++i) {
-#ifdef QWEN_METAL_STORE_BENCH
+#if defined(QWEN_METAL_STORE_BENCH) || defined(QWEN_METAL_STRIDE_BENCH)
                 // Prepare the same set in every process, including the control.
+#ifdef QWEN_METAL_STRIDE_BENCH
+                NSString* name = @(stride_name(Mode(m),i));
+#else
                 NSString* name = @(store_name(Mode(m),i));
-                if (!supports_threadgroup(name,128)) fail(@"Missing store pipeline");
+#endif
+                if (!supports_threadgroup(name,128)) fail(@"Missing projection pipeline");
                 Pipeline p = c.pipelines[name];
                 const bool fixed = false;
 #else
@@ -96,9 +111,23 @@ static Pipeline choose(const char* name, Pipeline original) {
     }
     return original;
 #else
-    if (!active) return original;
     for (int i = 0; i < 4; ++i) {
         if (strcmp(name,functions[i])) continue;
+#ifdef QWEN_METAL_STRIDE_BENCH
+        if (i == 0 || i == 2) {
+            // The prefix runs once before begin_image. Paired diagnostics
+            // always start with the base warm-up and share its prefix.
+            if (!active) {
+                if (current != (paired || sweep ? Base : selected)) fail(@"Unexpected prefix mode");
+                (i == 0 ? prefix_qkv : prefix_gate)++;
+            }
+            if (original != states[Base][i] || !states[current][i])
+                fail(@"Unexpected fused stride pipeline");
+            if (padded(current,i == 2)) (i == 0 ? padded_qkv : padded_gate)++;
+            if (!active) return states[current][i];
+        }
+#endif
+        if (!active) return original;
         if (calls % 4 != i || original != states[Base][i] || !states[current][i])
             fail(@"Unexpected pipeline dispatch");
         ++calls;
@@ -113,6 +142,12 @@ void end_image() {
         fail(@"Incomplete projection coverage");
     active = false;
     ++forwards;
+#ifdef QWEN_METAL_STRIDE_BENCH
+    if (prefix_qkv != 32 || prefix_gate != 31) fail(@"Unexpected fused prefix coverage");
+    if (step == 7 && forwards == (paired ? 34 : 8))
+        printf("[stride] prefix_qkv=%d prefix_gate=%d qkv_pad=%d gate_pad=%d\n",
+               prefix_qkv,prefix_gate,padded_qkv,padded_gate);
+#endif
 #ifdef QWEN_METAL_STORE_BENCH
     if (prefix_qkv != 32 || prefix_gate != 31) fail(@"Unexpected fused prefix coverage");
     if (step == 7 && forwards == (paired ? 34 : 8))

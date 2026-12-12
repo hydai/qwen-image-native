@@ -7,7 +7,7 @@ from pathlib import Path
 from statistics import mean, median
 
 from analyze_dit_pipeline import check_pipelines, paired_processes
-from bench_dit_sustained import CASES, FIELDS, FILES, LAYOUTS, PIPELINES, PREFIXES, STORES, TE_CASES, TOKYO, digest, write
+from bench_dit_sustained import CASES, FIELDS, FILES, LAYOUTS, PIPELINES, PREFIXES, STORES, STRIDES, TE_CASES, TOKYO, digest, write
 
 
 def require(condition, what):
@@ -126,7 +126,7 @@ def check_layout(log, case):
 
 
 def check_generation(meta, log, case, events):
-    pipeline = STORES.get(case) or PIPELINES.get(case)
+    pipeline = STRIDES.get(case) or STORES.get(case) or PIPELINES.get(case)
     fused = case in ("F", "M") or case in TE_CASES or pipeline is not None
     expected = dict(
         width=1824,
@@ -149,9 +149,12 @@ def check_generation(meta, log, case, events):
     require(meta.get("dit_experiment") == mode, "Unexpected experiment")
     require(meta.get("pipeline_experiment") == pipeline, "Unexpected pipeline experiment")
     if pipeline:
-        check_pipelines(log, pipeline, case in STORES)
+        check_pipelines(log, pipeline, case in STORES, case in STRIDES)
     else:
-        require("[pipeline" not in log and "[stores]" not in log, "Unexpected pipeline instrumentation")
+        require(
+            "[pipeline" not in log and "[stores]" not in log and "[stride]" not in log,
+            "Unexpected pipeline instrumentation",
+        )
     lib = "metallib" if case == "M" else "source"
     markers = (
         "Apple M5 Max",
@@ -415,6 +418,8 @@ def analyze(folder):
         report["paired_layout"] = pairs
     if pairs := paired_processes(results, "O", STORES):
         report["paired_stores"] = pairs
+    if pairs := paired_processes(results, "0", STRIDES):
+        report["paired_stride"] = pairs
     return report
 
 
@@ -455,7 +460,9 @@ if __name__ == "__main__":
         print(f"{paired['candidate']} minus L, median paired difference in seconds")
         for key, value in paired["median_delta"].items():
             print(f"{key:8} {value:+.4f} s, {paired['wins'][key]}/{len(paired['pairs'])} wins")
-    for key, control in (("paired_pipeline", "D"), ("paired_layout", "Q"), ("paired_stores", "O")):
+    for key, control in (
+        ("paired_pipeline", "D"), ("paired_layout", "Q"), ("paired_stores", "O"), ("paired_stride", "0")
+    ):
         if key not in report:
             continue
         paired = report[key]

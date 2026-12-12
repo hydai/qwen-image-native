@@ -1,10 +1,11 @@
 """Offline checks for Metal pipeline replay and fresh-process comparisons."""
 import unittest
 
-from bench_dit_sustained import CASES, STORES
+from bench_dit_sustained import CASES, STORES, STRIDES
 from analyze_dit_pipeline import (
     ARMS,
     STORE_ARMS,
+    STRIDE_ARMS,
     KERNELS,
     blocks,
     check_pipelines,
@@ -73,6 +74,66 @@ def store_states():
                 f"bytes={16384 if i == 1 else 32768}"
             )
     return "\n".join(rows) + "\n[stores] prefix_qkv=32 prefix_gate=31 "
+
+
+def stride_states(qkv, gate):
+    rows = []
+    for mode, q, g in (
+        ("base", KERNELS[0], KERNELS[2]),
+        ("view", "qkv_view", "gate_view"),
+        ("qkvpad", "qkv_pad", KERNELS[2]),
+        ("gatepad", KERNELS[0], "gate_pad"),
+        ("bothpad", "qkv_pad", "gate_pad"),
+    ):
+        for i, kernel in enumerate((q, KERNELS[1], g, KERNELS[3])):
+            rows.append(
+                f"[pipeline-state] mode={mode} kernel={kernel} simd=32 max=1024 required=0x0x0 "
+                f"bytes={16384 if i == 1 else 32768}"
+            )
+    rows.append(f"[stride] prefix_qkv=32 prefix_gate=31 qkv_pad={qkv} gate_pad={gate}")
+    return "\n".join(rows) + "\n"
+
+
+class StrideTests(unittest.TestCase):
+    def test_stride_sweeps(self):
+        for shift, mode in ((0, "sweep"), (4, "sweep-shift")):
+            log = (
+                stride_states(256, 256) + sweep_records(shift, STRIDE_ARMS)
+                + f"\n[pipeline] mode={mode} forwards=8 samples=32 projections=4096\n"
+            )
+            check_pipelines(log, mode, stride=True)
+            rows = blocks(log, shift, STRIDE_ARMS)
+            self.assertEqual(len(rows), 32)
+            for old, new in (
+                ("qkv_view", "qkv_pad"), ("gate_pad", "gate_view"),
+                ("gate_pad=256", "gate_pad=287"), ("[stride]", "[stride] [stride]"),
+            ):
+                with self.assertRaises(ValueError):
+                    check_pipelines(log.replace(old, new, 1), mode, stride=True)
+
+    def test_stride_launches_count_prefix(self):
+        for tag, counts in zip("01234", [(0, 0), (0, 0), (288, 0), (0, 287), (288, 287)]):
+            mode = STRIDES[tag]
+            self.assertEqual(CASES[tag], ("bench_dit_stride", "--dit-fused", "--pipeline-experiment", mode))
+            log = stride_states(*counts) + f"[pipeline] mode={mode} forwards=8 samples=0 projections=1024\n"
+            check_pipelines(log, mode, stride=True)
+            for bad in (log.replace("prefix_gate=31", "prefix_gate=32"), log + "[stores] wrong"):
+                with self.assertRaises(ValueError):
+                    check_pipelines(bad, mode, stride=True)
+            with self.assertRaises(ValueError):
+                check_pipelines(log, mode)
+
+    def test_stride_matched_trajectory_uses_dense_prefix(self):
+        for mode, counts in (
+            ("view", (0, 0)), ("qkvpad", (544, 0)), ("gatepad", (0, 544)), ("bothpad", (544, 544))
+        ):
+            log = (
+                stride_states(*counts) + step_records().replace("mode=cap", "mode=" + mode)
+                + f"\n[pipeline] mode=steps-{mode} forwards=34 samples=0 projections=4352\n"
+            )
+            check_pipelines(log, "steps-" + mode, stride=True)
+            with self.assertRaises(ValueError):
+                check_pipelines(log.replace(f"gate_pad={counts[1]}", "gate_pad=575"), "steps-" + mode, stride=True)
 
 
 class StoreTests(unittest.TestCase):

@@ -6,11 +6,12 @@ from pathlib import Path
 import re
 from statistics import mean, median
 
-from bench_dit_sustained import PIPELINES, STORES, TOKYO, digest, write
+from bench_dit_sustained import PIPELINES, STORES, STRIDES, TOKYO, digest, write
 
 MODES = tuple(PIPELINES.values())
 ARMS = (*MODES, "repeat")
 STORE_ARMS = (*STORES.values(), "repeat")
+STRIDE_ARMS = (*STRIDES.values(), "repeat")
 KERNELS = ("qkv_local_grouped", "project_int8", "gate_paired_grouped", "project_int8_wide_down")
 PROJECTIONS = ("qkv", "out", "gate", "down")
 METRICS = (*PROJECTIONS, "projections", "sdpa", "wall")
@@ -36,17 +37,37 @@ def check_stores(log, target, sweep, steps):
     require(log.splitlines().count(marker) == log.count("[stores]") == 1, "Invalid MLP stores or fused prefix")
 
 
-def check_pipelines(log, mode, stores=False):
+def check_stride(log, target, sweep, steps):
+    # The cached prefix is dense for sweeps and paired trajectories. Single
+    # launches use just one layout, including the last prefix-only QKV.
+    def count(arm, prefix):
+        if sweep:
+            return 2 * 32 * 4
+        if target not in (arm, "bothpad"):
+            return 0
+        return 17 * 32 if steps else 8 * 32 + prefix
+
+    qkv, gate = count("qkvpad", 32), count("gatepad", 31)
+    marker = f"[stride] prefix_qkv=32 prefix_gate=31 qkv_pad={qkv} gate_pad={gate}"
+    require(log.splitlines().count(marker) == log.count("[stride]") == 1, "Invalid weight stride coverage")
+
+
+def check_pipelines(log, mode, stores=False, stride=False):
     sweep = mode in ("sweep", "sweep-shift")
     steps = mode.startswith("steps-")
     target = mode.removeprefix("steps-")
-    modes = STORE_ARMS[:-1] if stores else MODES
+    require(not (stride and stores), "Conflicting projection experiments")
+    modes = STRIDE_ARMS[:-1] if stride else STORE_ARMS[:-1] if stores else MODES
     require(sweep or target in modes[int(steps) :], "Unknown pipeline mode")
     if stores:
         check_stores(log, target, sweep, steps)
     else:
         require("[stores]" not in log, "Unexpected MLP store instrumentation")
-    expected = modes if sweep or stores else ("base", target) if target != "base" else ("base",)
+    if stride:
+        check_stride(log, target, sweep, steps)
+    else:
+        require("[stride]" not in log, "Unexpected weight stride instrumentation")
+    expected = modes if sweep or stores or stride else ("base", target) if target != "base" else ("base",)
     lines = re.findall(r"^\[pipeline-state\] (.+)$", log, re.M)
     require(len(lines) == log.count("[pipeline-state]") == len(expected) * 4, "Incomplete pipeline states")
     for i, line in enumerate(lines):
@@ -55,6 +76,12 @@ def check_pipelines(log, mode, stores=False):
             kernel = "guvec4"
         if name in ("down4", "both4", "down1") and i % 4 == 3:
             kernel = "tgwide" if name == "down1" else "down_v4"
+        if name == "view" and i % 4 in (0, 2):
+            kernel = "qkv_view" if i % 4 == 0 else "gate_view"
+        if name in ("qkvpad", "bothpad") and i % 4 == 0:
+            kernel = "qkv_pad"
+        if name in ("gatepad", "bothpad") and i % 4 == 2:
+            kernel = "gate_pad"
         maximum = 128 if name in ("cap", "all") else 1024
         shape = "128x1x1" if name in ("fixed", "all") else "0x0x0"
         memory = 16384 if i % 4 == 1 else 32768
@@ -201,7 +228,7 @@ def paired_processes(runs, control="D", modes=PIPELINES):
     )
 
 
-def analyze(path, stores=False):
+def analyze(path, stores=False, stride=False):
     meta = json.loads(path.with_suffix(".json").read_text())
     mode = meta["pipeline_experiment"]
     log = path.read_text()
@@ -234,7 +261,7 @@ def analyze(path, stores=False):
         ),
         "Unexpected fixture or instrumentation",
     )
-    if stores:
+    if stores or stride:
         require(
             meta["backend"] == "metal" and not meta["dit_mlp_row_quant"]
             and meta["fa_variant"] == meta["fa_i4_mode"] == meta["i4_mask"] == 0
@@ -242,25 +269,35 @@ def analyze(path, stores=False):
             and "sigmas=9 (steps=8) noise=554496" in log,
             "Expected eight W8A8 image steps with the default quantizer",
         )
-    check_pipelines(log, mode, stores)
+    check_pipelines(log, mode, stores, stride)
     if mode.startswith("steps-"):
         return dict(mode=mode, **matched_steps(log, mode[6:], meta["dit_step_ms"]))
     require(mode.startswith("sweep"), "Use analyze_dit_sustained.py for fresh processes")
-    arms = STORE_ARMS if stores else ARMS
+    arms = STRIDE_ARMS if stride else STORE_ARMS if stores else ARMS
     results = blocks(log, 4 if mode == "sweep-shift" else 0, arms)
     report = dict(mode=mode, blocks=results, summary=summarize(results, arms))
     if stores:
         report["down4_vs_down1"] = down_width(results)
+    if stride:
+        # Both use an explicit K slice, so this comparison isolates the pitch.
+        report["padding_vs_view"] = {}
+        for metric in ("qkv", "gate", "projections", "wall"):
+            pairs = [(r["ms"]["view"][metric], r["ms"]["bothpad"][metric]) for r in results]
+            report["padding_vs_view"][metric] = dict(
+                saving_pct=median(100 * (v - p) / v for v, p in pairs), wins=sum(p < v for v, p in pairs)
+            )
     return report
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
-    parser.add_argument("--stores", action="store_true", help="Check bench_dit_stores kernels and prefix coverage")
+    family = parser.add_mutually_exclusive_group()
+    family.add_argument("--stride", action="store_true", help="Check bench_dit_stride kernels and prefix coverage")
+    family.add_argument("--stores", action="store_true", help="Check bench_dit_stores kernels and prefix coverage")
     parser.add_argument("--json-out", type=Path)
     args = parser.parse_args()
-    result = analyze(args.log, args.stores)
+    result = analyze(args.log, args.stores, args.stride)
     if "steps" in result:
         print(
             f"Matched eight steps, base {result['base']:.4f} s, {result['mode']} {result['trial']:.4f} s, "
@@ -271,6 +308,8 @@ if __name__ == "__main__":
         for key, r in result["summary"].items():
             trials = " ".join(f"{arm} {v['saving_pct']:+.2f}/{v['wins']}" for arm, v in r["trials"].items())
             print(f"{key:12} {r['reference_ms']:7.3f} {r['control_gap_pct']:6.2f}     {trials}")
+        for metric, row in result.get("padding_vs_view", {}).items():
+            print(f"bothpad vs view {metric} {row['saving_pct']:+.2f}%, {row['wins']}/32 wins")
         if width := result.get("down4_vs_down1"):
             print(f"down4 vs down1: median saving {width['saving_pct']:+.2f}%, {width['wins']}/32 wins")
     if args.json_out:

@@ -39,6 +39,7 @@ All experiments below have M5 Max measurements. A matched M4 run is still open. 
 | [29 · DiT pipeline threadgroup sizes](#experiment-29--dit-pipeline-threadgroup-sizes) | Four descriptor settings with unchanged 128-thread dispatches | Capping at 128 saved 0.37% on the projection total in one sweep and cost 0.04% in the next. Two of four wall wins. Keep the default pipelines. |
 | [30 · Head-major attention and INT8 projection stores](#experiment-30--head-major-attention-and-int8-projection-stores) | Four layouts on the same latent, then two series of fresh launches | Matched DiT time fell 3.97%. The combination won 6/8 PNG pairs. Keep both changes in the benchmark. |
 | [31 · Fused MLP projection stores](#experiment-31--fused-mlp-projection-stores) | Gate/up, down, both and a scalar specialized down control | Down saved 5.62–6.51% in isolation. Four-channel down won 6/8 fresh PNG pairs. Keep it experimental. |
+| [32 · DiT weight row spacing](#experiment-32--dit-weight-row-spacing) | Fixed K views and 256-byte gaps in fused QKV and paired gate/up | Padding won 5/8 fresh PNG pairs but lost 6/8 matched DiT steps and cost 288 MiB. Keep the original layout. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -2610,4 +2611,131 @@ for arm in down4 both4; do
         --pipeline-experiment "$arm" --out-png "$out/kyoto-$arm.png"
     cmp "$out/kyoto-$arm.png" build/kyoto-fox-wagasa-semi-realistic.png
 done
+```
+
+## Experiment 32 · DiT weight row spacing
+
+Can we speed up the two largest fused projections by changing the distance between weight rows? An exploratory INT8 product test suggested trying a 256-byte gap. The dedicated `bench_dit_stride` target measures that gap on the actual QKV and paired gate/up kernels, including dequantization, normalization, RoPE, SwiGLU and output writes. Attention output, wide down, SDPA and the quantizers stay unchanged.
+
+| Launch | `--pipeline-experiment` | QKV | Gate/up | Extra weights across 32 layers |
+| --- | --- | --- | --- | ---: |
+| 0 | `base` | Original | Original | 0 |
+| 1 | `view` | 4096-byte slice | 4096-byte slice | 0 |
+| 2 | `qkvpad` | 4352-byte pitch | Original | 96 MiB |
+| 3 | `gatepad` | Original | 4352-byte pitch | 192 MiB |
+| 4 | `bothpad` | 4352-byte pitch | 4352-byte pitch | 288 MiB |
+
+The original uses a dynamic slice. Each new view exposes exactly 4096 INT8 values per row. A padded view leaves 256 additional bytes filled with `0x35` outside the reduction. Weights go directly from mapped checkpoint rows into their final shared buffers. Gate/up still interleaves 64-row panels. A fresh launch loads only its selected layouts and uses them for the prefix as well. Every configuration prepares the same pipeline set. The benchmark checks pipeline identity, projection order and the 32 QKV and 31 gate/up prefix calls. With both projections padded, a single generation uses 288 padded QKV and 287 padded gate/up calls.
+
+### Matched blocks
+
+We used the Tokyo seed-42 fixture at 1824×1216, eight steps, on an Apple M5 Max running macOS 26.7.3. Each sweep covers the 32 layers once. The second pass shifts the sampled steps by four. Each sampled block starts from an ordinary reference, then replays four rotated and reversed rounds of all five settings plus a duplicate control. The 1,536 replays matched the reference BF16 Q, K, V including prefix, attention output, SwiGLU and final residual byte for byte.
+
+Each cell shows the first and shifted sweep. The reference per block is the mean of the two control medians. Gap measures their absolute difference divided by that reference. Savings and gaps are medians across 32 blocks. Positive savings favor the trial. Wins require beating both controls. Operator timings synchronize the GPU, so block wall time includes those waits.
+
+| Metric | Mode | Base (ms) | Gap (%) | Saved (%) | Wins / 32 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| QKV | view | 13.74 / 13.25 | 4.98 / 6.49 | +3.99 / -1.86 | 12 / 5 |
+| QKV | qkvpad | 13.74 / 13.25 | 4.98 / 6.49 | +0.18 / -4.09 | 11 / 5 |
+| QKV | bothpad | 13.74 / 13.25 | 4.98 / 6.49 | -1.11 / -3.23 | 13 / 5 |
+| Gate/up | view | 23.35 / 23.43 | 1.49 / 2.90 | +0.57 / +0.98 | 14 / 16 |
+| Gate/up | gatepad | 23.35 / 23.43 | 1.49 / 2.90 | -1.09 / +0.34 | 8 / 10 |
+| Gate/up | bothpad | 23.35 / 23.43 | 1.49 / 2.90 | -1.11 / -0.18 | 4 / 7 |
+| Four projections | view | 54.63 / 54.15 | 2.52 / 3.46 | +0.50 / +0.09 | 13 / 7 |
+| Four projections | qkvpad | 54.63 / 54.15 | 2.52 / 3.46 | +0.19 / +0.27 | 15 / 10 |
+| Four projections | gatepad | 54.63 / 54.15 | 2.52 / 3.46 | +0.63 / +0.41 | 10 / 10 |
+| Four projections | bothpad | 54.63 / 54.15 | 2.52 / 3.46 | -0.75 / -0.44 | 9 / 7 |
+| Block wall | view | 101.39 / 103.96 | 2.90 / 4.08 | -0.01 / +2.13 | 10 / 15 |
+| Block wall | qkvpad | 101.39 / 103.96 | 2.90 / 4.08 | +0.36 / +0.90 | 10 / 12 |
+| Block wall | gatepad | 101.39 / 103.96 | 2.90 / 4.08 | -0.08 / +0.00 | 11 / 11 |
+| Block wall | bothpad | 101.39 / 103.96 | 2.90 / 4.08 | +0.10 / -1.36 | 11 / 10 |
+
+The direct comparison below holds the explicit logical extent fixed and changes only the physical row spacing. Wins compare the two medians within each sampled block.
+
+| Bothpad vs view | Saved (%) | Wins / 32 |
+| --- | ---: | ---: |
+| QKV | -5.00 / -0.60 | 14 / 15 |
+| Gate/up | -1.98 / -1.81 | 11 / 10 |
+| Four projections | -0.89 / -1.36 | 13 / 12 |
+| Block wall | +0.90 / -1.98 | 17 / 10 |
+
+### Whole DiT steps
+
+The paired trajectories share a dense text prefix within each process. Two warm-ups fill the cache and exercise both settings. Odd steps run in ABBA order and even steps run in BAAB order, with A the original. We average the two times per setting and total the eight means. The interval covers the full image forward pass through synchronization. All 64 measured passes and four warm-ups agreed on all 554,496 FP32 velocity elements for each step. Only the original advances Euler.
+
+| Mode | Base (s) | Trial (s) | Saved (%) | Wins / 8 | Base MHz | Trial MHz | Cycle savings (%) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| bothpad | 28.5153 | 28.7436 | -0.80 | 2 | 843.2 | 843.1 | -0.61 |
+| view | 26.4203 | 26.8369 | -1.58 | 2 | 885.7 | 872.8 | +0.17 |
+
+The two trajectories and 16 fresh launches produced 1,677 system-wide macmon samples at a requested 500 ms interval. The longest gap was 777.3 ms. We weight frequency by active time and estimate active cycles by integrating frequency times active fraction over each interval. This includes other GPU clients. For bothpad, shifting the measurement windows by ±250 ms gave a range of -1.11% to +0.08% in estimated cycle savings, including the original windows.
+
+### Fresh launches
+
+We chose the combined gap for the full cost check before starting the clean sweeps. The planned order was `04404004` followed by `40040440`, reversing each pair in the second half. A session interruption after five complete pairs left a matching PNG with no launch timestamps. We excluded it from timing and resumed from the beginning of pair six. The two independent traces cover `0440400440` and `040440`, respectively. No pair crosses the interruption. All processes share the OS file cache. All use the same benchmark binary, W8A8, fused DiT, native VAE mid attention and all five MPS upsampling stages. Warm-up, profiling and validation are off. PNG time covers process launch through the save marker. Wall time includes exit.
+
+| Run | Setup (s) | DiT (s) | GPU MHz | Billion cycles | VAE (s) | PNG (s) | Exit (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 01-0 | 0.953 | 26.1996 | 920.8 | 23.811 | 3.442 | 31.102 | 31.16 |
+| 02-4 | 1.683 | 24.8541 | 965.2 | 23.839 | 2.847 | 29.862 | 29.89 |
+| 03-4 | 0.878 | 26.9966 | 891.0 | 23.910 | 2.777 | 30.957 | 30.99 |
+| 04-0 | 0.900 | 25.9549 | 924.4 | 23.828 | 2.903 | 30.166 | 30.20 |
+| 05-4 | 1.296 | 26.2752 | 911.9 | 23.738 | 2.912 | 30.951 | 31.00 |
+| 06-0 | 1.286 | 26.9496 | 904.2 | 24.031 | 3.300 | 32.018 | 32.07 |
+| 07-0 | 1.740 | 28.3594 | 910.1 | 25.257 | 3.035 | 33.714 | 33.77 |
+| 08-4 | 1.520 | 27.0534 | 916.5 | 24.262 | 3.113 | 32.226 | 32.27 |
+| 09-4 | 1.496 | 26.8242 | 913.4 | 24.063 | 3.043 | 31.979 | 32.02 |
+| 10-0 | 1.486 | 26.8721 | 888.0 | 23.655 | 3.135 | 32.808 | 33.04 |
+| 11-0 | 1.185 | 28.1245 | 880.8 | 24.501 | 3.063 | 32.852 | 32.91 |
+| 12-4 | 1.719 | 27.5255 | 915.4 | 24.353 | 3.047 | 32.884 | 32.94 |
+| 13-0 | 1.446 | 26.3852 | 911.3 | 23.831 | 3.240 | 31.680 | 31.74 |
+| 14-4 | 1.471 | 29.6591 | 873.0 | 25.745 | 2.999 | 34.643 | 34.68 |
+| 15-4 | 1.335 | 28.1034 | 902.7 | 25.075 | 3.230 | 33.153 | 33.20 |
+| 16-0 | 1.766 | 30.3139 | 840.2 | 25.348 | 3.548 | 36.239 | 36.29 |
+
+Each pair consists of adjacent launches. Savings below are the original minus the padded process, so a negative value is a slowdown.
+
+| Interval | Base | Bothpad | Mean saved | Median saved | Wins / 8 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Setup (s) | 1.3452 | 1.4248 | -0.0796 | -0.0098 | 3 |
+| DiT (s) | 27.3949 | 27.1614 | +0.2335 | +0.6367 | 6 |
+| DiT billion cycles | 24.2826 | 24.3731 | -0.0905 | +0.0599 | 4 |
+| VAE (s) | 3.2081 | 2.9960 | +0.2122 | +0.1833 | 7 |
+| PNG (s) | 32.5725 | 32.0820 | +0.4905 | +0.9475 | 5 |
+| Exit (s) | 32.6475 | 32.1238 | +0.5237 | +1.0450 | 5 |
+
+Keep the original row layout. Padding saved 0.490 s on average through PNG (1.51%, five wins in eight pairs), with different results by launch order. It averaged 0.067 s slower when the original ran first and 1.048 s faster when the padded process ran first. The padded runs averaged 911.1 MHz during DiT versus 897.5 MHz for the original. The unchanged VAE also contributed 0.212 s of the observed difference. The paired DiT trajectory at almost identical frequencies took 0.80% longer with padding. Both sweeps had slower median QKV and gate/up times than the tight view. These results do not justify spending 288 MiB more on the weights.
+
+The first four pairs saved +0.751 s on average through PNG. The last four saved +0.230 s. Omitting each pair in turn placed mean savings between +0.120 and +0.984 s. QKV and gate/up together accounted for a median 38.29% and 36.04% of profiled control block time in the two sweeps.
+
+The fastest of the 16 launches (02-4) took 29.862 s through PNG, including 24.8541 s of DiT. Holding the other 5.008 s fixed leaves 4.992 s for DiT to hit 10 s. That requires a 79.9% cut in DiT time.
+
+### Verification and reproduction
+
+All 22 Tokyo outputs with complete records matched the reference PNG byte for byte, including two separate launches of the production source and metallib binaries. The padded Kyoto run with a 157-token prefix also matched under Metal API validation. The default Metal compiler IR matched the parent after normalizing input paths and the names of the two template-local threadgroup arrays. Only the benchmark instantiates the four new pipeline entry points.
+
+Use the prepared Tokyo and Kyoto fixtures, macOS 26 SDK, Bash, Python 3.11 or newer and macmon. The diagnostic JSON totals include replay and verification. Use the fresh series for time to PNG. The commands below run the full planned order without interruption.
+
+```bash
+set -e
+unset MTL_DEBUG_LAYER
+make -j4 build/bench_dit_stride build/qwen_image_native build/qwen_image_native_metallib
+python3 -B -m unittest discover -s tools -p 'test_*.py'
+out=$(mktemp -d build/dit-stride.XXXXXX)
+for mode in sweep sweep-shift steps-bothpad steps-view; do
+    ./build/bench_dit_stride --mode generate --ref-dir build/tokyo-1824 \
+        --width 1824 --height 1216 --steps 8 --metal-latency-trial --dit-fused \
+        --pipeline-experiment "$mode" --json-out "$out/$mode.json" --out-png "$out/$mode.png" \
+        > "$out/$mode.log" 2>&1
+    python3 -B tools/analyze_dit_pipeline.py --stride "$out/$mode.log" --json-out "$out/$mode-summary.json"
+done
+python3 -B tools/bench_dit_sustained.py "$out/fresh" --order 0440400440040440 --interval 500
+python3 -B tools/analyze_dit_sustained.py "$out/fresh" --json-out "$out/fresh-summary.json"
+MTL_DEBUG_LAYER=1 make test-metal
+MTL_DEBUG_LAYER=1 ./build/bench_dit_stride --mode generate --ref-dir build/kyoto-fox-wagasa-semi-realistic \
+    --width 1824 --height 1216 --steps 8 --metal-latency-trial --dit-fused \
+    --pipeline-experiment bothpad --out-png "$out/kyoto.png"
+cmp "$out/kyoto.png" build/kyoto-fox-wagasa-semi-realistic.png
+python3 -B tools/bench_dit_sustained.py "$out/production" --order FM --interval 500
+python3 -B tools/analyze_dit_sustained.py "$out/production"
 ```

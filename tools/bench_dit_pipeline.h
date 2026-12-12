@@ -6,6 +6,10 @@
 #include <string>
 #include <vector>
 
+#ifdef QWEN_METAL_STRIDE_BENCH
+#include "bench_dit_stride.h"
+#endif
+
 namespace dit_pipeline {
 #ifdef QWEN_METAL_STORE_BENCH
 // Same tile geometry and weights. Only image MLP projections can change.
@@ -18,7 +22,7 @@ inline const char* down_kernel(Mode m) {
     if (m == Down4 || m == Both4) return "down_v4";
     return m == Down1 ? "tgwide" : nullptr;
 }
-#else
+#elif !defined(QWEN_METAL_STRIDE_BENCH)
 // All variants use the production shader source, tile geometry and buffers.
 enum Mode { Base, Simd, Cap, Fixed, All, Count };
 inline constexpr const char* names[] = {"base", "simd", "cap", "fixed", "all"};
@@ -27,6 +31,12 @@ inline std::string experiment;
 inline Mode selected = Base, current = Base;
 inline bool sweep = false, paired = false;
 inline int step = 0, samples = 0, forwards = 0;
+#ifdef QWEN_METAL_STRIDE_BENCH
+// Diagnostic runs need both layouts. Fresh launches allocate only the
+// selected layout, so their setup includes the real weight upload cost.
+inline bool need_pad(bool gate) { return sweep || padded(selected,gate); }
+inline bool need_dense(bool gate) { return paired || !padded(selected,gate); }
+#endif
 inline constexpr int rounds = 4;
 inline constexpr int cases = Count + 1; // Include a duplicate default pipeline.
 

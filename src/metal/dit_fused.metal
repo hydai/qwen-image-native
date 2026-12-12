@@ -4,13 +4,16 @@
 // Keep both products in threadgroup storage until the pointwise epilogue.
 // The paired variant reads adjacent 64-row gate/up panels as a single RHS.
 // The dual variants keep the original checkpoint layout.
-template<bool paired, bool grouped>
+// Benchmark-only instantiations set a physical pitch and slice exactly k
+// logical elements per row. The generation path retains dynamic slices.
+template<bool paired, bool grouped, int gap = 0, size_t... shape>
 kernel void combined_gate(device int8_t* x BUF(0), device const float* xs BUF(1),
                           device int8_t* w BUF(2), device const float* ws BUF(3),
                           device ushort* dst BUF(4), constant int& rows BUF(5),
                           uint2 tile GROUP, uint tid LANE) {
     #pragma clang fp reassociate(off)
     constexpr int bm = 64, bn = 64, k = 4096, n = 12288;
+    static_assert(gap == 0 || (paired && gap > 0 && sizeof...(shape) == 2));
     if constexpr (grouped) {
         constexpr uint group_rows = 8, cols = n / bn;
         uint linear = tile.y * cols + tile.x;
@@ -22,14 +25,14 @@ kernel void combined_gate(device int8_t* x BUF(0), device const float* xs BUF(1)
     int row = int(tile.y) * bm, col = int(tile.x) * bn;
     using Matrix = tensor<device int8_t, dextents<int, 2>, tensor_inline>;
     auto a = Matrix(x, dextents<int, 2>(k, rows)).slice(0, row);
-    auto weights = Matrix(w, dextents<int, 2>(k, 2*n));
+    auto weights = Matrix(w, dextents<int, 2>(k + gap, 2*n));
     constexpr int width = paired ? 2*bn : bn;
     matmul2d<matmul2d_descriptor(bm, width, dynamic_extent, false, true),
              execution_simdgroups<4>> op;
     threadgroup int sums[2 * bm * bn];
     using Shape = extents<int, width, bm>;
     using Acc = tensor<threadgroup int, Shape, tensor_inline>;
-    auto g = weights.slice(0, paired ? 2 * col : col);
+    auto g = weights.slice<shape...>(0, paired ? 2 * col : col);
     auto result = Acc(sums, Shape());
     op.run(a, g, result);
     if constexpr (!paired) {
@@ -61,7 +64,8 @@ inline ushort attention_bf16(int dot, float xs, float ws) {
     return pack((float(dot) * xs) * ws);
 }
 
-template<bool grouped, bool shuffle, int vec = 1, uint panel = 8, bool fixed = false, int heads = 32>
+template<bool grouped, bool shuffle, int vec = 1, uint panel = 8, bool fixed = false, int heads = 32,
+         int gap = 0, size_t... shape>
 kernel void attention_qkv(device int8_t* x BUF(0), device const float* xs BUF(1),
                           device int8_t* weights BUF(2), device const float* ws BUF(3),
                           device ushort* q BUF(4), device ushort* key BUF(5), device ushort* val BUF(6),
@@ -70,6 +74,7 @@ kernel void attention_qkv(device int8_t* x BUF(0), device const float* xs BUF(1)
                           constant int& rows BUF(11), constant int& keys BUF(12), constant float& eps BUF(13),
                           uint2 tile GROUP, uint tid LANE) {
     constexpr int bm = 64, bn = 128, dim = 4096;
+    static_assert(gap == 0 || (gap > 0 && sizeof...(shape) == 2));
     if constexpr (grouped) {
         constexpr uint cols = 3 * heads;
         uint linear = tile.y * cols + tile.x;
@@ -84,7 +89,8 @@ kernel void attention_qkv(device int8_t* x BUF(0), device const float* xs BUF(1)
     int row = tile.y * bm, col = part * dim + h * bn;
     using Matrix = tensor<device int8_t, dextents<int, 2>, tensor_inline>;
     auto a = Matrix(x, dextents<int, 2>(dim, rows)).slice(0, row);
-    auto b = Matrix(weights, dextents<int, 2>(dim, 2*dim + heads*bn)).slice(0, col);
+    auto b = Matrix(weights, dextents<int, 2>(dim + gap, 2*dim + heads*bn))
+                 .slice<shape...>(0, col);
     matmul2d<matmul2d_descriptor(bm,bn,fixed ? dim : dynamic_extent,false,true), execution_simdgroups<4>> op;
     threadgroup int sums[bm * bn];
     using Shape = extents<int,bn,bm>;

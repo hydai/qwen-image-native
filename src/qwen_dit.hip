@@ -37,6 +37,9 @@ struct I4Proj {
 };
 
 struct QwenDiTBlock {
+#ifdef QWEN_METAL_STRIDE_BENCH
+    int8_t *stride_qkv = nullptr, *stride_gate = nullptr;
+#endif
     int8_t* d_w_qkv = nullptr;      // packed [12288/128, 4096/64, 128, 64] (fused Q, K, V!)
     float*  d_s_qkv = nullptr;      // [12288]
     float*  d_norm_q = nullptr;     // [128]
@@ -144,6 +147,9 @@ struct QwenImage21DiT {
         };
         f(d_txt_norm_w); f(d_txt_in1_w); f(d_txt_in2_w); f(d_img_in_w); f(d_proj_out_w);
         for (auto& B : blocks) {
+#ifdef QWEN_METAL_STRIDE_BENCH
+            f(B.stride_qkv); f(B.stride_gate);
+#endif
             f(B.d_w_qkv); f(B.d_s_qkv); f(B.d_norm_q); f(B.d_norm_k);
             f(B.d_w_out); f(B.d_s_out); f(B.d_w_gu); f(B.d_s_gu);
             f(B.d_w_mlp_out); f(B.d_s_mlp_out);
@@ -242,11 +248,14 @@ struct QwenImage21DiT {
             if (B.use_i4_qkv) {
                 load_i4_proj(B.i4_qkv, p + "attn.qkv", 12288, 4096, 128);
             } else {
-                B.d_w_qkv = pack_and_upload_i8_cat_n({
-                    {(const int8_t*)st_i8.data_ptr(p + "attn.to_q.weight"), 4096},
-                    {(const int8_t*)st_i8.data_ptr(p + "attn.to_k.weight"), 4096},
-                    {(const int8_t*)st_i8.data_ptr(p + "attn.to_v.weight"), 4096},
-                }, 4096, 128, 64);
+                const auto* q = static_cast<const int8_t*>(st_i8.data_ptr(p + "attn.to_q.weight"));
+                const auto* k = static_cast<const int8_t*>(st_i8.data_ptr(p + "attn.to_k.weight"));
+                const auto* v = static_cast<const int8_t*>(st_i8.data_ptr(p + "attn.to_v.weight"));
+#ifdef QWEN_METAL_STRIDE_BENCH
+                if (dit_pipeline::need_pad(false)) B.stride_qkv = dit_pipeline::upload_qkv(q, k, v);
+                if (dit_pipeline::need_dense(false))
+#endif
+                    B.d_w_qkv = pack_and_upload_i8_cat_n({{q, DIM}, {k, DIM}, {v, DIM}}, DIM, 128, 64);
                 B.d_s_qkv = upload_f32_cat({
                     {(const float*)st_i8.data_ptr(p + "attn.to_q.weight_scale"), 4096},
                     {(const float*)st_i8.data_ptr(p + "attn.to_k.weight_scale"), 4096},
@@ -269,7 +278,14 @@ struct QwenImage21DiT {
                 auto upload_pairs = throughput::upload_panels;
 #else
             } else if (fused) {
+#ifdef QWEN_METAL_STRIDE_BENCH
+                auto upload_pairs = [&](const int8_t* g, const int8_t* u) {
+                    if (dit_pipeline::need_pad(true)) B.stride_gate = dit_pipeline::upload_gate(g, u);
+                    return dit_pipeline::need_dense(true) ? metal_upload_gate_pairs(g, u) : nullptr;
+                };
+#else
                 auto upload_pairs = metal_upload_gate_pairs;
+#endif
 #endif
                 const auto gu = p + "img_mlp.gate_up";
                 if (st_i8.has(gu + ".weight")) {
@@ -595,7 +611,11 @@ struct QwenImage21DiT {
 #elif defined(QWEN_METAL)
         if (fused) {
             launch_adaln_convrot256_quant_i8(d_act, s1, d_x_q8, d_x_sc, M, EPS, st);
-            metal_fused_qkv(d_x_q8, d_x_sc, B.d_w_qkv, B.d_s_qkv, d_q, k_dst, v_dst,
+            auto* qkv_weights = B.d_w_qkv;
+#ifdef QWEN_METAL_STRIDE_BENCH
+            if (dit_pipeline::padded(dit_pipeline::current, false)) qkv_weights = B.stride_qkv;
+#endif
+            metal_fused_qkv(d_x_q8, d_x_sc, qkv_weights, B.d_s_qkv, d_q, k_dst, v_dst,
                             B.d_norm_q, B.d_norm_k, rcos, rsin, M, Sk, EPS);
             // The final prefix state has no consumer beyond this layer's K/V.
             if (is_prefix && i == NUM_BLOCKS - 1) return;
@@ -699,9 +719,13 @@ struct QwenImage21DiT {
                 throughput::packed_gate(d_x_q8, d_x_sc, B.d_w_gu, B.d_s_gu, d_swiglu, M, is_prefix);
             else
 #elif defined(QWEN_METAL)
-            if (fused)
-                metal_paired_gate(d_x_q8, d_x_sc, B.d_w_gu, B.d_s_gu, d_swiglu, M);
-            else
+            if (fused) {
+                auto* gate_weights = B.d_w_gu;
+#ifdef QWEN_METAL_STRIDE_BENCH
+                if (dit_pipeline::padded(dit_pipeline::current, true)) gate_weights = B.stride_gate;
+#endif
+                metal_paired_gate(d_x_q8, d_x_sc, gate_weights, B.d_s_gu, d_swiglu, M);
+            } else
 #endif
                 launch_gemm_i8_swiglu(d_x_q8, d_x_sc, B.d_w_gu, B.d_s_gu, d_swiglu, M, INTER, DIM, st);
         }
