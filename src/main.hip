@@ -342,6 +342,9 @@ int RunOptions::run(int argc, char** argv) {
         fprintf(stderr, "PMC profiling and --fa-variant are specific to the RDNA backend.\n");
         return 1;
     }
+#ifdef QWEN_METAL_THROUGHPUT_BENCH
+    throughput::start_policy_probe();
+#endif
     const char* device = metal_device_name();
     const bool m5_max_generation = mode == "generate" && std::strcmp(device, "Apple M5 Max") == 0;
     if (latency_trial) {
@@ -472,6 +475,7 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
     }
 #endif
 #ifdef QWEN_METAL_THROUGHPUT_BENCH
+    const bool policy_probe = throughput::policy_mode(throughput::experiment);
     if (steps != 8) throw std::runtime_error("The throughput benchmark requires eight steps.");
     if (throughput::cache::plan.kind != throughput::cache::Kind::Off ||
         throughput::temporal::plan.active() || throughput::skip::plan.width) {
@@ -657,6 +661,7 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
                 if (profile_step) metal_begin_dit_profile(dit_profile);
 #endif
 #ifdef QWEN_METAL_THROUGHPUT_BENCH
+                double step_start = policy_probe ? throughput::uptime_seconds() : 0.;
                 // Replay uses scratch buffers only. The ordinary step below overwrites
                 // them, leaving the sampler and output PNG available for comparison.
                 throughput::step = s;
@@ -678,6 +683,7 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
                 if (profile_step) metal_end_dit_profile();
 #endif
 #ifdef QWEN_METAL_THROUGHPUT_BENCH
+                if (policy_probe) throughput::record_policy_step(s, step_start);
                 throughput::end_step();
                 if (throughput::cache::plan.kind != throughput::cache::Kind::Off)
                     throughput::cache::state.finish(s,sigma,sigma_next-sigma,d_v,lat_elems,ms);

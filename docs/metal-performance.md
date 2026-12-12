@@ -34,6 +34,7 @@ All experiments below have M5 Max measurements. A matched M4 run is still open. 
 | [24 · Skipping DiT blocks](#experiment-24--skipping-contiguous-dit-blocks) | Reuse a contiguous residual selected by drift or a fixed suffix | Reusing the last 16 blocks at step 5 saved 14.73% on matched steps 3–5. Skipping 96 of 256 blocks took 27.17 s with SSIM 0.7194 on Tokyo. Keep dense generation. |
 | [25 · H256 input quantization](#experiment-25--h256-input-quantization) | Rotate groups of 4 or 16 adjacent channels and combine paired gate/up with H256 | Both layouts preserved the PNG but increased mean wall time. Both fused gate variants lost all 32 blocks. Keep the original row quantizer. |
 | [26 · Pipelining QKV and attention](#experiment-26--pipelining-qkv-and-attention) | Split 32 heads over two Metal queues, compare per-group and final waits, pad SDPA for BF16 parity | The exact split took 8.16% longer in matched eight-step replay. Unpadded groups changed both PNGs. Keep the single graph. |
+| [27 · Sustained DiT performance](#experiment-27--sustained-dit-performance) | Two five-image bursts, continuous GPU samples and eight paired main-thread QoS trials | User-initiated QoS won five wall pairs and three DiT pairs. Mean wall time increased by 0.326 s. Keep the default QoS. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -2146,4 +2147,81 @@ run_overlap t-ba-b overlap-early19
 run_overlap t-ba-a qkv-fused
 python3 tools/analyze_dit_overlap.py build/latency-10s/control1.png "$out"/t-*.log --json-out "$out/tokyo.json"
 python3 tools/analyze_dit_overlap.py build/kyoto-fox-wagasa-semi-realistic.png "$out"/k-*.log --json-out "$out/kyoto.json"
+```
+
+## Experiment 27 · Sustained DiT performance
+
+Experiment 26 recorded 20.97–51.03 s for the same Tokyo control. This experiment asks how GPU frequency tracks that variation, and whether changing the submitting thread's quality of service (QoS) consistently reduces latency. All timed runs used the same M5 Max, macOS 26.7.3, the Tokyo seed-42 fixture, 1824×1216, eight complete steps, W8A8, BF16 attention and native VAE bottleneck attention. Every PNG matched the [reference hash](#metal-image-generation-experiments). Each row includes all launches in its group, with the OS file cache shared. There was no warm-up, Metal API Validation or operator profiling in these samples.
+
+### Two bursts with the previous control
+
+Q is the original `qkv-fused` binary from experiment 26 (SHA-256 prefix `5d0885542e06f8d3`). Each image ran in a fresh process. Wall time is `/usr/bin/time -p` through PNG writing and process exit. The table reports arithmetic means, including the first image. MHz is weighted by GPU active time. Power and temperature are time-weighted. GPU columns cover the DiT interval only.
+
+| Five launches | Wall (s) | Setup (s) | DiT (s) | VAE (s) | GPU MHz | GPU W | GPU °C |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| First | 45.608 | 3.295 | 37.376 | 3.901 | 681.68 | 13.91 | 64.62 |
+| After 90 s | 40.140 | 1.682 | 34.279 | 3.581 | 740.30 | 16.15 | 65.02 |
+
+Wall time ranged from 36.65 to 53.97 s. Setup alone took 10.47 s on the first launch. Even with unchanged code, adjacent images within a burst differed by up to 6.44 s when excluding the first launch of each burst. The 90 s pause cost 9 s per image over ten launches, taking the average including gaps to 51.89 s. System-wide GPU activity averaged 76.4% in the first eight seconds of the pause and 2.7% in the last eight. After the pause the first image took 40.81 s. The fourth was fastest. There is no matched uninterrupted series to estimate a cooling benefit.
+
+Across the ten Q runs, the Pearson correlation between mean GPU MHz and DiT seconds was −0.54. Two runs in the second burst took 39.11 and 31.46 s at 765 and 779 MHz, respectively. Their mean GPU temperatures were 65.51 and 65.69 °C. These measurements cannot isolate scheduling, other clients or thermal limits. There was no telemetry for the historical 20.97 s run.
+
+### Interleaved QoS trials
+
+Both arms use the same instrumented benchmark executable (`ecc8b076fa13e779`), full 32-head graph, fused QKV and paired gate/up. N (`qkv-normal`) leaves the main thread at its observed user-interactive class. U (`qkv-user`) requests user-initiated QoS before Metal initialization. Neither changes the system power policy. Effective classes were 33 and 25 at launch and at all 128 step endpoints. All 144 readings of the system thermal state were fair. Low Power Mode stayed off at these checkpoints and all macmon samples reported AC power. Each pair consists of adjacent launches. The second series exchanges the two settings at every position.
+
+| Order | N wall (s) | U wall (s) | U − N setup (s) | N DiT (s) | U DiT (s) | U wall wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| NUUNUNNU | 42.4225 | 43.4400 | 1.8862 | 34.9750 | 34.2071 | 3/4 |
+| UNNUNUUN | 50.4600 | 50.0950 | -0.9180 | 39.3802 | 39.5581 | 2/4 |
+| Both | 46.4412 | 46.7675 | 0.4841 | 37.1776 | 36.8826 | 5/8 |
+
+The last U in the first series spent 13.54 s in setup and took 60.63 s overall. It remains in the means. U won five of eight wall comparisons but only three DiT comparisons. The mean U minus N difference was +0.326 s for wall time, +0.484 s for setup and −0.295 s for DiT. The median paired wall difference was −0.785 s. The two series disagreed on the sign of both the wall and DiT means. In the first two pairs U ran at 89 and 57 MHz higher mean GPU frequency during DiT. With the launch-to-launch variation seen in Q, these results do not establish a sustained benefit. Keep the existing thread QoS. Neither benchmark mode changes normal generation.
+
+The 32 gate/up panel uploads took 0.139–2.257 s, with a median share of 14.61% of setup across the 26 launches. They are part of DiT loading even though the benchmark reports their sum after the last step. The slowest setup still included 11.28 s outside those uploads.
+
+### Timing checks and the 10 s budget
+
+The runner reads line-buffered stage markers via a pseudo-terminal. It records selected `macmon 0.12.2` fields continuously at a requested 250 ms interval. The analyzer treats a reading as the mean over the preceding interval, clips both edge bins, flags intervals above 375 ms and rejects gaps of at least 500 ms. It estimates Q step boundaries by subtracting individual durations from the DiT completion time. N and U use native uptime timestamps immediately around each synchronized step. Across 5,178 readings, 21 intervals exceeded 375 ms. The longest was 453.6 ms. The DiT log marker followed the last native endpoint by at most 15.8 ms. Moving each full DiT window by ±250 ms changed its weighted mean by at most 5.25 MHz. These are device-wide estimates. A busy-cycle estimate sums MHz × active fraction × seconds, in millions of cycles. It includes concurrent work.
+
+In a separate diagnostic build we enabled the existing batch profiler on every step. The two Tokyo outputs matched the reference. Within steps, N recorded 3.732 s between 191 batches (8.67% of the summed step times) and U recorded 2.364 s between 191 batches (5.51% of the summed step times). The sums of first-to-last GPU timestamps within batches were 38.775 and 40.176 s. These spans may include internal waits and other clients' work. Removing only the observed inter-batch gaps would leave most of the DiT time intact. These diagnostics are excluded from the launch comparisons.
+
+In those same diagnostics, setup took 10.376 and 3.706 s. Loading the text encoder alone accounted for 6.442 and 1.711 s, with process-level increases in `getrusage(RUSAGE_SELF).ru_majflt` of 462,347 and 11 during that stage. The checkpoints use file-backed mappings. These counters cannot establish the cause of the variation, the number of physical reads, or an effect of QoS. Test bounded read-ahead for the text encoder separately and continue to measure end-to-end time. Faster loading alone cannot close the DiT gap.
+
+The fastest timed launch took 34.90 s, with 30.3634 s in DiT. Holding the other 4.5366 s fixed would leave 5.4634 s for DiT, an 82.0% reduction. Even the faster 20.97 s observation in experiment 26 needed a 63.61% reduction at its own non-DiT cost. Keep the paired timing and output checks for future kernel trials.
+
+### Reproduction
+
+Use Python 3.11 or newer, `macmon` on PATH and the prepared Tokyo fixture. Each output directory must be new. Use the previous compiled executable with `--bin-dir` for Q if reproducing the exact original code. The updated binary also accepts Q. The analyzer checks the plan, binary consistency, stage times, input hashes recorded by the runner, per-step QoS for N/U, QKV coverage, and each PNG. Keep results from other hardware or launch classes separate.
+
+```bash
+set -e
+make -j4 build/bench_dit_throughput
+python3 -B tools/test_dit_sustained.py
+out=$(mktemp -d build/dit-sustained.XXXXXX)
+python3 -B tools/bench_dit_sustained.py "$out/burst" --order QQQQQ --blocks 2 --pause 90
+python3 -B tools/bench_dit_sustained.py "$out/qos" --order NUUNUNNU
+python3 -B tools/bench_dit_sustained.py "$out/reverse" --order UNNUNUUN
+for series in burst qos reverse; do
+    python3 -B tools/analyze_dit_sustained.py "$out/$series" --json-out "$out/$series.json"
+done
+```
+
+The regular benchmark rejects profiling during a timed launch. To reproduce the batch diagnostic separately, use the following temporary copy. The local diagnostic also logged the three existing setup intervals and process resource counters. The batch spans use Metal timestamps and do not need those additional counters.
+
+```bash
+probe=$(mktemp -d build/dit-batches.XXXXXX)
+cp -R Makefile src tools "$probe/"
+sed -e '/warmup || profile_vae || dit_profile/s/MetalDiTProfile::Off/MetalDiTProfile::Batches/' \
+    -e 's/bool profile_step = .*/bool profile_step = dit_profile == MetalDiTProfile::Batches;/' \
+    src/main.hip > "$probe/src/main.hip"
+make -C "$probe" build/bench_dit_throughput
+for mode in qkv-normal qkv-user; do
+    "$probe/build/bench_dit_throughput" --mode generate --ref-dir build/tokyo-1824 \
+        --width 1824 --height 1216 --steps 8 --metal-latency-trial --profile-dit batches \
+        --dit-experiment "$mode" --out-png "$probe/$mode.png" --json-out "$probe/$mode.json" \
+        > "$probe/$mode.log"
+    grep -F '[DiT profile]' "$probe/$mode.log"
+    cmp "$probe/$mode.png" "$out/qos/01-01-N.png"
+done
 ```

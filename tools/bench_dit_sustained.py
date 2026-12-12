@@ -1,0 +1,248 @@
+"""Measure fresh M5 Max launches with a continuous, system-wide macmon trace."""
+import argparse
+import datetime
+import errno
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import pty
+import subprocess
+import threading
+import time
+
+from analyze_sdpa import TOKYO
+
+# Same Tokyo fixture and launch flags as the head-scheduling experiment.
+FILES = {
+    "noise.bin": "dd641c1cd125c6c46a84bc256b6443859887337cf031cb4ad39b5b4eb8386c89",
+    "sigmas.bin": "fe5385494537d4b785034e9728ce82a163e0123ffba1f2d4b476688321a6e098",
+    "tok_ids.bin": "0010f2a15fdf5bc4dd760140962b0ae1b3abbf1b04607a76d73df7db0bd6979b",
+}
+CASES = {
+    "Q": ("bench_dit_throughput", "--dit-experiment", "qkv-fused"),
+    "N": ("bench_dit_throughput", "--dit-experiment", "qkv-normal"),
+    "U": ("bench_dit_throughput", "--dit-experiment", "qkv-user"),
+    "F": ("qwen_image_native", "--dit-fused"),
+    "M": ("qwen_image_native_metallib", "--dit-fused"),
+    "B": ("qwen_image_native",),
+}
+PREFIXES = {
+    "load": "[MEM] after_dit_load",
+    "dit": "[TIME] Native DiT 8 steps total:",
+    "vae_load": "[MEM] after_vae_load",
+    "vae": "[TIME] Native VAE decode",
+    "png": "[INFO] Saved native PNG",
+}
+FIELDS = ("gpu_freq_mhz", "gpu_active_ratio", "gpu_power", "cpu_power", "ram_power")
+
+
+def digest(f):
+    return hashlib.sha256(f.read_bytes()).hexdigest()
+
+
+def write(path, data):
+    path.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n")
+
+
+class Monitor:
+    """Use receipt times on the same monotonic clock as the CLI stage markers."""
+
+    def __init__(self, out, interval):
+        self.out = out
+        self.interval = interval
+        self.ready = threading.Event()
+        self.error = None
+        self.worker = threading.Thread(target=self.read)
+
+    def read(self):
+        try:
+            with (self.out / "samples.jsonl").open("x", buffering=1) as f:
+                for raw in self.proc.stdout:
+                    received = time.monotonic()
+                    wall = time.time()
+                    data = json.loads(raw)
+                    stamp = datetime.datetime.fromisoformat(data["timestamp"]).timestamp()
+                    row = {k: data[k] for k in FIELDS}
+                    row.update(
+                        t=received,
+                        delay=wall - stamp,
+                        gpu_c=data["temp"]["gpu_temp_avg"],
+                        fans=[item["rpm"] for item in data["fans"]],
+                        ac=data["battery_plugged"],
+                        pressure=data["memory"]["pressure_level"],
+                    )
+                    f.write(json.dumps(row, allow_nan=False) + "\n")
+                    self.ready.set()
+        except Exception as e:
+            self.error = e
+        finally:
+            self.ready.set()
+
+    def check(self):
+        if self.error or self.proc.poll() is not None:
+            raise RuntimeError("macmon stopped or produced invalid samples") from self.error
+
+    def __enter__(self):
+        self.proc = subprocess.Popen(["macmon", "pipe", "-i", str(self.interval)], stdout=subprocess.PIPE)
+        self.worker.start()
+        try:
+            if not self.ready.wait(10):
+                raise RuntimeError("No samples from macmon")
+            self.check()
+        except BaseException:
+            self.close()
+            raise
+        return self
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+        self.proc.wait()
+        self.worker.join()
+        self.proc.stdout.close()
+
+    def __exit__(self, kind, value, tb):
+        self.close()
+        if kind is None and self.error:
+            raise self.error
+
+
+def timed(args, log):
+    # A terminal makes libc flush every line without editing the measured binary.
+    # Time the actual process with /usr/bin/time. Never count the monitor's start.
+    events = {}
+    env = dict(os.environ)
+    env.pop("MTL_DEBUG_LAYER", None)
+    master, slave = pty.openpty()
+    try:
+        with log.open("xb") as f:
+            events["start"] = time.monotonic()
+            proc = subprocess.Popen(["/usr/bin/time", "-p", *args], stdout=slave, stderr=slave, env=env)
+            os.close(slave)
+            slave = None
+            with proc, os.fdopen(master, "rb") as stream:
+                master = None
+                while True:
+                    try:
+                        raw = stream.readline()
+                    except OSError as e:
+                        if e.errno != errno.EIO:
+                            raise
+                        break
+                    if not raw:
+                        break
+                    stamp = time.monotonic()
+                    f.write(raw.replace(b"\r\n", b"\n"))
+                    for name, prefix in PREFIXES.items():
+                        if raw.startswith(prefix.encode()):
+                            if name in events:
+                                raise RuntimeError("Duplicate stage marker")
+                            events[name] = stamp
+            events["end"] = time.monotonic()
+    finally:
+        for fd in master, slave:
+            if fd is not None:
+                os.close(fd)
+    if proc.returncode:
+        raise RuntimeError(f"Generation failed. See {log}")
+    if list(events) != ["start", *PREFIXES, "end"]:
+        raise RuntimeError(f"Missing or reordered markers in {log}")
+    return events
+
+
+def launch(out, bins, hashes, name, tag, fixture):
+    stem = out / name
+    binary, *options = CASES[tag]
+    exe = bins / binary
+    if digest(exe) != hashes[binary]:
+        raise RuntimeError(f"Binary changed during measurement: {exe}")
+    args = [
+        exe,
+        "--mode",
+        "generate",
+        "--ref-dir",
+        fixture,
+        "--width",
+        "1824",
+        "--height",
+        "1216",
+        "--steps",
+        "8",
+        "--metal-latency-trial",
+        *options,
+        "--out-png",
+        stem.with_suffix(".png"),
+        "--json-out",
+        stem.with_suffix(".json"),
+    ]
+    events = timed(args, stem.with_suffix(".log"))
+    if digest(stem.with_suffix(".png")) != TOKYO:
+        raise RuntimeError(f"Tokyo PNG mismatch in {name}")
+    meta = json.loads(stem.with_suffix(".json").read_text())
+    print(
+        f"{name} wall ~{events['end']-events['start']:.2f} s, DiT {meta['dit_total_s']:.3f} s, PNG exact",
+        flush=True,
+    )
+    return dict(name=name, case=tag, events=events, binary=hashes[binary])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path, help="A new directory")
+    parser.add_argument("--bin-dir", type=Path, default=Path("build"))
+    parser.add_argument(
+        "--order",
+        default="QQQQQ",
+        help="Q qkv-fused, N instrumented default QoS, U instrumented user-initiated QoS, "
+        "B latency trial, F fused, M precompiled fused",
+    )
+    parser.add_argument("--blocks", type=int, default=1)
+    parser.add_argument(
+        "--pause", type=float, default=60, help="Seconds between blocks, included in throughput"
+    )
+    parser.add_argument("--interval", type=int, default=250, help="macmon sampling interval in ms")
+    config = parser.parse_args()
+    order, out = config.order, config.output
+    if out.exists():
+        parser.error(f"Output path already exists: {out}")
+    if not order or set(order) - CASES.keys() or config.blocks < 1 or not 0 <= config.pause < math.inf:
+        parser.error("Use a nonempty order, positive block count and nonnegative finite pause")
+    if not 100 <= config.interval <= 500:
+        parser.error("Choose a sample interval between 100 and 500 ms")
+    fixture = Path("build/tokyo-1824")
+    if any(digest(fixture / k) != sha for k, sha in FILES.items()):
+        raise RuntimeError("Expected the Tokyo fixture from experiment 26")
+    binaries = sorted({CASES[c][0] for c in order})
+    hashes = {binary: digest(config.bin_dir / binary) for binary in binaries}
+    version = subprocess.check_output(["macmon", "--version"], text=True).strip()
+    out.mkdir(parents=True, exist_ok=False)
+    info = dict(
+        order=order,
+        blocks=config.blocks,
+        pause=config.pause,
+        interval=config.interval,
+        inputs=FILES,
+        binaries=hashes,
+        monitor=version,
+        runs=[],
+    )
+    with Monitor(out, config.interval) as monitor:
+        time.sleep(5)
+        for i in range(config.blocks):
+            if i:
+                print(f"Waiting {config.pause} s between blocks", flush=True)
+                time.sleep(config.pause)
+            for j, tag in enumerate(order):
+                monitor.check()
+                name = f"{i+1:02d}-{j+1:02d}-{tag}"
+                info["runs"].append(launch(out, config.bin_dir, hashes, name, tag, fixture))
+                write(out / "runs.json", info)
+        time.sleep(5)
+        monitor.check()
+    print(f"Complete: {len(info['runs'])} images", flush=True)
+
+
+if __name__ == "__main__":
+    main()

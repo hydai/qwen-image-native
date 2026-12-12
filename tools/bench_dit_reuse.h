@@ -41,11 +41,14 @@ inline int residual_calls = 0, vector_gates = 0;
 inline void int8_residual(const int8_t* x, const float* xs, const int8_t* w, const float* ws,
                           uint16_t* dst, const float* gate, int rows, int depth, int block);
 
+inline bool policy_mode(const std::string& mode) {
+    return mode == "qkv-normal" || mode == "qkv-user";
+}
 inline bool qkv_mode(const std::string& mode) {
     return overlap::active(mode) || hadamard::active(mode) || mode == "h256-gate" || skip::plan.width ||
            query::plan.mask || temporal::plan.active() || tokens::plan.mask ||
            cache::plan.kind != cache::Kind::Off || int8_mode(mode) || register_trial(mode) ||
-           mode == "i8-qkv" || mode == "qkv-sweep" || mode == "qkv-fused" ||
+           mode == "i8-qkv" || mode == "qkv-sweep" || mode == "qkv-fused" || policy_mode(mode) ||
            mode == "sdpa-mass" || mode == "attn-combo";
 }
 inline bool uses_packed() {
@@ -72,7 +75,7 @@ inline void select(const std::string& name) {
         throw std::runtime_error("Expected --dit-experiment replay, control, rows, delta, delta-replay, tiles, tuned, gates, blocks, packed, "
                                  "h256-sweep, h256-gate, h256-v4, h256-v16, h256-steps, "
                                  "overlap-sweep, overlap-steps, overlap-{single,barrier,early}{2,4,19}, "
-                                 "sdpa-sweep, sdpa-mass, sdpa-head, sdpa-b4, sdpa-b32, qkv-sweep, qkv-fused, attn-combo, attn-steps, "
+                                 "sdpa-sweep, sdpa-mass, sdpa-head, sdpa-b4, sdpa-b32, qkv-sweep, qkv-fused, qkv-normal, qkv-user, attn-combo, attn-steps, "
                                  "i8-sweep, i8-gates, i8-registers, i8-refine, i8-qkv, i8-tuned, i8-steps, i8-reg-steps, cache-probe "
                                  "cache-{v,x,c,r1,r4,r8,r12}-STEPS, temporal-probe, temporal-{low,high}-COUNT-STEPS "
                                  "skip-{low,high,relative,center,inner,tail}-WIDTH-STEPS, skip-probe-WIDTH, "

@@ -1,6 +1,9 @@
 #pragma once
 
 // This header is compiled into the dedicated macOS replay target only.
+#import <Foundation/Foundation.h>
+#include <pthread/qos.h>
+#include <time.h>
 #include <array>
 #include <functional>
 #include <numeric>
@@ -11,6 +14,30 @@ namespace throughput {
 using DiT = QwenImage21DiT;
 constexpr int dim = DiT::DIM;
 constexpr int repeats = 6;
+
+// Each arm runs in a fresh CLI process. Only the launching thread opts into
+// user-initiated QoS. Record the effective class even if the OS overrides it.
+inline void start_policy_probe() {
+    if (!policy_mode(experiment)) return;
+    unsigned before = qos_class_self();
+    if (experiment == "qkv-user" && pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0))
+        throw std::runtime_error("Could not set user-initiated QoS");
+    auto info = NSProcessInfo.processInfo;
+    printf("[policy] before=%u qos=%u thermal=%ld low=%d\n", before, unsigned(qos_class_self()),
+           long(info.thermalState), int(info.lowPowerModeEnabled));
+}
+
+inline double uptime_seconds() {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
+}
+
+inline void record_policy_step(int index, double start) {
+    double end = uptime_seconds();
+    auto info = NSProcessInfo.processInfo;
+    printf("[policy-step] step=%d start=%.9f end=%.9f qos=%u thermal=%ld low=%d\n",
+           index + 1, start, end, unsigned(qos_class_self()), long(info.thermalState),
+           int(info.lowPowerModeEnabled));
+}
 
 template<class T> struct Buffer {
     T* data;
