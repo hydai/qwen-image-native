@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "bench_dit_cache.h"
 #include "bench_dit_delta.h"
 
 struct QwenDiTBlock;
@@ -29,7 +30,8 @@ inline void int8_residual(const int8_t* x, const float* xs, const int8_t* w, con
                           uint16_t* dst, const float* gate, int rows, int depth, int block);
 
 inline bool qkv_mode(const std::string& mode) {
-    return int8_mode(mode) || mode == "i8-qkv" || mode == "qkv-sweep" || mode == "qkv-fused" || mode == "attn-combo";
+    return cache::plan.kind != cache::Kind::Off || int8_mode(mode) || mode == "i8-qkv" ||
+           mode == "qkv-sweep" || mode == "qkv-fused" || mode == "attn-combo";
 }
 inline bool uses_packed() {
     return experiment == "packed" || step_mode(experiment) ||
@@ -43,12 +45,14 @@ inline bool run_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, ui
                      int8_t* quant, float* scales, int rows, int keys, int block);
 
 inline void select(const std::string& name) {
+    cache::plan = cache::parse(name);
     if (name != "replay" && name != "delta" && name != "delta-replay" && name != "control" && name != "rows" &&
         name != "tiles" && name != "tuned" && name != "gates" && name != "blocks" && name != "packed" && !step_mode(name) &&
         !attention_mode(name) && !qkv_mode(name))
         throw std::runtime_error("Expected --dit-experiment replay, control, rows, delta, delta-replay, tiles, tuned, gates, blocks, packed, "
                                  "sdpa-sweep, sdpa-head, sdpa-b4, sdpa-b32, qkv-sweep, qkv-fused, attn-combo, attn-steps, "
-                                 "i8-sweep, i8-gates, i8-refine, i8-qkv, i8-tuned or i8-steps");
+                                 "i8-sweep, i8-gates, i8-refine, i8-qkv, i8-tuned, i8-steps, cache-probe "
+                                 "or cache-{v,x,c,r1,r4,r8,r12}-STEPS");
     experiment = name;
 }
 
@@ -177,6 +181,13 @@ inline void observe(const char* name, const int8_t* codes, const float* scales, 
 }
 
 inline void end_step(bool timing_pass = false) {
+    if (cache::plan.kind != cache::Kind::Off) {
+        int expected = cache::plan.blocks(step);
+        if (qkv_calls != expected || replaced != expected || packed_prefix != 32 || panels_uploaded != 32)
+            throw std::runtime_error("Incorrect cached image or prefix coverage");
+        qkv_calls = replaced = 0;
+        return;
+    }
     if (experiment == "delta-replay") {
         if (delta::replayed != delta::blocks.size()) throw std::runtime_error("Missing delta replay");
         delta::replayed = 0;

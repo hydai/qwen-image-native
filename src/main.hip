@@ -458,7 +458,13 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
 #endif
 #ifdef QWEN_METAL_THROUGHPUT_BENCH
     if (steps != 8) throw std::runtime_error("The throughput benchmark requires eight steps.");
-    printf("[throughput] experiment=%s (replay, tiles, rows, delta, delta-replay, gates, blocks, sdpa-sweep, qkv-sweep, "
+    if (throughput::cache::plan.kind != throughput::cache::Kind::Off) {
+        if (sigmas.size() != 9) throw std::runtime_error("Expected nine cache schedule values");
+        for (int i = 0; i < 9; ++i)
+            if (!std::isfinite(sigmas[i]) || (i && sigmas[i] >= sigmas[i-1]))
+                throw std::runtime_error("Expected strictly decreasing finite sigmas");
+    }
+    printf("[throughput] experiment=%s (replay, cache-probe, tiles, rows, delta, delta-replay, gates, blocks, sdpa-sweep, qkv-sweep, "
            "attn-steps, i8-sweep, i8-gates, i8-refine, i8-qkv and i8-steps include probe costs)\n",
            throughput::experiment.c_str());
 #endif
@@ -643,9 +649,12 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
                     throughput::block_study(dit, d_lat, sigma);
                 if (throughput::step_mode(throughput::experiment))
                     throughput::compare_steps(dit, d_lat, sigma, d_te_out, d_v, lat_elems);
-                else
+                else if (!throughput::cache::state.predict(s,sigma,d_v,lat_elems))
 #endif
                     dit.forward_step(d_lat, sigma, d_te_out, d_v, st);
+#ifdef QWEN_METAL_THROUGHPUT_BENCH
+                throughput::cache::state.correct(s,sigma,d_lat,d_v,lat_elems);
+#endif
                 launch_euler_step(d_lat, d_v, sigma_next - sigma, (int)lat_elems, st);
                 float ms = timer.stop_ms(st);
 #ifdef QWEN_METAL
@@ -653,6 +662,8 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
 #endif
 #ifdef QWEN_METAL_THROUGHPUT_BENCH
                 throughput::end_step();
+                if (throughput::cache::plan.kind != throughput::cache::Kind::Off)
+                    throughput::cache::state.finish(s,sigma,sigma_next-sigma,d_v,lat_elems,ms);
 #endif
                 dit_step_ms.push_back(ms);
                 if (s == 0) dit_step0_ms = ms;

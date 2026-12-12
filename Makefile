@@ -25,10 +25,10 @@ $(BUILD)/qwen_image_native_metallib: src/main.hip $(wildcard src/qwen_*.hip) src
 $(BUILD)/metal_test_%: tools/test_%.hip $(METAL_DEPS) src/safetensors.h | $(BUILD)
 	$(CXX) $(METAL_FLAGS) -x objective-c++ $< $(METAL_HOST) $(METAL_LIBS) -o $@
 
-$(BUILD)/bench_dit_throughput.metal: $(METAL_SOURCE) tools/bench_dit_throughput.metal tools/bench_dit_sdpa.metal tools/bench_dit_int8.metal tools/bench_dit_delta.metal
+$(BUILD)/bench_dit_throughput.metal: $(METAL_SOURCE) tools/bench_dit_throughput.metal tools/bench_dit_sdpa.metal tools/bench_dit_int8.metal tools/bench_dit_delta.metal tools/bench_dit_cache.metal
 	cat $^ > $@
 
-$(BUILD)/bench_dit_throughput: src/main.hip $(wildcard src/qwen_*.hip) src/safetensors.h src/png_writer.h $(METAL_DEPS) $(BUILD)/bench_dit_throughput.metal tools/bench_dit_throughput.h tools/bench_dit_reuse.h tools/bench_dit_blocks.h tools/bench_dit_sdpa.h tools/bench_dit_int8.h tools/bench_dit_delta.h tools/bench_dit_delta_replay.h
+$(BUILD)/bench_dit_throughput: src/main.hip $(wildcard src/qwen_*.hip) src/safetensors.h src/png_writer.h $(METAL_DEPS) $(BUILD)/bench_dit_throughput.metal tools/bench_dit_throughput.h tools/bench_dit_reuse.h tools/bench_dit_blocks.h tools/bench_dit_sdpa.h tools/bench_dit_int8.h tools/bench_dit_delta.h tools/bench_dit_delta_replay.h tools/bench_dit_cache.h
 	$(CXX) $(METAL_FLAGS) -Itools -DQWEN_METAL_THROUGHPUT_BENCH -x objective-c++ src/main.hip $(METAL_HOST) $(subst $(METAL_SOURCE),$(BUILD)/bench_dit_throughput.metal,$(METAL_LIBS)) -o $@
 
 $(BUILD)/bench_dit_attention.metal: $(METAL_SOURCE) tools/bench_dit_attention.metal

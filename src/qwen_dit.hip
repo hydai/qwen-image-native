@@ -713,6 +713,9 @@ struct QwenImage21DiT {
         launch_dit_img_in(d_latent_nchw, d_img_in_w, d_x, M_img, st);
 
         for (int i = 0; i < NUM_BLOCKS; ++i) {
+#ifdef QWEN_METAL_THROUGHPUT_BENCH
+            if (throughput::cache::state.boundary(throughput::step,i,d_x)) continue;
+#endif
 #ifdef QWEN_METAL_ANE_BENCH
             if (i == 0) {
                 run_ane_block(d_x, M_img, ++ane_step, ane_apply,

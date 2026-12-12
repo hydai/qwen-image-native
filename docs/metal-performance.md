@@ -22,6 +22,7 @@ All experiments below have M5 Max measurements. A matched M4 run is still open. 
 | [12 · Attention layouts and QKV fusion](#experiment-12--attention-layouts-and-qkv-fusion) | Full-length BF16 SDPA and fused W8A8 projection, RMSNorm and RoPE | Grouped QKV fusion saved 9.62–10.27% in matched operator trials. The eight matched steps saved 3.23% with fusion and 0.10% with the best repeatable SDPA layout. |
 | [13 · INT8 projection stores](#experiment-13--int8-projection-stores) | Cooperative register output, tile order, SIMD groups and adjacent output channels | Processing four channels per thread saved 10.51–11.00% in attention output and 5.63–6.47% in MLP down in matched tests. Keep the fused QKV kernel from experiment 12. |
 | [14 · Exact INT8 deltas](#experiment-14--exact-int8-deltas) | Temporal and spatial matches, per-row differences and grouped reductions | No unchanged 64×128 tile in either input. Reordering skipped at most 3.09% of a sampled projection. Keep ordinary W8A8 multiplication. |
+| [15 · Cross-step DiT cache](#experiment-15--cross-step-dit-cache) | Hold, velocity extrapolation, corrected updates and middle-block residuals | Reusing six steps reached 9.98 s on Tokyo with SSIM 0.5784. Correcting a single step retained far more detail. Keep eight complete evaluations for reference output. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -976,4 +977,111 @@ for run in delta-1 delta-replay-1 delta-replay-2; do
         --json-out "$out/$run.json" > "$out/$run.log" 2>&1
 done
 python3 tools/analyze_dit_delta.py "$out/delta-1.log" "$out"/delta-replay-*.log
+```
+
+## Experiment 15 · cross-step DiT cache
+
+Experiment 14 found too little exact reuse in the quantized inputs. This benchmark measures what happens if we allow approximate reuse in the live sampler. It keeps 1824×1216, W8A8, BF16 attention, eight Euler updates and the original nine sigmas on M5 Max. A complete image pass uses experiment 12's `qkv-fused` kernel and packed gate/up. Text prefix computation stays unchanged. All variants are confined to `bench_dit_throughput`.
+
+### What gets reused
+
+Step numbers in the experiment name are one-based. For example, `cache-v-45` reuses the last fresh velocity on updates 4 and 5. A cached update still advances the latent, so the next fresh computation sees the modified trajectory. Reused whole steps reduce the number of network evaluations. They do not preserve eight full DiT evaluations.
+
+| Mode | Behavior at a selected step |
+| --- | --- |
+| `cache-probe` | Run all blocks and measure prediction error on the reference trajectory. |
+| `cache-v-4` | Keep the last FP32 velocity in place and skip 32 image blocks. |
+| `cache-x-4` | Extrapolate in sigma from the two latest fresh velocities. No reuse in steps 1 or 2. |
+| `cache-c-4` | Hold the latest velocity and correct the accumulated latent error at the next refresh. Step 8 must be fresh. |
+| `cache-r4-4` | Recompute four blocks on each end and add the cached change across the middle 24 blocks to the current span input. Also accepts 1, 8 or 12 blocks per end. |
+
+The residual path saves a BF16 span input and the FP32 difference between the span output and input. These buffers occupy 203.06 MiB. The Metal apply kernel adds the difference to the current input, rounds to BF16 and continues at the original block index with the current modulation. The final projection is fresh. Capture runs only if the next step needs it. The benchmark checks the actual QKV block order, the number of gate/up projections, all 32 prefix blocks, the cache source and finite output velocities.
+
+For the corrected path, let `a` and `b` be the fresh steps bracketing the reused steps. Once the fresh velocity at `b` is available, add the following correction to the latent before its ordinary Euler update.
+
+```text
+sum over a < i < b of (sigma[i+1] - sigma[i]) * (sigma[i] - sigma[a]) / (sigma[b] - sigma[a]) * (v[b] - v[a])
+```
+
+This is a retrospective linear interpolation of the missing velocities. It uses the new velocity computed from the approximate latent. It cannot recover the exact trajectory. No future reference value enters generation.
+
+### Selecting steps
+
+For each step on the full trajectory, the probe computes the RMS of the one-update latent error, `abs(dt) * RMS(v[step] - v[step-1])`, across 554,496 elements. Both probe PNGs matched their controls byte for byte. The second fixture has 157 prefix tokens, compared with 62 on Tokyo.
+
+| Step | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Tokyo | 0.01181 | 0.00826 | 0.00437 | 0.00497 | 0.01309 | 0.04912 | 0.15463 |
+| Kyoto | 0.01470 | 0.00814 | 0.00490 | 0.00505 | 0.01214 | 0.04564 | 0.14913 |
+
+Steps 4 and 5 had the smallest local errors. Linear extrapolation at step 4 increased the error to 0.01102 on Tokyo and 0.01083 on Kyoto. The ranking can change after the remaining network evaluations and VAE decode. We therefore compare the final PNGs, using the repository's non-overlapping 8×8 luminance SSIM, straight 8-bit RGB PSNR and mean absolute error (MAE). Alpha is measured separately.
+
+### Live generation on Tokyo
+
+Each row below represents the final PNG after all eight updates. All approximations changed the image. The two steps with the lowest local predictor error did not automatically give the closest final PNG.
+
+| Mode | Image block calls | RGB PSNR (dB) | Luma SSIM | RGB MAE |
+| --- | ---: | ---: | ---: | ---: |
+| `cache-v-4` | 224 | 30.19 | 0.9771 | 2.201 |
+| `cache-x-4` | 224 | 26.48 | 0.9525 | 3.967 |
+| `cache-r4-4` | 232 | 30.31 | 0.9777 | 2.181 |
+| `cache-r12-4` | 248 | 31.04 | 0.9812 | 1.919 |
+| `cache-v-5` | 224 | 32.63 | 0.9828 | 1.892 |
+| `cache-v-6` | 224 | 33.13 | 0.9834 | 1.987 |
+| `cache-v-7` | 224 | 30.50 | 0.9537 | 3.249 |
+| `cache-v-8` | 224 | 26.28 | 0.8341 | 5.495 |
+| `cache-c-4` | 224 | 31.93 | 0.9851 | 1.610 |
+| `cache-c-5` | 224 | 33.11 | 0.9849 | 1.678 |
+| `cache-c-6` | 224 | 33.66 | 0.9860 | 1.735 |
+| `cache-v-45` | 192 | 26.01 | 0.9404 | 4.356 |
+| `cache-c-45` | 192 | 26.40 | 0.9460 | 3.951 |
+| `cache-c-46` | 192 | 29.24 | 0.9683 | 2.820 |
+| `cache-v-234567` | 64 | 14.73 | 0.5784 | 23.172 |
+
+On Tokyo, correction improved SSIM at steps 4, 5 and 6 relative to holding the velocity. Applying two corrections with a fresh step between them worked better than correcting two consecutive hits together. The final step is sensitive to stale velocities, including alpha (37.29 dB for `cache-v-8` versus 75.18 dB for `cache-c-6`).
+
+### Independent fixture and timing
+
+Kyoto, using the same cache settings without refitting, gave the following full PNG comparisons.
+
+| Mode | RGB PSNR (dB) | Luma SSIM | RGB MAE |
+| --- | ---: | ---: | ---: |
+| `cache-c-4` | 32.86 | 0.9803 | 1.571 |
+| `cache-c-5` | 38.89 | 0.9923 | 0.916 |
+| `cache-c-6` | 38.35 | 0.9891 | 1.168 |
+| `cache-v-234567` | 16.97 | 0.6242 | 18.508 |
+
+We selected `cache-c-5` for a fresh timing comparison because it led the three single-step corrections on Kyoto and stayed close to the highest SSIM on Tokyo. Both fixtures informed this choice. Two prompts cannot establish general visual equivalence.
+
+All process comparisons include launch, model preparation, eight Euler updates, VAE decode, PNG writing and process exit. No model warm-up or profiler was enabled. An initial Tokyo sweep had large drift. The two `qkv-fused` controls took 54.71 and 29.66 s, including 7.68 and 0.92 s of model preparation. Two runs of `cache-c-4` took 37.83 and 27.56 s but produced identical PNG files. These sweep times do not give an isolated estimate of the speedup. Only `/usr/bin/time -p` results are included in process comparisons. Other launches were used for quality checks and synchronized DiT times only. DiT time always comes from the synchronized model timer and includes cache updates and checks.
+
+The following two fresh-process pairs on Tokyo used the same executable and `/usr/bin/time -p`. A is `qkv-fused`. B is `cache-c-5`. The two A outputs matched the original Tokyo reference. The two B outputs matched each other and the exploratory step-5 correction.
+
+| Order | A wall (s) | B wall (s) | A DiT (s) | B DiT (s) | A setup (s) | B setup (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| AB | 37.18 | 36.04 | 32.2503 | 30.3976 | 0.8485 | 1.6351 |
+| BA | 45.87 | 35.86 | 39.0035 | 30.0311 | 1.5858 | 1.5199 |
+| Mean | 41.525 | 35.950 | 35.6269 | 30.21435 | 1.21715 | 1.5775 |
+
+An earlier pair in each order recorded 31.7868 vs. 26.7399 s and 21.5826 vs. 24.7468 s for the synchronized DiT stage alone (A vs. B). The direction changed between those pairs. A single skipped pass saves 32 of 256 image blocks, but the measured process effect varies with the run. These timings are evidence for this machine and these inputs only.
+
+The stress test `cache-v-234567` produced a Tokyo PNG in 9.98 s including 4.4796 s of DiT. Only steps 1 and 8 computed fresh velocities. The figure, umbrella and background signs lost detail. Repeating the stress test reproduced the same damaged image. No tested schedule met both the time and fidelity goals. Leave the full eight-evaluation path unchanged.
+
+### Reproduction
+
+Run from a checkout containing the Metal checkpoints and prepared fixtures. The following example compares the Tokyo control and candidates. For Kyoto use `build/kyoto-fox-wagasa-semi-realistic` and its corresponding control. Keep each log beside its JSON and PNG. The analyzer requires NumPy and Pillow.
+
+```bash
+set -e
+make -j4 build/bench_dit_throughput
+out=$(mktemp -d build/dit-cache.XXXXXX)
+bin=./build/bench_dit_throughput
+args=(--mode generate --width 1824 --height 1216 --steps 8 --metal-latency-trial --ref-dir build/tokyo-1824)
+for mode in qkv-fused cache-probe cache-v-4 cache-x-4 cache-r4-4 cache-r12-4 cache-c-4 \
+            cache-v-5 cache-c-5 cache-v-6 cache-c-6 cache-v-7 cache-v-8 cache-v-45 cache-c-45 \
+            cache-c-46 cache-v-234567; do
+    /usr/bin/time -p "$bin" "${args[@]}" --dit-experiment "$mode" --out-png "$out/$mode.png" \
+        --json-out "$out/$mode.json" > "$out/$mode.log" 2>&1
+done
+python3 tools/analyze_dit_cache.py "$out/qkv-fused.png" "$out"/*.log --json-out "$out/results.json"
 ```
