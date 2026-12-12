@@ -1,6 +1,9 @@
 #include "common.h"
 #include "safetensors.h"
 #include "kernels.h"
+#ifdef QWEN_METAL_TE_BENCH
+#include "bench_te_load.h"
+#endif
 #include <vector>
 #include <string>
 
@@ -56,12 +59,20 @@ struct Qwen3VLTextEncoder {
         st.open_file(path);
         printf("[TE] Loading %s (36 layers, packing INT8 ConvRot tiles)...\n", path.c_str());
 
+#ifdef QWEN_METAL_TE_BENCH
+        te_load::plan.prepare(st, NUM_LAYERS);
+#endif
         vocab_size = st.meta("model.embed_tokens.weight").shape.at(0);
         d_emb_w = st.upload_gpu<int8_t>("model.embed_tokens.weight");
         d_emb_s = st.upload_gpu<float>("model.embed_tokens.weight_scale");
 
         layers.resize(NUM_LAYERS);
-        for (int i = 0; i < NUM_LAYERS; ++i) {
+        for (int pos = 0; pos < NUM_LAYERS; ++pos) {
+#ifdef QWEN_METAL_TE_BENCH
+            const int i = te_load::plan.next(st, pos);
+#else
+            const int i = pos;
+#endif
             std::string p = "model.layers." + std::to_string(i) + ".";
             auto& L = layers[i];
             L.d_in_norm   = st.upload_bf16_as_f32_gpu(p + "input_layernorm.weight");

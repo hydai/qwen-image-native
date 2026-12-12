@@ -128,6 +128,9 @@ struct RunOptions {
     int i4_mask = 0;
     std::string i4_skip_csv = "";
     std::string sigmas_csv = "";
+#ifdef QWEN_METAL_TE_BENCH
+    std::string te_only_out;
+#endif
     std::string out_png = "";
     std::string json_out = "";
     int width = 1824;
@@ -165,6 +168,17 @@ int RunOptions::run(int argc, char** argv) {
 #endif
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
+#ifdef QWEN_METAL_TE_BENCH
+        if (a == "--te-experiment") {
+            te_load::plan.select(++i < argc ? argv[i] : "");
+            continue;
+        }
+        if (a == "--te-only-out") {
+            if (++i >= argc || !*argv[i]) throw std::runtime_error("Expected --te-only-out PATH");
+            te_only_out = argv[i];
+            continue;
+        }
+#endif
 #ifdef QWEN_METAL_THROUGHPUT_BENCH
         if (a == "--dit-experiment") {
             throughput::select(++i < argc ? argv[i] : "");
@@ -381,6 +395,14 @@ int RunOptions::run(int argc, char** argv) {
     printf("[NATIVE] Device: %s | arch=%s | WGP(nsm)=%d | width=%d height=%d mode=%s fa_var=%d fa_i4=%d\n",
            prop.name, prop.gcnArchName, prop.multiProcessorCount, width, height, mode.c_str(), fa_variant, fa_i4_mode);
 #endif
+#ifdef QWEN_METAL_TE_BENCH
+    if (te_load::plan.mode.empty() || !dit_fused || warmup || !next_images.empty() || max_steps != 8 ||
+        width != 1824 || height != 1216 || !metal_uses_wide_down() || mps_up_mask != 31 ||
+        mid_attention != MetalVAEAttention::Native || profile_vae || dit_profile != MetalDiTProfile::Off ||
+        (!te_only_out.empty() && (!out_png.empty() || !json_out.empty())))
+        throw std::runtime_error("TE load benchmark requires a single unwarmed 1824x1216 eight-step "
+                                 "fused trial and a TE experiment. Use --te-only-out without image outputs.");
+#endif
     Models models;
 #ifdef QWEN_METAL
 #ifdef QWEN_METAL_THROUGHPUT_BENCH
@@ -515,9 +537,16 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
     std::vector<float> te_out_h;
     int S_keep = 62;
     if (mode != "pmc") {
+#ifdef QWEN_METAL_TE_BENCH
+        if (steps != 8 || sigmas.size() != 9) throw std::runtime_error("Expected the eight-step TE fixture");
+        te_load::plan.begin();
+#endif
         auto start = Clock::now();
         if (!models.te) models.te.emplace().load(te_path, 512);
         setup += Clock::now() - start;
+#ifdef QWEN_METAL_TE_BENCH
+        te_load::plan.report(std::chrono::duration<double>(setup).count());
+#endif
         auto& te = *models.te;
         mem.log("after_te_load");
         if (warmup) {
@@ -534,6 +563,12 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
         HIP_CHECK(hipMemcpy(te_out_h.data(), res.first, te_out_h.size() * sizeof(float), hipMemcpyDeviceToHost));
         printf("[TIME] Native TE encode: %.2f ms (S_in=%zu -> S_keep=%d)\n", te_ms, tok_ids.size(), S_keep);
 
+#ifdef QWEN_METAL_TE_BENCH
+        if (!te_only_out.empty()) {
+            write_bin(te_only_out, te_out_h.data(), te_out_h.size());
+            return 0;
+        }
+#endif
         if (mode == "verify") {
             write_bin(out_dir + "/native_te_out.bin", te_out_h.data(), te_out_h.size());
         }

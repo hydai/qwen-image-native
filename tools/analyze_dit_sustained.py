@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from statistics import mean, median
 
-from bench_dit_sustained import CASES, FIELDS, FILES, PREFIXES, TOKYO, digest, write
+from bench_dit_sustained import CASES, FIELDS, FILES, PREFIXES, TE_CASES, TOKYO, digest, write
 
 
 def require(condition, what):
@@ -67,6 +67,50 @@ def window(rows, lo, hi):
     )
 
 
+def check_te_load(log, case, fresh):
+    """Check the observed layer order and request coverage for the M5 Max TE fixture."""
+    rows = re.findall(r"^\[te-load\] (.+)$", log, re.M)
+    require(len(rows) == 1, "Missing or duplicate TE load")
+    tokens = rows[0].split()
+    fields = dict(token.split("=", 1) for token in tokens)
+    require(
+        len(fields) == len(tokens)
+        and set(fields)
+        == set("mode seconds resident samples sample_ms calls bytes advise_ms minflt majflt order".split()),
+        "Invalid TE load fields",
+    )
+    require(fields["mode"] == TE_CASES[case], "Unexpected TE experiment")
+    order = list(range(36))
+    if case in ("S", "T"):
+        order.sort(key=str)  # The original safetensors file stores layers lexicographically.
+    require([int(i) for i in fields["order"].split(",")] == order, "Wrong TE layer order")
+    values = {k: int(fields[k]) for k in ("resident", "samples", "calls", "bytes", "minflt", "majflt")}
+    values.update({k: float(fields[k]) for k in ("seconds", "sample_ms", "advise_ms")})
+    require(
+        all(math.isfinite(v) and v >= 0 for v in values.values())
+        and values["seconds"] > 0
+        and values["sample_ms"] + values["advise_ms"] <= values["seconds"] * 1000 + 0.002,
+        "Invalid TE metrics",
+    )
+    require(values["samples"] == 1805 and values["resident"] <= values["samples"], "Invalid TE page sample")
+    if fresh:
+        require(values["resident"] == 0, "Fresh TE run has resident samples")
+    calls = values["calls"]
+    if case == "A":
+        # 149 embedding samples, then two samples per 8 MiB projection chunk.
+        missing = values["samples"] - values["resident"]
+        require(
+            max(0, missing - 149) <= 2 * calls and calls <= min(828, missing), "Invalid adaptive request count"
+        )
+    else:
+        require(calls == (828 if case in ("R", "T") else 0), "Wrong TE request count")
+    require(
+        values["bytes"] == calls * 8 * 2**20 and (values["advise_ms"] > 0) == bool(calls),
+        "Wrong TE read-ahead coverage",
+    )
+    return values
+
+
 def check_generation(meta, log, case, events):
     expected = dict(
         width=1824,
@@ -74,7 +118,7 @@ def check_generation(meta, log, case, events):
         backend="metal",
         warmup=False,
         metal_latency_trial=True,
-        dit_fused=case in ("F", "M"),
+        dit_fused=case in ("F", "M") or case in TE_CASES,
         dit_mlp_row_quant=False,
         dit_wide_down=True,
         i4_mask=0,
@@ -107,7 +151,7 @@ def check_generation(meta, log, case, events):
             and log.count(f"[throughput] experiment={mode} ") == 1,
             "Missing QKV or gate coverage",
         )
-    elif case in ("F", "M"):
+    elif case in ("F", "M") or case in TE_CASES:
         require(log.count("Fused DiT enabled") == 1, "Fused generation unavailable")
     order = ["start", *PREFIXES, "end"]
     require(
@@ -211,6 +255,36 @@ def paired_qos(runs):
     )
 
 
+def paired_te(runs):
+    """Compare adjacent launches within a block, keeping each TE treatment separate."""
+    arms = {r["case"] for r in runs}
+    if len(runs) % 2 or len(arms) != 2 or "L" not in arms or not arms <= TE_CASES.keys():
+        return None
+    candidate = (arms - {"L"}).pop()
+    pairs = []
+    for a, b in zip(runs[::2], runs[1::2]):
+        if a["case"] == b["case"] or a["block"] != b["block"]:
+            return None
+        control, trial = (a, b) if a["case"] == "L" else (b, a)
+        pairs.append(
+            dict(
+                order=a["case"] + b["case"],
+                te_load=trial["te_load"]["seconds"] - control["te_load"]["seconds"],
+                setup=trial["setup"] - control["setup"],
+                dit=trial["dit"]["seconds"] - control["dit"]["seconds"],
+                png=trial["png"] - control["png"],
+                wall=trial["wall"] - control["wall"],
+            )
+        )
+    metrics = ("te_load", "setup", "dit", "png", "wall")
+    return dict(
+        candidate=candidate,
+        pairs=pairs,
+        median_delta={k: median(p[k] for p in pairs) for k in metrics},
+        wins={k: sum(p[k] < 0 for p in pairs) for k in metrics},
+    )
+
+
 def analyze(folder):
     info = json.loads((folder / "runs.json").read_text())
     rows = [json.loads(s) for s in (folder / "samples.jsonl").read_text().splitlines()]
@@ -254,6 +328,12 @@ def analyze(folder):
         )
         wall, steps = check_generation(meta, log, case, events)
         policy = check_policy(log, case, events, steps)
+        if case in TE_CASES:
+            te_load = check_te_load(log, case, info["fresh_te"])
+            require(te_load["seconds"] <= meta["setup_s"] + 0.0001, "TE load outside setup")
+        else:
+            require("[te-load]" not in log and not info.get("fresh_te"), "Unexpected TE trial")
+            te_load = None
 
         def ending(at, duration):
             return window(rows, events[at] - duration, events[at])
@@ -277,6 +357,7 @@ def analyze(folder):
                 position=j + 1,
                 wall=wall,
                 te=meta["te_run_ms"] / 1000,
+                te_load=te_load,
                 setup=meta["setup_s"],
                 gate_upload_s=gate_upload(log, meta["setup_s"]) if case in ("Q", "N", "U") else None,
                 png=events["png"] - events["start"],
@@ -291,6 +372,7 @@ def analyze(folder):
     return dict(
         runs=results,
         paired_qos=paired_qos(results),
+        paired_te=paired_te(results),
         pauses=gaps,
         before=window(rows, start - 4, start),
         after=window(rows, end, end + 4),
@@ -331,5 +413,17 @@ if __name__ == "__main__":
             f"User-initiated minus normal, {paired['wins']}/{len(paired['pairs'])} wall wins, "
             f"mean wall {paired['mean_delta']:+.3f} s, mean DiT {paired['mean_dit_delta']:+.3f} s"
         )
+    if any(r["te_load"] for r in report["runs"]):
+        print("run      te_load_s  resident     calls  advise_ms   png_s")
+        for r in report["runs"]:
+            if t := r["te_load"]:
+                print(
+                    f"{r['name']} {t['seconds']:10.4f} {t['resident']:5}/{t['samples']:<5}"
+                    f" {t['calls']:6} {t['advise_ms']:10.2f} {r['png']:7.3f}"
+                )
+    if paired := report["paired_te"]:
+        print(f"{paired['candidate']} minus L, median paired difference in seconds")
+        for key, value in paired["median_delta"].items():
+            print(f"{key:8} {value:+.4f} s, {paired['wins'][key]}/{len(paired['pairs'])} wins")
     if args.json_out:
         write(args.json_out, report)

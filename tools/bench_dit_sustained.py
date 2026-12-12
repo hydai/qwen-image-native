@@ -1,5 +1,7 @@
 """Measure fresh M5 Max launches with a continuous, system-wide macmon trace."""
 import argparse
+from contextlib import contextmanager
+import ctypes
 import datetime
 import errno
 import hashlib
@@ -9,6 +11,7 @@ import os
 from pathlib import Path
 import pty
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -20,7 +23,9 @@ FILES = {
     "sigmas.bin": "fe5385494537d4b785034e9728ce82a163e0123ffba1f2d4b476688321a6e098",
     "tok_ids.bin": "0010f2a15fdf5bc4dd760140962b0ae1b3abbf1b04607a76d73df7db0bd6979b",
 }
+TE_CASES = {"L": "normal", "R": "ahead", "S": "ordered", "T": "ordered-ahead", "A": "adaptive"}
 CASES = {
+    **{k: ("bench_te_load", "--dit-fused", "--te-experiment", v) for k, v in TE_CASES.items()},
     "Q": ("bench_dit_throughput", "--dit-experiment", "qkv-fused"),
     "N": ("bench_dit_throughput", "--dit-experiment", "qkv-normal"),
     "U": ("bench_dit_throughput", "--dit-experiment", "qkv-user"),
@@ -152,7 +157,27 @@ def timed(args, log):
     return events
 
 
-def launch(out, bins, hashes, name, tag, fixture):
+@contextmanager
+def te_checkpoint(out, fresh):
+    """Give each launch a distinct APFS file mapping without purging the system cache."""
+    if not fresh:
+        yield []
+        return
+    source = Path("models/text_encoders/qwen3vl_8b_int8_convrot.safetensors")
+    with tempfile.TemporaryDirectory(dir=out) as tmp:
+        target = Path(tmp) / source.name
+        clone = ctypes.CDLL(None, use_errno=True).clonefile
+        clone.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+        clone.restype = ctypes.c_int
+        if clone(os.fsencode(source), os.fsencode(target), 0):
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), str(target))
+        if target.samefile(source) or target.stat().st_size != source.stat().st_size:
+            raise RuntimeError("Unexpected TE clone")
+        yield ["--te-path", target]
+
+
+def launch(out, bins, hashes, name, tag, fixture, fresh_te=False):
     stem = out / name
     binary, *options = CASES[tag]
     exe = bins / binary
@@ -177,7 +202,8 @@ def launch(out, bins, hashes, name, tag, fixture):
         "--json-out",
         stem.with_suffix(".json"),
     ]
-    events = timed(args, stem.with_suffix(".log"))
+    with te_checkpoint(out, fresh_te) as extra:
+        events = timed([*args, *extra], stem.with_suffix(".log"))
     if digest(stem.with_suffix(".png")) != TOKYO:
         raise RuntimeError(f"Tokyo PNG mismatch in {name}")
     meta = json.loads(stem.with_suffix(".json").read_text())
@@ -196,8 +222,10 @@ def main():
         "--order",
         default="QQQQQ",
         help="Q qkv-fused, N instrumented default QoS, U instrumented user-initiated QoS, "
-        "B latency trial, F fused, M precompiled fused",
+        "B latency trial, F fused, M precompiled fused, "
+        "L normal TE, R read ahead, S file order, T file order with read-ahead, A adaptive",
     )
+    parser.add_argument("--fresh-te", action="store_true", help="Use a fresh APFS TE clone per launch")
     parser.add_argument("--blocks", type=int, default=1)
     parser.add_argument(
         "--pause", type=float, default=60, help="Seconds between blocks, included in throughput"
@@ -205,6 +233,8 @@ def main():
     parser.add_argument("--interval", type=int, default=250, help="macmon sampling interval in ms")
     config = parser.parse_args()
     order, out = config.order, config.output
+    if config.fresh_te and set(order) - TE_CASES.keys():
+        parser.error("--fresh-te requires TE benchmark cases")
     if out.exists():
         parser.error(f"Output path already exists: {out}")
     if not order or set(order) - CASES.keys() or config.blocks < 1 or not 0 <= config.pause < math.inf:
@@ -226,6 +256,7 @@ def main():
         inputs=FILES,
         binaries=hashes,
         monitor=version,
+        fresh_te=config.fresh_te,
         runs=[],
     )
     with Monitor(out, config.interval) as monitor:
@@ -237,7 +268,7 @@ def main():
             for j, tag in enumerate(order):
                 monitor.check()
                 name = f"{i+1:02d}-{j+1:02d}-{tag}"
-                info["runs"].append(launch(out, config.bin_dir, hashes, name, tag, fixture))
+                info["runs"].append(launch(out, config.bin_dir, hashes, name, tag, fixture, config.fresh_te))
                 write(out / "runs.json", info)
         time.sleep(5)
         monitor.check()

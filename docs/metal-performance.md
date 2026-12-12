@@ -35,6 +35,7 @@ All experiments below have M5 Max measurements. A matched M4 run is still open. 
 | [25 · H256 input quantization](#experiment-25--h256-input-quantization) | Rotate groups of 4 or 16 adjacent channels and combine paired gate/up with H256 | Both layouts preserved the PNG but increased mean wall time. Both fused gate variants lost all 32 blocks. Keep the original row quantizer. |
 | [26 · Pipelining QKV and attention](#experiment-26--pipelining-qkv-and-attention) | Split 32 heads over two Metal queues, compare per-group and final waits, pad SDPA for BF16 parity | The exact split took 8.16% longer in matched eight-step replay. Unpadded groups changed both PNGs. Keep the single graph. |
 | [27 · Sustained DiT performance](#experiment-27--sustained-dit-performance) | Two five-image bursts, continuous GPU samples and eight paired main-thread QoS trials | User-initiated QoS won five wall pairs and three DiT pairs. Mean wall time increased by 0.326 s. Keep the default QoS. |
+| [28 · Text encoder read-ahead](#experiment-28--text-encoder-read-ahead) | File order and one-layer read-ahead with measured page residency | With zero resident samples, adaptive read-ahead saved a median 2.55 s of TE load across four pairs and won 4/4 wall comparisons. Keep it in the benchmark. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -2223,5 +2224,74 @@ for mode in qkv-normal qkv-user; do
         > "$probe/$mode.log"
     grep -F '[DiT profile]' "$probe/$mode.log"
     cmp "$probe/$mode.png" "$out/qos/01-01-N.png"
+done
+```
+
+## Experiment 28 · Text encoder read-ahead
+
+Experiment 27 saw text encoder (TE) loading vary by several seconds. Does reading ahead by one layer reduce *time to PNG*, and is there a benefit to changing the order of the copies? The benchmark keeps the Tokyo seed-42 inputs, M5 Max W8A8 with BF16 attention, `--metal-latency-trial --dit-fused`, the original 1824×1216 grid and eight steps. Timing runs use a fresh process without warm-up, profiling or Metal API Validation.
+
+### Isolating TE load
+
+L copies layers in numerical order. S copies them in order of their first projection in the checkpoint (0, 1, 10, 11, …), writing each to its original layer slot. R and T add `F_RDADVISE` to L and S respectively. The first request precedes the embedding copy. Each subsequent layer is requested just before copying the previous one. Only adjacent byte ranges of the seven INT8 projection weights in a layer are coalesced. A full pass issues 828 requests of 8 MiB each across 36 layers (6,624 MiB requested). The embedding, scales, vision weights and language model head receive no hints.
+
+All arms use `mincore` before copying to sample one page near the midpoint of each 4 MiB interval, 149 in the embedding and 1,656 in the projections. A uses numerical order and requests an 8 MiB chunk only if at least one of its two sampled pages is absent. The samples are a snapshot and can miss evictions or holes. With `--fresh-te` the runner creates a distinct temporary APFS clone of the TE file before starting each process and checks for zero resident samples. The clones share storage. This isolates one file mapping without flushing system caches or establishing a cold SSD. Shared runs reopen the original checkpoint. DiT and VAE always use their original paths.
+
+TE load includes file mapping, planning, sampling, advisory calls, uploads, allocation and unmapping. This interval lies within the existing setup timer. Encoding is separate. The short trials end after saving the 62×4,096 FP32 text features. All 48 tensors had SHA-256 prefix `34b985fcb40ec12a`. Each table entry is a median of four loads in seconds. The first screen balances positions and immediate predecessors within the four rows `LRTS RSLT STRL TLSR`. The second uses `LAAL ALLA`.
+
+| Screen and initial residency | L normal | R ahead | S file order | T both | A adaptive |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Shared, all 1,805 samples | 0.5682 | 0.6346 | 0.5719 | 0.5473 | — |
+| Clone, 0 of 1,805 resident | 3.6669 | 1.2488 | 3.5513 | 1.2476 | — |
+| Shared, 438 on first L, then 1,805 | 0.6470 | — | — | — | 0.5768 |
+| Clone, 0 of 1,805 resident | 3.6555 | — | — | — | 1.3781 |
+
+With zero sampled pages resident, R reduced median load time by 2.418 s (65.9%). T was within 2 ms of R. The first clone L took 6.163 s and remains in the data. L and R both recorded a median of 462,347 major faults in this screen despite the timing difference. These counters cannot measure physical reads. With a shared checkpoint R spent a median of 16.2 ms inside advisory calls and loaded more slowly than L. A skipped all requests on its four shared trials with all samples resident and issued all 828 on each clone. The first shared L in that screen took 3.101 s. Differences between L and A when every sample was resident reflect variation even with zero requests in both arms.
+
+### Full generation
+
+The four-arm screen and R series used executable `cb71a8a1e9b99aa3`. The A screen and three A series used `6d53a8827865f582`, which prepares the same chunk boundaries during sampling for all arms and checks the actual schedule length. Compare each treatment with L in the same series and binary. All 20 Tokyo PNGs matched the [reference bytes](#metal-image-generation-experiments). Wall time includes process exit (`/usr/bin/time -p`). PNG time ends at receipt of the CLI's save confirmation. TE load is already included in setup. Each row shows the median of adjacent paired differences in seconds, treatment minus L, regardless of launch order. Negative is faster.
+
+| Mapping and order | Δ TE load | Δ setup | Δ DiT | Δ PNG | Δ wall | TE wins | Wall wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Clone, LRRLRLLR | -2.1555 | -2.0909 | -0.3206 | -0.8207 | -0.8450 | 3/4 | 2/4 |
+| Clone, LAAL | -2.3815 | -2.5111 | -1.7325 | -4.4959 | -4.5100 | 2/2 | 2/2 |
+| Shared, ALLA | +0.1340 | +0.0762 | -2.1444 | -2.0735 | -2.0950 | 1/2 | 2/2 |
+| Clone, ALLA | -2.5968 | -2.6142 | -0.3943 | -3.0863 | -3.0750 | 2/2 | 2/2 |
+| Both A clone series | -2.5547 | -2.6142 | -0.3943 | -3.0863 | -3.0750 | 4/4 | 4/4 |
+
+R won three of four load comparisons. In the last pair R needed 4.701 s to load, 0.953 s longer than L, but still finished the process 2.20 s sooner. The 72.68 s L, including 62.802 s in DiT, remains in the second pair. Its active-time-weighted GPU frequency averaged 443.5 MHz during DiT, compared with 1,477.2 MHz for the first L.
+
+With zero resident samples, A issued the same 828 requests as R. In the two A clone series, loading saved 2.244–2.604 s in all four pairs. Wall savings were 1.38, 7.64, 2.96 and 3.19 s. The second included a 4.346 s shorter DiT. The last two pairs had less than 5 MHz difference in mean DiT frequency within each pair. These measurements support prefetching when none of the sampled pages are resident. They do not isolate a benefit of A over R on a fresh mapping.
+
+All four shared launches had 1,805 resident samples and issued zero requests. A still finished 2.095 s sooner by the median paired difference. Its DiT was 2.144 s shorter and TE load 0.134 s longer. This is an indication of the variation between launches. Across all 20 runs, DiT varied by a factor of 3.82, while the device-wide estimate of active cycles during DiT varied by a factor of 1.11 (23.57–26.07 billion). For the next kernel comparison, record active cycles alongside wall time and interleave matched inputs. Other GPU clients can affect both metrics.
+
+We collected 1,484 system-wide macmon samples at a requested 500 ms interval. One gap exceeded 750 ms. The largest gap was 752.5 ms. All samples indicated AC power. In separate Metal API Validation runs, an adaptive Kyoto generation matched the reference PNG and the Tokyo tensor matched with partial residency. Reading projection samples from even-numbered layers of a clone before launch produced 828 resident samples and 414 advisory calls.
+
+The fastest of these 20 processes took 22.17 s (22.134 s to the PNG marker), including 17.75 s in DiT and 1.352 s in TE load. Keeping all non-DiT work at 4.42 s leaves 5.58 s for DiT, requiring a 68.6% reduction. Even the shortest DiT interval alone took 16.4481 s. Keep read-ahead in the benchmark. The two release executables and the existing DiT throughput benchmark rebuilt byte-for-byte identically to the merged baseline.
+
+### Reproduction
+
+Use Python 3.11 or newer, `macmon` (measured with 0.12.2), the prepared Tokyo fixture and the standard model paths. For clones, keep the results on the same APFS volume as the TE checkpoint. Use a new output directory for each series. The current executable supports all five arms. Recheck the sampled residency on each machine.
+
+```bash
+set -e
+make -j4 build/bench_te_load
+python3 -B tools/test_te_load.py
+python3 -B tools/test_dit_sustained.py
+out=$(mktemp -d build/te-load.XXXXXX)
+python3 -B tools/bench_te_load.py "$out/screen"
+python3 -B tools/bench_te_load.py "$out/fresh-screen" --fresh-te
+python3 -B tools/bench_dit_sustained.py "$out/fresh" --order LRRLRLLR --interval 500 --fresh-te
+python3 -B tools/bench_te_load.py "$out/adaptive-screen" --adaptive
+python3 -B tools/bench_te_load.py "$out/adaptive-fresh-screen" --adaptive --fresh-te
+python3 -B tools/bench_dit_sustained.py "$out/adaptive-fresh" --order LAAL --interval 500 --fresh-te
+python3 -B tools/bench_dit_sustained.py "$out/adaptive-shared" --order ALLA --interval 500
+python3 -B tools/bench_dit_sustained.py "$out/adaptive-fresh-reverse" --order ALLA --interval 500 --fresh-te
+for series in screen fresh-screen adaptive-screen adaptive-fresh-screen; do
+    python3 -B tools/bench_te_load.py "$out/$series" --analyze
+done
+for series in fresh adaptive-fresh adaptive-shared adaptive-fresh-reverse; do
+    python3 -B tools/analyze_dit_sustained.py "$out/$series" --json-out "$out/$series.json"
 done
 ```
