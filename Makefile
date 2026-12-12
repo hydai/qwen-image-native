@@ -16,6 +16,9 @@ $(METAL_SOURCE): src/metal/parameters.h src/metal/kernels.metal src/metal/dit_fu
 $(BUILD)/qwen_image_native: src/main.hip $(wildcard src/qwen_*.hip) src/safetensors.h src/png_writer.h $(METAL_DEPS) | $(BUILD)
 	$(CXX) $(METAL_FLAGS) -x objective-c++ src/main.hip $(METAL_HOST) $(METAL_LIBS) -o $@
 
+$(BUILD)/bench_dit_pipeline: src/main.hip $(wildcard src/qwen_*.hip) src/safetensors.h src/png_writer.h tools/bench_dit_pipeline.h tools/bench_dit_pipeline_runtime.h $(METAL_DEPS) | $(BUILD)
+	$(CXX) $(METAL_FLAGS) -Itools -DQWEN_METAL_PIPELINE_BENCH -x objective-c++ src/main.hip $(METAL_HOST) $(METAL_LIBS) -o $@
+
 $(BUILD)/bench_te_load: src/main.hip $(wildcard src/qwen_*.hip) src/safetensors.h src/png_writer.h tools/bench_te_load.h $(METAL_DEPS) | $(BUILD)
 	$(CXX) $(METAL_FLAGS) -Itools -DQWEN_METAL_TE_BENCH -x objective-c++ src/main.hip $(METAL_HOST) $(METAL_LIBS) -o $@
 

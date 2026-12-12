@@ -286,6 +286,10 @@ int8_t* metal_upload_gate_pairs(const int8_t* gate_src, const int8_t* up_src) {
     return dst;
 }
 
+#ifdef QWEN_METAL_PIPELINE_BENCH
+#include "bench_dit_pipeline_runtime.h"
+#endif
+
 namespace metal {
 id<MTLComputeCommandEncoder> encoder(const char* name) {
     auto& c = ctx();
@@ -307,6 +311,9 @@ id<MTLComputeCommandEncoder> encoder(const char* name) {
     if (!enc)
         fail([@"Could not encode " stringByAppendingString:key]);
     enc.label = key;
+#ifdef QWEN_METAL_PIPELINE_BENCH
+    pipeline = dit_pipeline::choose(name,pipeline);
+#endif
     [enc setComputePipelineState:pipeline];
     return enc;
 }

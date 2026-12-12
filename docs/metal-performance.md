@@ -36,6 +36,7 @@ All experiments below have M5 Max measurements. A matched M4 run is still open. 
 | [26 · Pipelining QKV and attention](#experiment-26--pipelining-qkv-and-attention) | Split 32 heads over two Metal queues, compare per-group and final waits, pad SDPA for BF16 parity | The exact split took 8.16% longer in matched eight-step replay. Unpadded groups changed both PNGs. Keep the single graph. |
 | [27 · Sustained DiT performance](#experiment-27--sustained-dit-performance) | Two five-image bursts, continuous GPU samples and eight paired main-thread QoS trials | User-initiated QoS won five wall pairs and three DiT pairs. Mean wall time increased by 0.326 s. Keep the default QoS. |
 | [28 · Text encoder read-ahead](#experiment-28--text-encoder-read-ahead) | File order and one-layer read-ahead with measured page residency | With zero resident samples, adaptive read-ahead saved a median 2.55 s of TE load across four pairs and won 4/4 wall comparisons. Keep it in the benchmark. |
+| [29 · DiT pipeline threadgroup sizes](#experiment-29--dit-pipeline-threadgroup-sizes) | Four descriptor settings with unchanged 128-thread dispatches | Capping at 128 saved 0.37% on the projection total in one sweep and cost 0.04% in the next. Two of four wall wins. Keep the default pipelines. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -2294,4 +2295,87 @@ done
 for series in fresh adaptive-fresh adaptive-shared adaptive-fresh-reverse; do
     python3 -B tools/analyze_dit_sustained.py "$out/$series" --json-out "$out/$series.json"
 done
+```
+
+## Experiment 29 · DiT pipeline threadgroup sizes
+
+Can Metal compile faster INT8 projection kernels when it knows the threadgroup size? The fused M5 Max path already dispatches exactly 128 threads per group for image QKV, attention output, paired gate/up and wide down. We changed the pipeline descriptors for just those four functions. All variants use the generation shader source, original work grids, weights, arithmetic and buffer layouts. The text encoder, prefix, full 32-head BF16 SDPA, quantization and VAE use their normal pipelines.
+
+The control uses the existing pipelines. The four candidates set `threadGroupSizeIsMultipleOfThreadExecutionWidth` (SIMD), `maxTotalThreadsPerThreadgroup` to 128 (cap), `requiredThreadsPerThreadgroup` to 128×1×1 (fixed), or all three together. The M5 Max on macOS 26.7.3 reported SIMD width 32 throughout. Its maximum changed from 1,024 to 128 for cap and all. The required shape changed from 0×0×0 to 128×1×1 for fixed and all. Static threadgroup memory stayed at 16 KiB for attention output and 32 KiB for each of the other three kernels. These readbacks check the settings. They cannot establish how many groups were resident on a GPU core.
+
+### Rotated block replays
+
+Each Tokyo run samples four of the 32 blocks at each step. The first sweep uses zero-based block indices congruent to the step index modulo eight. The second adds four modulo eight, giving 64 distinct input and block combinations. At each point an ordinary block establishes the reference. Replay restores the incoming BF16 residual, fills the other output buffers with a sentinel, and runs each candidate and two copies of the control four times in rotating and reversed order. All 1,536 replays matched Q, K, V including the prefix, attention output, SwiGLU and the outgoing residual byte for byte. Both PNGs matched the [Tokyo reference](#metal-image-generation-experiments).
+
+The profiler synchronizes each operation. It measures GPU spans, while block wall time includes host dispatch and waits. Replay timing excludes restoration and verification. For each block take the median of four passes per setting and compare to the mean of the two control medians. The projection total sums the four GPU spans within each pass before taking the median. Entries show the first and second sweep medians across blocks. Positive savings mean faster. Control gap is the median absolute difference between the two controls relative to their mean.
+
+| Stage | Control (ms) | Gap | SIMD | Cap | Fixed | All |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| QKV | 13.588 / 12.651 | 4.68% / 5.91% | -0.71% / +0.02% | +0.90% / -0.91% | +0.39% / +0.60% | +0.12% / -1.42% |
+| Attention output | 4.159 / 4.211 | 1.52% / 2.38% | +0.11% / -0.28% | +0.75% / -0.20% | +0.30% / -0.03% | +0.18% / -0.06% |
+| Gate/up | 21.437 / 22.054 | 0.85% / 1.19% | +0.34% / -0.14% | +0.28% / -0.13% | +0.06% / +0.09% | -0.29% / +0.39% |
+| MLP down | 11.735 / 12.099 | 0.98% / 1.11% | +0.17% / +0.57% | +0.43% / +0.40% | -0.17% / +0.21% | -0.52% / +0.62% |
+| Four projections | 51.349 / 51.395 | 2.18% / 2.06% | -0.63% / -0.28% | +0.37% / -0.04% | +0.16% / +0.90% | -0.47% / +0.41% |
+| SDPA | 32.649 / 34.046 | 2.28% / 2.17% | +0.42% / +0.17% | -0.34% / +0.03% | +0.19% / +1.31% | +0.06% / +0.60% |
+| Block wall | 88.375 / 90.473 | 1.90% / 2.50% | -0.38% / -0.31% | -0.11% / +1.00% | +0.47% / +0.94% | -0.75% / +0.45% |
+
+Cap led the first sweep on the projection total, so we kept it for the shifted sweep and both subsequent comparisons. It beat both controls on 14 of 32 blocks in the first sweep and 11 in the second. Its 0.37% median saving became a 0.04% slowdown. The duplicate controls differed more than any of the four projection totals changed. Even the unmodified attention operation varied across trials.
+
+### Matched steps and independent launches
+
+The matched comparison runs the entire image forward pass twice per arm per step in DCCD order on odd-numbered steps and CDDC on even-numbered steps. D uses the default pipelines, C caps all four at 128. Two extra passes at step one warm the pipelines and populate the text cache. Each pass starts with the same latent for that step and checks all 554,496 FP32 velocity elements. Only the control advances Euler. The table sums the two-pass means over eight steps. It excludes warm-up, prefix fill, Euler, checking and decoding. All 64 timed velocities and four warm-up velocities matched.
+
+| Replay | D (s) | C (s) | C saving | C step wins | D Gcycles | C Gcycles | C cycle wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before | 26.3851 | 26.5154 | -0.49% | 4/8 | 25.200 | 25.241 | 3/8 |
+| After | 28.2136 | 27.4587 | +2.68% | 7/8 | 24.017 | 23.863 | 5/8 |
+
+We ran these comparisons immediately before and after the eight independent launches. C changed from 0.49% slower to 2.68% faster. Its estimated active cycles changed by +0.16% and −0.64%, respectively. In the second comparison the first step alone accounted for 0.384 s of the 0.755 s difference. The sweeps used the initial benchmark build. Both matched comparisons and the fresh launches used one clean rebuild after adding a duplicate-option check and removing an unused include and a redundant copy outside the step timer. Shader code, block replays and timing boundaries were unchanged.
+
+Each of the eight processes started without warm-up, profiling or validation. The executable, Tokyo seed-42 inputs, 1824×1216 dimensions, eight steps, W8A8 and `--metal-latency-trial --dit-fused` were fixed. The OS file cache was shared. The cap arm creates its additional pipelines in setup. PNG time ends at the CLI save marker. Wall time (`/usr/bin/time -p`) includes process exit. GPU MHz is weighted by device active time over DiT. Cycle estimates integrate frequency times active fraction over the measured intervals using system-wide `macmon 0.12.2` readings at a requested 500 ms interval. They include other GPU clients.
+
+| Run | Setup (s) | DiT (s) | GPU MHz | Gcycles | VAE (s) | PNG (s) | Wall (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 01-01-D | 1.318 | 26.9893 | 927.6 | 25.030 | 3.014 | 31.662 | 31.69 |
+| 01-02-C | 1.101 | 29.1376 | 852.8 | 24.839 | 3.443 | 34.019 | 34.05 |
+| 01-03-C | 1.414 | 27.1911 | 923.8 | 24.463 | 2.972 | 31.952 | 31.98 |
+| 01-04-D | 0.966 | 26.4806 | 902.9 | 23.613 | 2.964 | 31.022 | 31.08 |
+| 01-05-C | 1.409 | 27.8597 | 871.0 | 24.144 | 3.240 | 32.952 | 32.98 |
+| 01-06-D | 1.016 | 29.4710 | 829.6 | 24.393 | 3.849 | 34.688 | 34.72 |
+| 01-07-D | 1.363 | 31.6474 | 765.5 | 24.028 | 3.009 | 36.362 | 36.39 |
+| 01-08-C | 1.012 | 28.4805 | 881.3 | 25.026 | 3.242 | 33.042 | 33.07 |
+
+C won two of four comparisons for wall, PNG, DiT and active cycles. Average time to PNG was 33.434 s for D and 32.991 s for C. Time through exit averaged 33.47 s for D and 33.02 s for C. The four wall differences (C minus D) were +2.36, +0.90, −1.74 and −3.32 s. In the last pair C ran at 116 MHz higher mean GPU frequency during DiT and consumed an estimated 998 million more active cycles. Across all four pairs C averaged 0.480 s less DiT time but 352 million more active cycles. Timing variation prevents attributing the mean saving to the cap.
+
+### Remaining cost
+
+How much work would remain if a kernel took no time? A separate local build of `1e78d13` used the same fused flags and shader source. On the first sweep's 32 samples, run the block normally to fill its buffers, then replay the identical incoming residual. Omit only the dispatches for selected outputs already in those buffers. For each sample, alternate all seven combinations of QKV, SDPA and paired gate/up with two full controls, four times each. Compare the same six BF16 buffers after every pass. All 1,152 comparisons and the Tokyo PNG matched. This diagnostic is separate from the pipeline benchmark and requires identical inputs.
+
+We timed each whole block through completion without per-operator waits, excluding restoration and comparisons. Using the same per-block medians and duplicate control average as in the sweeps, the median full block took 86.469 ms. The median control gap was 2.21%. With SDPA omitted it was 52.933 ms. Omitting SDPA and gate/up together left 31.479 ms. Omitting all three left 19.707 ms (17.254–22.891 ms), still including quantization, the attention output projection, MLP down and residuals. No single omission or pair reached the per-block budget below. Two of the 32 medians exceeded it even with all three omitted. Real steps have different inputs and the GPU operating point can change between runs. These measurements do not predict a generation time or establish that any cross-step reuse is exact.
+
+The fastest fresh process (D) took 31.08 s, with 26.4806 s in DiT. Holding other work at 4.5994 s leaves 5.4006 s for DiT, a 79.6% reduction. Dividing that time by 256 gives 21.10 ms per image block, including a share of the other DiT work. Ending at the PNG marker (31.022 s) instead leaves 5.458 s for DiT, or 21.32 ms per block. Keep the original pipelines. Both generation binaries and the existing throughput and TE benchmarks rebuilt byte-identically to the merged baseline. Separate Metal API Validation runs of cap and all on Kyoto matched the reference PNG.
+
+### Reproduction
+
+Use the M5 Max, the macOS 26 SDK or newer, Python 3.11 or newer, macmon and the prepared Tokyo fixture from the top of this page. Keep probe timings separate from generation. The diagnostic JSON includes all replays in its DiT timer. The standalone analysis checks the effective pipeline states, dispatch counts, sample order, timing constraints and PNG hash. The local matched comparisons also recorded macmon during the timestamped passes.
+
+```bash
+set -e
+make -j4 build/bench_dit_pipeline
+python3 -B tools/test_dit_pipeline.py
+out=$(mktemp -d build/dit-pipeline.XXXXXX)
+pipeline_probe() {
+    local name=$1 mode=$2
+    env -u MTL_DEBUG_LAYER ./build/bench_dit_pipeline --mode generate --ref-dir build/tokyo-1824 \
+        --width 1824 --height 1216 --steps 8 --metal-latency-trial --dit-fused \
+        --pipeline-experiment "$mode" --json-out "$out/$name.json" --out-png "$out/$name.png" \
+        > "$out/$name.log" 2>&1
+    python3 -B tools/analyze_dit_pipeline.py "$out/$name.log" --json-out "$out/$name-summary.json"
+}
+pipeline_probe sweep sweep
+pipeline_probe shift sweep-shift
+pipeline_probe before steps-cap
+python3 -B tools/bench_dit_sustained.py "$out/fresh" --order DCCDCDDC --interval 500
+python3 -B tools/analyze_dit_sustained.py "$out/fresh" --json-out "$out/fresh-summary.json"
+pipeline_probe after steps-cap
 ```

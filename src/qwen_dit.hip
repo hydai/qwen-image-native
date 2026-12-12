@@ -4,6 +4,9 @@
 #endif
 #include "safetensors.h"
 #include "kernels.h"
+#ifdef QWEN_METAL_PIPELINE_BENCH
+#include "bench_dit_pipeline.h"
+#endif
 #ifdef QWEN_METAL_THROUGHPUT_BENCH
 #include "bench_dit_reuse.h"
 #endif
@@ -780,7 +783,18 @@ struct QwenImage21DiT {
         // img_in: [64, M_img] -> [M_img, 4096] bf16
         launch_dit_img_in(d_latent_nchw, d_img_in_w, d_x, M_img, st);
 
+#ifdef QWEN_METAL_PIPELINE_BENCH
+        dit_pipeline::begin_image();
+#endif
         for (int i = 0; i < NUM_BLOCKS; ++i) {
+#ifdef QWEN_METAL_PIPELINE_BENCH
+            if (dit_pipeline::sample(i)) {
+                dit_pipeline::compare_block(*this, i, [&] {
+                    run_block(i, d_x, M_img, s1, g1, s2, g2, false, st);
+                });
+                continue;
+            }
+#endif
 #ifdef QWEN_METAL_THROUGHPUT_BENCH
             if (throughput::cache::state.boundary(throughput::step,i,d_x)) continue;
             if (throughput::skip::plan.width && throughput::skip::state.boundary(throughput::step,i,d_x))
@@ -812,6 +826,9 @@ struct QwenImage21DiT {
 #ifdef QWEN_METAL_THROUGHPUT_BENCH
         if (throughput::skip::plan.width)
             throughput::skip::state.boundary(throughput::step,NUM_BLOCKS,d_x);
+#endif
+#ifdef QWEN_METAL_PIPELINE_BENCH
+        dit_pipeline::end_image();
 #endif
         // Final LastLayer AdaLN + proj_out -> [64, M_img] f32
         launch_dit_last_adaln_proj_out(d_x, s_last, d_proj_out_w, d_out_nchw, M_img, EPS, st);

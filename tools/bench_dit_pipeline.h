@@ -1,0 +1,123 @@
+#pragma once
+#include "metal/runtime.h"
+#include <cstring>
+#include <ctime>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace dit_pipeline {
+// All variants use the production shader source, tile geometry and buffers.
+enum Mode { Base, Simd, Cap, Fixed, All, Count };
+inline constexpr const char* names[] = {"base", "simd", "cap", "fixed", "all"};
+inline std::string experiment;
+inline Mode selected = Base, current = Base;
+inline bool sweep = false, paired = false;
+inline int step = 0, samples = 0, forwards = 0;
+inline constexpr int rounds = 4;
+inline constexpr int cases = Count + 1; // Include a duplicate default pipeline.
+
+inline void select(const std::string& name) {
+    if (!experiment.empty()) throw std::runtime_error("Select only one pipeline experiment");
+    experiment = name;
+    sweep = name == "sweep" || name == "sweep-shift";
+    if (sweep) return;
+    for (int i = 0; i < Count; ++i) {
+        if (name == names[i] || (i && name == std::string("steps-") + names[i])) {
+            paired = name != names[i];
+            selected = Mode(i);
+            return;
+        }
+    }
+    throw std::runtime_error("Expected --pipeline-experiment base, simd, cap, fixed, all, "
+                             "sweep, sweep-shift or steps-<candidate>");
+}
+
+void prepare();
+void begin_image();
+void end_image();
+void measure(int block, int round, int slot, int index, double wall_ms);
+
+inline bool sample(int block) {
+    return sweep && block % 8 == (step + (experiment == "sweep-shift" ? 4 : 0)) % 8;
+}
+
+// Use an ordinary block to produce the reference. Each replay restores the
+// residual and overwrites the full scratch output, including the K/V prefix.
+template<class DiT, class Run>
+void compare_block(DiT& dit, int block, Run run) {
+    const size_t image = size_t(dit.M_img) * DiT::DIM, kv = image + size_t(dit.S_prefix) * DiT::DIM;
+    struct Output {
+        uint16_t* data;
+        size_t count;
+        std::vector<uint16_t> ref;
+    };
+    Output outputs[] = {
+        {dit.d_q,image,{}}, {dit.d_k_full,kv,{}}, {dit.d_v_full,kv,{}},
+        {dit.d_attn_o,image,{}}, {dit.d_swiglu,3*image,{}}, {dit.d_x,image,{}}
+    };
+    hipDeviceSynchronize();
+    std::vector<uint16_t> input(dit.d_x,dit.d_x+image);
+    current = Base;
+    run();
+    hipDeviceSynchronize();
+    for (auto& out : outputs) out.ref.assign(out.data,out.data+out.count);
+    for (int r = 0; r < rounds; ++r) {
+        for (int slot = 0; slot < cases; ++slot) {
+            const int index = (samples + (r/2)*(cases/2) + (r%2 ? cases-1-slot : slot)) % cases;
+            current = index == Count ? Base : Mode(index);
+            for (auto& out : outputs)
+                if (out.data != dit.d_x) memset(out.data,0xff,out.count*sizeof(uint16_t));
+            memcpy(dit.d_x,input.data(),image*sizeof(uint16_t));
+            metal_begin_dit_profile(MetalDiTProfile::Operators);
+            GpuTimer timer;
+            timer.start();
+            run();
+            double elapsed = timer.stop_ms();
+            for (auto& out : outputs) {
+                if (memcmp(out.data,out.ref.data(),out.count*sizeof(uint16_t)))
+                    throw std::runtime_error("Pipeline replay changed a BF16 tensor");
+            }
+            measure(block,r,slot,index,elapsed);
+        }
+    }
+    current = Base;
+    ++samples;
+    // The final residual is bitwise identical to the saved reference.
+    fflush(stdout);
+}
+
+// Time both orders at every step with the cached text prefix. Only the
+// reference velocity advances Euler, after every FP32 element has matched.
+template<class Run>
+void compare_steps(float* velocity, size_t size, Run run) {
+    std::vector<float> ref(size);
+    const int first = step ? 0 : -2;
+    for (int slot = first; slot < 4; ++slot) {
+        const bool trial = slot < 0 ? slot == -1 : (slot == 1 || slot == 2) != bool(step%2);
+        current = trial ? selected : Base;
+        hipDeviceSynchronize();
+        memset(velocity,0xff,size*sizeof(float));
+        auto start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        run();
+        hipDeviceSynchronize();
+        auto end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (slot != first && memcmp(ref.data(),velocity,size*sizeof(float))) {
+            throw std::runtime_error("Pipeline step changed the FP32 velocity");
+        }
+        // The first pass can be a candidate. Save the actual control result.
+        if (slot == first || !trial) memcpy(ref.data(),velocity,size*sizeof(float));
+        printf("[pipeline-step] step=%d slot=%d mode=%s start=%llu end=%llu\n",
+               step+1,slot,names[current],start,end);
+    }
+    memcpy(velocity,ref.data(),size*sizeof(float));
+    fflush(stdout);
+}
+
+inline void finish() {
+    if (forwards != (paired ? 34 : 8) || samples != (sweep ? 32 : 0))
+        throw std::runtime_error("Incomplete pipeline experiment");
+    printf("[pipeline] mode=%s forwards=%d samples=%d projections=%d\n",
+           experiment.c_str(),forwards,samples,4*(32*forwards + samples*cases*rounds));
+}
+} // namespace dit_pipeline

@@ -6,7 +6,8 @@ import re
 from pathlib import Path
 from statistics import mean, median
 
-from bench_dit_sustained import CASES, FIELDS, FILES, PREFIXES, TE_CASES, TOKYO, digest, write
+from analyze_dit_pipeline import check_pipelines, paired_processes
+from bench_dit_sustained import CASES, FIELDS, FILES, PIPELINES, PREFIXES, TE_CASES, TOKYO, digest, write
 
 
 def require(condition, what):
@@ -112,13 +113,14 @@ def check_te_load(log, case, fresh):
 
 
 def check_generation(meta, log, case, events):
+    fused = case in ("F", "M") or case in TE_CASES or case in PIPELINES
     expected = dict(
         width=1824,
         height=1216,
         backend="metal",
         warmup=False,
         metal_latency_trial=True,
-        dit_fused=case in ("F", "M") or case in TE_CASES,
+        dit_fused=fused,
         dit_mlp_row_quant=False,
         dit_wide_down=True,
         i4_mask=0,
@@ -131,6 +133,11 @@ def check_generation(meta, log, case, events):
     require(all(meta[k] == v for k, v in expected.items()), "Unexpected generation settings")
     mode = CASES[case][-1] if case in ("Q", "N", "U") else None
     require(meta.get("dit_experiment") == mode, "Unexpected experiment")
+    require(meta.get("pipeline_experiment") == PIPELINES.get(case), "Unexpected pipeline experiment")
+    if case in PIPELINES:
+        check_pipelines(log, PIPELINES[case])
+    else:
+        require("[pipeline" not in log, "Unexpected pipeline instrumentation")
     lib = "metallib" if case == "M" else "source"
     markers = (
         "Apple M5 Max",
@@ -151,7 +158,7 @@ def check_generation(meta, log, case, events):
             and log.count(f"[throughput] experiment={mode} ") == 1,
             "Missing QKV or gate coverage",
         )
-    elif case in ("F", "M") or case in TE_CASES:
+    elif fused:
         require(log.count("Fused DiT enabled") == 1, "Fused generation unavailable")
     order = ["start", *PREFIXES, "end"]
     require(
@@ -369,7 +376,7 @@ def analyze(folder):
             )
         )
     span = end - start
-    return dict(
+    report = dict(
         runs=results,
         paired_qos=paired_qos(results),
         paired_te=paired_te(results),
@@ -386,6 +393,9 @@ def analyze(folder):
         max_delay=max(abs(x["delay"]) for x in rows),
         ac_all=all(x["ac"] for x in rows),
     )
+    if pairs := paired_processes(results):
+        report["paired_pipeline"] = pairs
+    return report
 
 
 if __name__ == "__main__":
@@ -425,5 +435,12 @@ if __name__ == "__main__":
         print(f"{paired['candidate']} minus L, median paired difference in seconds")
         for key, value in paired["median_delta"].items():
             print(f"{key:8} {value:+.4f} s, {paired['wins'][key]}/{len(paired['pairs'])} wins")
+    if paired := report.get("paired_pipeline"):
+        print(f"{paired['candidate']} minus D, paired differences in seconds or millions of active GPU cycles")
+        for key, value in paired["median_delta"].items():
+            print(
+                f"{key:8} median {value:+.4f}, mean {paired['mean_delta'][key]:+.4f}, "
+                f"{paired['wins'][key]}/{len(paired['pairs'])} wins"
+            )
     if args.json_out:
         write(args.json_out, report)
