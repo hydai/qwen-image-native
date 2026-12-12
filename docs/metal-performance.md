@@ -26,6 +26,7 @@ All experiments below have M5 Max measurements. A matched M4 run is still open. 
 | [16 · Spatial DiT token merging](#experiment-16--spatial-dit-token-merging) | Fixed and adaptive 2×2 merges across full blocks or MLP alone | One MLP-only step kept SSIM at 0.9925 on Tokyo and 0.9917 on Kyoto, removing 1.62% of projection work. Four-way merging in all blocks reduced Tokyo SSIM to 0.3379. Keep full rows. |
 | [17 · Cross-step compensation](#experiment-17--cross-step-compensation-for-merged-tokens) | Saved position differences, partial recovery and blending of group means | The step 5 blend improved SSIM from 0.9678 to 0.9834 on Tokyo and from 0.9690 to 0.9869 on Kyoto. Using the same saved mean for six consecutive steps reduced Tokyo SSIM to 0.5908. Keep the full grid. |
 | [18 · VAE output convolution](#experiment-18--vae-output-convolution) | Compute 32 pixels per SIMD group and reuse four rows of RGBA weights | At 1824×1216 the layer median fell from 84.82 to 5.34 ms with identical BF16 output. The full process won one of two pairs. Keep it in the opt-in M5 Max trial. |
+| [19 · Fused DiT generation](#experiment-19--fused-dit-generation) | Paired gate/up, fused QKV on image and text rows, and an early return in the final prefix block | The trial won three of four Tokyo pairs, averaging 30.77 s against 31.43 s. All reference PNGs matched. Keep `--dit-fused` opt-in because process timing varied widely. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -1366,3 +1367,68 @@ for label in ab-a ab-b ba-b ba-a; do
 done
 shasum -a 256 "$out"/*.png
 ```
+
+## Experiment 19 · Fused DiT generation
+
+Can the exact kernels from experiments 11 and 12 improve both ends of the eight-step schedule in the generation executable? The additional `--dit-fused` option requires the M5 Max latency trial and both 128-thread Metal pipelines. It changes neither the checkpoint nor the sampler. The ordinary W8A8 and benchmark controls retain their original settings.
+
+* Load each matching pair of 64-channel gate and up panels into adjacent rows of the final shared buffer. The paired kernel consumes the new layout for text and image rows. Weight scales remain in checkpoint order.
+* Use grouped 64×128 QKV with RMSNorm and RoPE for both the text prefix and the image. Experiment 12 fused only the image path. Keep the intermediate BF16 rounding and preserve the prefix of each image K/V head.
+* The final text block can stop once it has populated the last K/V cache. No later text block reads its residual. Every image step still processes all 32 blocks at full resolution with token-major BF16 attention.
+
+### Fresh processes
+
+A uses `--metal-latency-trial` on the merged experiment 18 generation path. B adds `--dit-fused`. Both use the same executable with embedded shader source, Tokyo at 1824×1216, the original eight-step schedule, wide down, five MPS upsampling stages and native VAE mid attention. The M5 Max runs share the OS file cache. Each starts a new process with no warm-up, profiler or validation layer. All values are seconds. Wall time includes launch through PNG output and process exit. The first step includes prefix fill.
+
+| Order | A wall | B wall | A DiT | B DiT | A step 1 | B step 1 | A step 8 | B step 8 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| AB | 21.97 | 26.43 | 18.2039 | 22.0968 | 2.1998 | 2.3112 | 2.4169 | 2.9986 |
+| BA | 35.42 | 32.14 | 31.2036 | 27.7846 | 3.9462 | 3.4625 | 3.7282 | 3.4072 |
+| BA | 34.86 | 33.50 | 30.3451 | 29.2982 | 3.6432 | 3.9072 | 4.2950 | 3.4499 |
+| AB | 33.47 | 31.01 | 29.0227 | 26.9953 | 4.3951 | 3.5593 | 3.5161 | 3.1542 |
+| Mean | 31.43 | 30.77 | 27.1938 | 26.5437 | 3.5461 | 3.3100 | 3.4890 | 3.2525 |
+
+All eight PNGs matched the Tokyo control byte for byte. B won three pairs for wall and DiT time, two for the first step and three for the last step. Mean wall time fell by 0.66 s (2.10%) and DiT time by 0.65 s (2.39%). The A timings ranged from 21.97 to 35.42 s, much more than the mean difference. The fastest process used A. These four pairs do not establish a stable end-to-end gain. Both paths peaked at 10.354 GiB of sampled Metal allocations.
+
+### Matched inputs
+
+A separate local diagnostic loaded both weight layouts and gave each version the same latent and text embeddings. It alternated order, excluded an initial warm-up pair, reset the prefix cache before every first-step pass and advanced Euler only with the original velocity. The interval includes dispatch and synchronization and excludes output checks, Euler and image decoding. The first and last steps each used four pairs. Steps 2–7 each used one pair to check the remaining trajectory.
+
+| Step | A mean (ms) | B mean (ms) | Mean saved (ms) | B wins |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 3788.569 | 3568.159 | 220.409 | 4/4 |
+| 8 | 3681.236 | 3363.503 | 317.733 | 4/4 |
+
+All 28 timed passes matched the FP32 velocity at every one of the 554,496 positions per step. The two initial warm-up passes also matched. All 16,252,928 BF16 values across the 32 K/V caches and the final PNG matched the control. This in-process comparison excludes loading both sets of weights.
+
+To isolate the early return, a separate prefix replay used the fused kernels throughout. Each invocation rebuilt the entire 62-token prefix cache. After a warm-up pair, eight alternating pairs gave median times of 40.284 ms with the final text block completed and 39.489 ms when it stopped after QKV. The median paired saving was 0.744 ms (8/8 wins). Every cache element matched. The one-time prefix saving is small relative to the cost of 256 image blocks.
+
+### Remaining cost
+
+Two separate `--profile-dit ops` runs measured the second step. In B, the 32 fused QKV dispatches had a median of 12.693 ms. A used 32 QKV dispatches at 13.286 ms and 64 separate RoPE dispatches at 0.410 ms. Paired gate/up had a median of 24.186 ms against 28.710 ms. The unchanged attention operation took 36.804 ms in B and 37.370 ms in A. The profiler synchronizes after each operation. These medians describe this session and should not be summed as process timings.
+
+At B's observed mean of 4.2263 s outside DiT, a 10 s budget leaves 5.7737 s for the whole denoiser, or 22.55 ms per image block including its share of other work. That requires about 4.60× the measured DiT throughput. Even the profiled attention median alone exceeded that per-block budget.
+
+### Reproduction
+
+Run from a checkout with the checkpoints and prepared inputs. The JSON array `dit_step_ms` gives the individual Metal generation steps in sampler order. Keep profiled and validation runs out of the timing sample.
+
+```bash
+set -e
+make -j4 all build/qwen_image_native_metallib build/bench_dit_throughput build/metal_test_dit_tokens
+MTL_DEBUG_LAYER=1 make test-metal
+MTL_DEBUG_LAYER=1 ./build/metal_test_dit_tokens
+out=$(mktemp -d build/dit-fused.XXXXXX)
+args=(--mode generate --width 1824 --height 1216 --ref-dir build/tokyo-1824 --steps 8 --metal-latency-trial)
+for tag in ab1-a ab1-b ba2-b ba2-a ba3-b ba3-a ab4-a ab4-b; do
+    extra=()
+    if [[ "$tag" == *-b ]]; then extra=(--dit-fused); fi
+    /usr/bin/time -p ./build/qwen_image_native "${args[@]}" "${extra[@]}" \
+        --json-out "$out/$tag.json" --out-png "$out/$tag.png" > "$out/$tag.log" 2>&1
+    cmp "$out/ab1-a.png" "$out/$tag.png"
+    grep -E '^real |Native DiT 8 steps' "$out/$tag.log"
+done
+shasum -a 256 "$out"/*.png
+```
+
+The Metal inference test covers 1, 62, 157, 512 and 577 rows, nonzero prefix offsets and the final partial tile group. It compares all post-RoPE Q/K, V and SwiGLU values against the original kernels. Under Metal API Validation, the source build reproduced Kyoto at 1824×1216 with 157 prefix tokens, and the precompiled build reproduced the 768×768 apple reference. The throughput target's `qkv-fused` mode also reproduced the Tokyo control after sharing the kernels.

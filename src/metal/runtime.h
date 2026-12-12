@@ -33,6 +33,13 @@ bool metal_enable_wide_down();
 bool metal_enable_latency_trial();
 bool metal_latency_trial();
 bool metal_has_vae_head32();
+bool metal_has_dit_fused();
+int8_t* metal_upload_gate_pairs(const int8_t* gate_src, const int8_t* up_src);
+void metal_paired_gate(const int8_t* x, const float* xs, const int8_t* weights, const float* ws,
+                       uint16_t* dst, int rows);
+void metal_fused_qkv(const int8_t* x, const float* xs, const int8_t* weights, const float* ws,
+                     uint16_t* q, uint16_t* key, uint16_t* value, const float* qnorm, const float* knorm,
+                     const float* cosine, const float* sine, int rows, int keys, float eps);
 bool metal_has_mlp_row_quant();
 void metal_quantize_mlp_row(const uint16_t* gated, int8_t* q, float* scales, int rows);
 bool metal_uses_wide_down();

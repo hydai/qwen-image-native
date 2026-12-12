@@ -10,7 +10,7 @@ METAL_DEPS = $(METAL_HOST) $(METAL_SOURCE) src/metal/runtime.h src/common.h src/
 
 all: $(BUILD)/qwen_image_native
 
-$(METAL_SOURCE): src/metal/parameters.h src/metal/kernels.metal | $(BUILD)
+$(METAL_SOURCE): src/metal/parameters.h src/metal/kernels.metal src/metal/dit_fused.metal | $(BUILD)
 	cat $^ > $@
 
 $(BUILD)/qwen_image_native: src/main.hip $(wildcard src/qwen_*.hip) src/safetensors.h src/png_writer.h $(METAL_DEPS) | $(BUILD)

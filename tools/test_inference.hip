@@ -374,6 +374,79 @@ static std::vector<unsigned char> trial_snapshot() {
     return bytes;
 }
 
+// Compare all projected channels after BF16 rounding, including K/V cache
+// offsets and the final partial group of 64-row tiles.
+static void test_dit_fused() {
+    if (std::strcmp(metal_device_name(), "Apple M5 Max") || !metal_has_int8_matmul()) return;
+    if (!metal_has_dit_fused()) {
+        fprintf(stderr, "Fused DiT pipelines unavailable on M5 Max.\n");
+        exit(1);
+    }
+    constexpr int dim = 4096, n = 12288, m = 577;
+    constexpr float eps = 1e-6f;
+    unsigned seed = 42;
+    auto codes = [&](size_t count) {
+        std::vector<int8_t> v(count);
+        for (auto& x : v) {
+            seed = seed * 1664525u + 1013904223u;
+            x = int(seed >> 24) - 128;
+        }
+        return v;
+    };
+    auto scales = [](int count, float factor) {
+        std::vector<float> v(count);
+        for (int i = 0; i < count; ++i) v[i] = factor * (1 + i % 73);
+        return upload(v);
+    };
+    auto x = upload(codes(m * dim));
+    auto xs = scales(m, 0.000073f), ws = scales(2 * n, 0.000031f);
+    auto qn = scales(128, 0.015f), kn = scales(128, 0.019f);
+    auto cs = scales(m * 64, 0.012f), sn = scales(m * 64, -0.009f);
+    // Treat the first half of the ordinary gate/up matrix as a QKV matrix too.
+    auto gate = codes(n * dim), up = codes(n * dim);
+    auto plain = pack_and_upload_i8_cat_n({{gate.data(), n}, {up.data(), n}}, dim);
+    auto pairs = metal_upload_gate_pairs(gate.data(), up.data());
+    for (int rows : {1, 62, 157, 512, m}) {
+        int prefix = rows == m ? 157 : 0, keys = rows + prefix;
+        auto snapshot = [&](bool fused) {
+            auto buffer = [](int count) { return upload(std::vector<uint16_t>(count, 0x5a5a)); };
+            auto q = buffer(rows * dim), k = buffer(keys * dim), v = buffer(keys * dim);
+            auto out = buffer(rows * n);
+            if (fused) {
+                metal_fused_qkv(x, xs, plain, ws, q, k, v, qn, kn, cs, sn, rows, keys, eps);
+                metal_paired_gate(x, xs, pairs, ws, out, rows);
+            } else {
+                launch_gemm_i8_split_qkv(x, xs, plain, ws, q, k, v, rows, dim, dim, keys, prefix);
+                launch_rms_rope_qk_dit(q, k, qn, kn, cs, sn, rows, 32, eps, keys, prefix);
+                launch_gemm_i8_swiglu(x, xs, plain, ws, out, rows, n, dim);
+            }
+            hipDeviceSynchronize();
+            std::vector<uint16_t> result(q, q + rows * dim);
+            for (auto kv : {k, v}) {
+                for (int h = 0; h < 32; ++h)
+                    for (int i = 0; i < prefix * 128; ++i)
+                        if (kv[h * keys * 128 + i] != 0x5a5a) {
+                            fprintf(stderr, "DiT projection overwrote prefix cache.\n");
+                            exit(1);
+                        }
+                result.insert(result.end(), kv, kv + keys * dim);
+            }
+            result.insert(result.end(), out, out + rows * n);
+            hipFree(q); hipFree(k); hipFree(v); hipFree(out);
+            return result;
+        };
+        auto ref = snapshot(false), actual = snapshot(true);
+        if (ref != actual) {
+            auto pos = std::mismatch(ref.begin(), ref.end(), actual.begin());
+            fprintf(stderr, "Fused DiT differs at BF16 element %td for %d rows.\n", pos.first - ref.begin(), rows);
+            exit(1);
+        }
+    }
+    hipFree(x); hipFree(xs); hipFree(ws); hipFree(qn); hipFree(kn);
+    hipFree(cs); hipFree(sn); hipFree(plain); hipFree(pairs);
+    puts("PASS fused DiT QKV, prefix cache and paired gate/up against original kernels");
+}
+
 static void test_latency_trial() {
     if (std::strcmp(metal_device_name(), "Apple M5 Max") || !metal_has_int8_matmul()) return;
     auto baseline = trial_snapshot();
@@ -428,5 +501,6 @@ int main() {
     test_mlp_row_quant();
     test_wide_down();
     test_latency_trial();
+    test_dit_fused();
 #endif
 }

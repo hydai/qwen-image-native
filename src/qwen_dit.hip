@@ -84,6 +84,7 @@ struct QwenImage21DiT {
     bool has_i8 = true;
 #ifdef QWEN_METAL
     bool mlp_row_quant = false;
+    bool fused = false; // Set before loading. Also selects the gate/up weight layout.
 #endif
 
     // Modulation vectors on GPU: [scale1, gate1, scale2, gate2, last_scale] for target + prefix
@@ -259,16 +260,22 @@ struct QwenImage21DiT {
 
             if (B.use_i4_gu) {
                 load_i4_proj(B.i4_gu, p + "img_mlp.gate_up", 24576, 4096, 64);
+#ifdef QWEN_METAL
 #ifdef QWEN_METAL_THROUGHPUT_BENCH
             } else if (throughput::uses_packed()) {
+                auto upload_pairs = throughput::upload_panels;
+#else
+            } else if (fused) {
+                auto upload_pairs = metal_upload_gate_pairs;
+#endif
                 const auto gu = p + "img_mlp.gate_up";
                 if (st_i8.has(gu + ".weight")) {
                     const auto w = static_cast<const int8_t*>(st_i8.data_ptr(gu + ".weight"));
-                    B.d_w_gu = throughput::upload_panels(w, w + INTER * DIM);
+                    B.d_w_gu = upload_pairs(w, w + INTER * DIM);
                     B.d_s_gu = st_i8.upload_gpu<float>(gu + ".weight_scale");
                 } else {
                     const auto g = p + "img_mlp.gate_layer", u = p + "img_mlp.proj";
-                    B.d_w_gu = throughput::upload_panels(
+                    B.d_w_gu = upload_pairs(
                         static_cast<const int8_t*>(st_i8.data_ptr(g + ".weight")),
                         static_cast<const int8_t*>(st_i8.data_ptr(u + ".weight")));
                     B.d_s_gu = upload_f32_cat({
@@ -564,6 +571,14 @@ struct QwenImage21DiT {
             launch_adaln_convrot256_quant_i8(d_act, s1, d_x_q8, d_x_sc, M, EPS, st);
             throughput::run_qkv(B, d_x_q8, d_x_sc, rcos, rsin, d_q, k_dst, v_dst, M, Sk, i);
         } else
+#elif defined(QWEN_METAL)
+        if (fused) {
+            launch_adaln_convrot256_quant_i8(d_act, s1, d_x_q8, d_x_sc, M, EPS, st);
+            metal_fused_qkv(d_x_q8, d_x_sc, B.d_w_qkv, B.d_s_qkv, d_q, k_dst, v_dst,
+                            B.d_norm_q, B.d_norm_k, rcos, rsin, M, Sk, EPS);
+            // The final prefix state has no consumer beyond this layer's K/V.
+            if (is_prefix && i == NUM_BLOCKS - 1) return;
+        } else
 #endif
         if (B.use_i4_qkv) {
             const auto& P = B.i4_qkv;
@@ -580,6 +595,8 @@ struct QwenImage21DiT {
         // 1b. QK RMSNorm + 3D RoPE + FlashAttention-2 (BF16 or Native RDNA 3.5 INT4!)
 #ifdef QWEN_METAL_THROUGHPUT_BENCH
         if (!probe_qkv)
+#elif defined(QWEN_METAL)
+        if (!fused)
 #endif
             launch_rms_rope_qk_dit(d_q, k_dst, B.d_norm_q, B.d_norm_k, rcos, rsin, M, HEADS, EPS, kv_stride, kv_off, st);
 #ifdef QWEN_METAL_ATTENTION_BENCH
@@ -654,6 +671,10 @@ struct QwenImage21DiT {
 #ifdef QWEN_METAL_THROUGHPUT_BENCH
             if (throughput::uses_packed())
                 throughput::packed_gate(d_x_q8, d_x_sc, B.d_w_gu, B.d_s_gu, d_swiglu, M, is_prefix);
+            else
+#elif defined(QWEN_METAL)
+            if (fused)
+                metal_paired_gate(d_x_q8, d_x_sc, B.d_w_gu, B.d_s_gu, d_swiglu, M);
             else
 #endif
                 launch_gemm_i8_swiglu(d_x_q8, d_x_sc, B.d_w_gu, B.d_s_gu, d_swiglu, M, INTER, DIM, st);

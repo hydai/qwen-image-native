@@ -141,6 +141,7 @@ struct RunOptions {
     MetalVAEAttention mid_attention = MetalVAEAttention::Native;
     std::string mid_name = "native";
     bool mlp_row_quant = false;
+    bool dit_fused = false;
 #ifdef QWEN_METAL_ANE_BENCH
     bool ane_apply = false;
 #endif
@@ -214,6 +215,13 @@ int RunOptions::run(int argc, char** argv) {
             }
             next_images.emplace_back(argv[i + 1], argv[i + 2]);
             i += 2;
+        } else if (a == "--dit-fused") {
+#if defined(QWEN_METAL_THROUGHPUT_BENCH) || defined(QWEN_METAL_MLP_BENCH) || \
+    defined(QWEN_METAL_ATTENTION_BENCH) || defined(QWEN_METAL_ANE_BENCH)
+            throw std::runtime_error("--dit-fused requires the generation executable");
+#else
+            dit_fused = true;
+#endif
         } else if (a == "--metal-latency-trial") {
             latency_trial = true;
         } else if (a == "--unload-between-images") {
@@ -257,7 +265,7 @@ int RunOptions::run(int argc, char** argv) {
 #else
         else if (a == "--vae-mid-attention" || a == "--vae-mps-stage" || a == "--profile-dit" ||
                  a == "--dit-wide-down" || a == "--no-dit-wide-down" || a == "--dit-mlp-row-quant" || a == "--next-image" ||
-                 a == "--metal-latency-trial" || a == "--unload-between-images") {
+                 a == "--metal-latency-trial" || a == "--dit-fused" || a == "--unload-between-images") {
             fprintf(stderr, "%s requires the Metal backend.\n", a.c_str());
             return 1;
         }
@@ -343,6 +351,13 @@ int RunOptions::run(int argc, char** argv) {
             return 1;
         }
         puts("[Metal] Latency trial enabled (weight copies, modulation, H256, VAE).");
+    }
+    if (dit_fused) {
+        if (!latency_trial || !metal_has_dit_fused()) {
+            fprintf(stderr, "--dit-fused requires --metal-latency-trial and compatible Metal 4 pipelines.\n");
+            return 1;
+        }
+        puts("[Metal] Fused DiT enabled (paired gate/up, QKV with RMSNorm and RoPE).");
     }
     if (m5_max_generation && !vae_stages_requested && metal_has_bf16_graph())
         mps_up_mask = 0x1f;
@@ -537,6 +552,7 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
             auto& dit = models.dit.emplace();
 #ifdef QWEN_METAL
             dit.mlp_row_quant = mlp_row_quant;
+            dit.fused = dit_fused;
 #ifdef QWEN_METAL_ANE_BENCH
             dit.ane_apply = ane_apply;
 #endif
@@ -762,8 +778,17 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
         float med_ms = rest.empty() ? dit_step0_ms : rest[rest.size() / 2];
         FILE* jf = fopen(json_out.c_str(), "w");
         if (jf) {
-            fprintf(jf, "{\n"
-                        "  \"width\": %d,\n"
+            fprintf(jf, "{\n");
+#ifdef QWEN_METAL
+            fprintf(jf, "  \"dit_fused\": %s,\n", dit_fused ? "true" : "false");
+            if (mode == "generate") {
+                fprintf(jf, "  \"dit_step_ms\": [");
+                for (size_t i = 0; i < dit_step_ms.size(); ++i)
+                    fprintf(jf, "%s%.3f", i ? ", " : "", dit_step_ms[i]);
+                fprintf(jf, "],\n");
+            }
+#endif
+            fprintf(jf, "  \"width\": %d,\n"
                         "  \"height\": %d,\n"
                         "  \"fa_variant\": %d,\n"
                         "  \"fa_i4_mode\": %d,\n"

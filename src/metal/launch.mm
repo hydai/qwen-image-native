@@ -122,6 +122,16 @@ void launch_gemm_i8_split_qkv(const int8_t* x, const float* xs, const int8_t* w,
                               hipStream_t) {
     project(x, xs, w, ws, q, key, v, nullptr, nullptr, m, 3 * d, k, 0, SplitQKV, stride, off);
 }
+void metal_paired_gate(const int8_t* x, const float* xs, const int8_t* weights, const float* ws,
+                       uint16_t* dst, int rows) {
+    groups("gate_paired_grouped", 12288 / 64, (rows + 63) / 64, 128, x, xs, weights, ws, dst, rows);
+}
+void metal_fused_qkv(const int8_t* x, const float* xs, const int8_t* weights, const float* ws,
+                     uint16_t* q, uint16_t* key, uint16_t* value, const float* qnorm, const float* knorm,
+                     const float* cosine, const float* sine, int rows, int keys, float eps) {
+    groups("qkv_local_grouped", 3 * 32, (rows + 63) / 64, 128, x, xs, weights, ws, q, key, value,
+           qnorm, knorm, cosine, sine, rows, keys, eps);
+}
 void launch_gemm_i8_swiglu(const int8_t* x, const float* xs, const int8_t* w, const float* ws, uint16_t* dst,
                            int m, int n, int k, hipStream_t) {
     project(x, xs, w, ws, dst, nullptr, nullptr, nullptr, nullptr, m, n, k, 0, GateUp);

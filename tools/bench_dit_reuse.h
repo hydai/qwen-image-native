@@ -1,6 +1,5 @@
 #pragma once
 
-#include <dispatch/dispatch.h>
 #include <array>
 #include <cstring>
 #include <cstdio>
@@ -68,17 +67,8 @@ inline double panel_upload_ms = 0;
 // Each 64-channel gate panel immediately precedes the matching up panel.
 // Copy straight from the mapped checkpoint to the final shared buffer.
 inline int8_t* upload_panels(const int8_t* gate_src, const int8_t* up_src) {
-    constexpr size_t panel = 64 * 4096;
-    constexpr size_t pairs = 12288 / 64;
     auto start = GpuTimer::Clock::now();
-    int8_t* dst;
-    hipMalloc(&dst, 2*pairs*panel);
-    dispatch_apply(4, DISPATCH_APPLY_AUTO, ^(size_t part) {
-        for (size_t j = part*(pairs/4); j < (part+1)*(pairs/4); ++j) {
-            memcpy(dst + 2*j*panel, gate_src + j*panel, panel);
-            memcpy(dst + (2*j+1)*panel, up_src + j*panel, panel);
-        }
-    });
+    auto dst = metal_upload_gate_pairs(gate_src, up_src);
     panel_upload_ms += std::chrono::duration<double, std::milli>(GpuTimer::Clock::now()-start).count();
     ++panels_uploaded;
     return dst;

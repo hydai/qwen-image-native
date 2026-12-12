@@ -199,6 +199,10 @@ bool metal_enable_latency_trial() {
     return true;
 }
 bool metal_latency_trial() { return ctx().latency_trial; }
+bool metal_has_dit_fused() {
+    return metal_has_int8_matmul() && ctx().device.maxThreadgroupMemoryLength >= 64 * 128 * sizeof(int) &&
+           supports_threadgroup(@"gate_paired_grouped", 128) && supports_threadgroup(@"qkv_local_grouped", 128);
+}
 bool metal_has_vae_head32() { return supports_threadgroup(@"vae_head32", 32); }
 bool metal_has_mlp_row_quant() { return supports_threadgroup(@"mlp_row512", 512); }
 bool metal_enable_wide_down() {
@@ -253,6 +257,22 @@ void hipMemcpy(void* dst, const void* src, size_t bytes, hipMemcpyKind direction
         memcpy(dst, src, bytes);
     }
 }
+// Copy each matching pair of 64-channel weight panels from the mapped
+// checkpoint directly into the final shared buffer. Scales stay in file order.
+int8_t* metal_upload_gate_pairs(const int8_t* gate_src, const int8_t* up_src) {
+    constexpr size_t panel = 64 * 4096;
+    constexpr size_t pairs = 12288 / 64;
+    int8_t* dst;
+    hipMalloc(&dst, 2*pairs*panel);
+    dispatch_apply(4, DISPATCH_APPLY_AUTO, ^(size_t part) {
+        for (size_t j = part*(pairs/4); j < (part+1)*(pairs/4); ++j) {
+            memcpy(dst + 2*j*panel, gate_src + j*panel, panel);
+            memcpy(dst + (2*j+1)*panel, up_src + j*panel, panel);
+        }
+    });
+    return dst;
+}
+
 namespace metal {
 id<MTLComputeCommandEncoder> encoder(const char* name) {
     auto& c = ctx();
