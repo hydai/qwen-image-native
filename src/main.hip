@@ -473,13 +473,14 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
 #endif
 #ifdef QWEN_METAL_THROUGHPUT_BENCH
     if (steps != 8) throw std::runtime_error("The throughput benchmark requires eight steps.");
-    if (throughput::cache::plan.kind != throughput::cache::Kind::Off || throughput::temporal::plan.active()) {
+    if (throughput::cache::plan.kind != throughput::cache::Kind::Off ||
+        throughput::temporal::plan.active() || throughput::skip::plan.width) {
         if (sigmas.size() != 9) throw std::runtime_error("Expected nine cache schedule values");
         for (int i = 0; i < 9; ++i)
             if (!std::isfinite(sigmas[i]) || (i && sigmas[i] >= sigmas[i-1]))
                 throw std::runtime_error("Expected strictly decreasing finite sigmas");
     }
-    printf("[throughput] experiment=%s (replay, cache-probe, temporal-probe, query-check, tiles, rows, delta, delta-replay, gates, blocks, sdpa-sweep, sdpa-mass, qkv-sweep, "
+    printf("[throughput] experiment=%s (replay, cache-probe, skip-probe, temporal-probe, query-check, tiles, rows, delta, delta-replay, gates, blocks, sdpa-sweep, sdpa-mass, qkv-sweep, "
            "attn-steps, i8-sweep, i8-gates, i8-registers, i8-refine, i8-qkv, i8-steps and i8-reg-steps include probe costs)\n",
            throughput::experiment.c_str());
 #endif
@@ -680,6 +681,8 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
                 throughput::end_step();
                 if (throughput::cache::plan.kind != throughput::cache::Kind::Off)
                     throughput::cache::state.finish(s,sigma,sigma_next-sigma,d_v,lat_elems,ms);
+                if (throughput::skip::plan.width)
+                    throughput::skip::state.finish(s,d_v,lat_elems);
                 if (throughput::temporal::plan.active())
                     throughput::temporal::finish(s,d_v,lat_elems);
                 if (throughput::query::plan.mask)

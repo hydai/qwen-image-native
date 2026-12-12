@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "bench_dit_cache.h"
+#include "bench_dit_skip.h"
 #include "bench_dit_temporal.h"
 #include "bench_dit_query.h"
 #include "bench_dit_delta.h"
@@ -38,7 +39,7 @@ inline void int8_residual(const int8_t* x, const float* xs, const int8_t* w, con
                           uint16_t* dst, const float* gate, int rows, int depth, int block);
 
 inline bool qkv_mode(const std::string& mode) {
-    return query::plan.mask || temporal::plan.active() || tokens::plan.mask ||
+    return skip::plan.width || query::plan.mask || temporal::plan.active() || tokens::plan.mask ||
            cache::plan.kind != cache::Kind::Off || int8_mode(mode) || register_trial(mode) ||
            mode == "i8-qkv" || mode == "qkv-sweep" || mode == "qkv-fused" ||
            mode == "sdpa-mass" || mode == "attn-combo";
@@ -57,6 +58,7 @@ inline bool run_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, ui
 inline void select(const std::string& name) {
     if (register_trial(name)) throw std::runtime_error("Use i8-reg-steps to replay register gates");
     cache::plan = cache::parse(name);
+    skip::plan = skip::parse(name);
     temporal::plan = temporal::parse(name);
     query::plan = query::parse(name);
     tokens::plan = tokens::parse(name);
@@ -67,6 +69,7 @@ inline void select(const std::string& name) {
                                  "sdpa-sweep, sdpa-mass, sdpa-head, sdpa-b4, sdpa-b32, qkv-sweep, qkv-fused, attn-combo, attn-steps, "
                                  "i8-sweep, i8-gates, i8-registers, i8-refine, i8-qkv, i8-tuned, i8-steps, i8-reg-steps, cache-probe "
                                  "cache-{v,x,c,r1,r4,r8,r12}-STEPS, temporal-probe, temporal-{low,high}-COUNT-STEPS "
+                                 "skip-{low,high,relative,center,inner,tail}-WIDTH-STEPS, skip-probe-WIDTH, "
                                  "query-{hold,half,delta,check}-{2,4}-STEPS or tokens-METHOD-EDGE-STEPS");
     experiment = name;
 }
@@ -187,8 +190,8 @@ inline void observe(const char* name, const int8_t* codes, const float* scales, 
 }
 
 inline void end_step(bool timing_pass = false) {
-    if (cache::plan.kind != cache::Kind::Off) {
-        int expected = cache::plan.blocks(step);
+    if (cache::plan.kind != cache::Kind::Off || skip::plan.width) {
+        int expected = skip::plan.width ? skip::plan.blocks(step) : cache::plan.blocks(step);
         if (qkv_calls != expected || replaced != expected || packed_prefix != 32 || panels_uploaded != 32)
             throw std::runtime_error("Incorrect cached image or prefix coverage");
         qkv_calls = replaced = 0;

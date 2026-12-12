@@ -771,6 +771,8 @@ struct QwenImage21DiT {
         for (int i = 0; i < NUM_BLOCKS; ++i) {
 #ifdef QWEN_METAL_THROUGHPUT_BENCH
             if (throughput::cache::state.boundary(throughput::step,i,d_x)) continue;
+            if (throughput::skip::plan.width && throughput::skip::state.boundary(throughput::step,i,d_x))
+                continue;
             namespace tok = throughput::tokens;
             if (i == tok::plan.edge && tok::plan.capture(throughput::step))
                 tok::start_capture(throughput::step,d_x);
@@ -795,6 +797,10 @@ struct QwenImage21DiT {
 #endif
         }
 
+#ifdef QWEN_METAL_THROUGHPUT_BENCH
+        if (throughput::skip::plan.width)
+            throughput::skip::state.boundary(throughput::step,NUM_BLOCKS,d_x);
+#endif
         // Final LastLayer AdaLN + proj_out -> [64, M_img] f32
         launch_dit_last_adaln_proj_out(d_x, s_last, d_proj_out_w, d_out_nchw, M_img, EPS, st);
     }

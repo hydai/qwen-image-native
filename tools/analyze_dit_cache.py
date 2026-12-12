@@ -198,6 +198,55 @@ def check_query(text, mode):
     return dict(query_rows=total, query_checks=stats)
 
 
+def check_skip(text, mode):
+    """Independently select the span using only the last two dense steps."""
+    probe = re.fullmatch(r"skip-probe-(4|8|16|24)", mode)
+    match = re.fullmatch(r"skip-(low|high|relative|center|inner|tail)-(4|8|16|24)-([2-8]+)", mode)
+    if probe:
+        policy, width, targets = "probe", int(probe[1]), []
+    elif match:
+        policy, width, targets = match[1], int(match[2]), list(map(int, match[3]))
+    else:
+        raise ValueError(f"Unknown skip mode {mode}")
+    tail = policy == "tail"
+    if any(b-a < (2 if tail else 3) for a, b in zip([0]+targets, targets)):
+        raise ValueError(f"Invalid skip schedule {targets}")
+    last = 32-width
+    scores = entries(text, "span")
+    ranked = range(2, 9) if probe else [s-1 for s in targets if not tail]
+    if ([(int(r["step"]), int(r["start"])) for r in scores] !=
+            [(s, i) for s in ranked for i in range(last+1)] or
+            any(not 0 <= float(r[k]) < math.inf for r in scores for k in ("state", "residual"))):
+        raise ValueError("Invalid or incomplete span scores")
+    spans = {}
+    for s in targets:
+        if tail:
+            spans[s] = last
+        elif policy == "center":
+            spans[s] = last//2
+        else:
+            key = "residual" if policy == "relative" else "state"
+            costs = [float(r[key]) for r in scores if int(r["step"]) == s-1]
+            choices = range(1, last) if policy == "inner" else range(last+1)
+            select = max if policy == "high" else min
+            spans[s] = select(choices, key=costs.__getitem__)
+    rows = entries(text, "skip")
+    if [int(r["step"]) for r in rows] != list(range(1, 9)):
+        raise ValueError("Expected exactly eight ordered skip steps")
+    for s, row in enumerate(rows, 1):
+        sample = probe or (not tail and (s+1 in targets or s+2 in targets))
+        expected = dict(boundaries=33 if sample else 0, blocks=last if s in targets else 32,
+                        start=spans.get(s, -1), source=s-1 if s in targets else 0)
+        if any(int(row[k]) != v for k, v in expected.items()):
+            raise ValueError(f"Incorrect span selection or coverage at step {s}")
+    reused = len(targets)*width
+    summary = f"[check] euler=8 image_blocks={256-reused} reused_blocks={reused}"
+    if ([line for line in text.splitlines() if line.startswith("[check] ")] != [summary]
+            or any(entries(text, tag) for tag in ("tokens", "cache", "cache-probe", "cache-correction"))):
+        raise ValueError("Inconsistent skip coverage")
+    return 256-reused, dict(spans=spans)
+
+
 def check_steps(text, mode):
     rows = entries(text, "cache")
     if mode == "qkv-fused" or mode.startswith("tokens-"):
@@ -276,9 +325,15 @@ def verify(path, reference, ref):
         raise ValueError("Unexpected temporal measurements in another experiment")
     if not query and any(entries(text, tag) for tag in ("query", "query-check")):
         raise ValueError("Unexpected query measurements in another experiment")
-    if temporal or query:
-        blocks = 256
-        coverage = check_temporal(text, mode) if temporal else check_query(text, mode)
+    skip = mode.startswith("skip-")
+    if not skip and any(entries(text, tag) for tag in ("skip", "span")):
+        raise ValueError("Unexpected skip measurements in another experiment")
+    if temporal or query or skip:
+        if skip:
+            blocks, coverage = check_skip(text, mode)
+        else:
+            blocks = 256
+            coverage = check_temporal(text, mode) if temporal else check_query(text, mode)
         times = data["dit_step_ms"]
         if (len(times) != 8 or not all(0 < t < math.inf for t in times) or
                 not sum(times)/1000 <= data["dit_total_s"] + .001 < math.inf):
@@ -292,7 +347,7 @@ def verify(path, reference, ref):
     wall = float(matches[0]) if matches else None
     if wall is not None and (not data["e2e_compute_s"] <= wall < math.inf or "Validation Enabled" in text):
         raise ValueError(f"Invalid or instrumented process time in {path}")
-    probe = mode in ("cache-probe", "temporal-probe") or mode.startswith("query-check-")
+    probe = mode in ("cache-probe", "temporal-probe") or mode.startswith(("query-check-", "skip-probe-"))
     if probe:
         wall = None
     png = path.with_suffix(".png")
@@ -332,6 +387,8 @@ def main():
               f"{r['ssim']:.4f}\t{r['mae']:.3f}\t{r['alpha_psnr']:.2f}\t{r['exact']}")
         if mode == "temporal-probe":
             print("  Next-step overlap for steps 3–8", r["overlap"])
+        elif r.get("spans"):
+            print("  Zero-based start block by step", r["spans"])
         elif "selected" in r:
             print("  QKV + SDPA calls", r["qkv_sdpa"], "reused blocks by step", r["selected"])
         elif "query_rows" in r:

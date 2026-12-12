@@ -31,6 +31,7 @@ All experiments below have M5 Max measurements. A matched M4 run is still open. 
 | [21 · Attention concentration](#experiment-21--spatial-attention-mass) | Sample 8×8 spatial query tiles across all heads, blocks and steps | Even with full scores available, retaining 99.99% mean attention mass required 124.48 of 150 image tiles on Tokyo and 124.81 on Kyoto. Keep full attention. |
 | [22 · Temporal attention](#experiment-22--temporal-attention-reuse) | Rank blocks by change in quantized attention output, reuse selected blocks on the next step | Ranking recovered 90 of 96 low-drift selections on each prompt. Reusing 16 blocks at step 5 gave SSIM 0.9846 and 0.9907. Keep fresh attention for reference output. |
 | [23 · Sampled queries](#experiment-23--spatial-updates-for-cached-attention) | Refresh half or a quarter of image queries with full K/V and interpolate changes from the preceding step | Matched steps 4–5 saved 10.41% or 24.82% with half gain. Every live candidate changed the PNG. Keep dense attention. |
+| [24 · Skipping DiT blocks](#experiment-24--skipping-contiguous-dit-blocks) | Reuse a contiguous residual selected by drift or a fixed suffix | Reusing the last 16 blocks at step 5 saved 14.73% on matched steps 3–5. Skipping 96 of 256 blocks took 27.17 s with SSIM 0.7194 on Tokyo. Keep dense generation. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -1759,4 +1760,146 @@ for method in hold half delta; do
 done
 python3 tools/analyze_dit_cache.py "$out/t-ab-a.png" "$out"/t-*.log --json-out "$out/tokyo.json"
 python3 tools/analyze_dit_cache.py "$out/k-debug-control.png" "$out"/k-*.log --json-out "$out/kyoto.json"
+```
+
+## Experiment 24 · Skipping contiguous DiT blocks
+
+Does a stable change across a range of blocks predict where it is safe to reuse work? Experiment 15 always left the same number of fresh blocks on each side. Here the position can move, including all the way to the last block. The scope is the image stream in `bench_dit_throughput`. The text prefix, final AdaLN and projection, eight Euler updates and VAE still run. Each skipped block avoids its QKV, attention, output projection and MLP together.
+
+### Prediction and storage
+
+At boundary `i`, let `x[s,i]` be the BF16 image state before block `i` on step `s`. Boundary 32 follows the last block. The residual of a width-`w` span is `R[s,i] = x[s,i+w] - x[s,i]`. On a hit, add the **previous** step's residual to the **current** input in FP32 and round once to BF16. Subsequent blocks see this approximation.
+
+For step 5, sample steps 3 and 4 at all 33 boundaries. For each of 8,664 rows `r`, take channel `512*j + (73*r + 37*j) % 512` for `j = 0..7`. Use the same 69,312 locations at every boundary. Score each candidate by the L2 norm of `R[4,i] - R[3,i]` divided by the L2 norm of `x[4,i+w]`. The score uses samples only. The residual applied on step 5 uses all 35,487,744 elements.
+
+| Policy | Choice |
+| --- | --- |
+| `low`, `high` | Smallest or largest score. Ties prefer the lower index. |
+| `relative` | Smallest score after replacing the denominator with the norm of `R[4,i]`. |
+| `inner` | Smallest score among spans leaving at least one block fresh at both ends. |
+| `center` | Centered span, keeping the same capture and ranking work for comparison. |
+| `tail` | Fixed suffix. Save only the two endpoints at the preceding step. |
+
+`skip-POLICY-WIDTH-STEPS` accepts widths 4, 8, 16 or 24 and strictly increasing one-based steps. Ranked modes and the center control need two fresh steps before each hit. The tail needs one. For width 16, ranked selection holds 33 full BF16 states plus two sets of samples (2,242.41 MiB in total). Width 24 needs only 18 full states and the samples. A fixed tail of any supported length uses 135.375 MiB. These are buffer sizes, excluding allocator overhead.
+
+### Does the score transfer?
+
+The M5 Max runs used W8A8, BF16 attention, 1824×1216, seed 42 and the original eight steps. Tokyo and Kyoto have 62 and 157 prefix tokens respectively. `skip-probe-16` ran every block under Metal API Validation, checked the sampled values on the CPU and reproduced both reference PNGs byte for byte. For each of the 14 adjacent-step comparisons, both normalizations preferred blocks 16–31. The mean Spearman correlation between successive rankings of the 17 spans was 0.976 on Tokyo and 0.980 on Kyoto (six transitions each).
+
+The third column below predicts error using only steps 3–4. The fourth uses the dense probe at steps 4–5 to estimate the actual local error before the BF16 rounding at the span output. It never enters generation. SSIM comes from separate live generations that carried the approximation through the remaining steps.
+
+| Scene | Block range | Predicted error | Local error | Final SSIM |
+| --- | --- | ---: | ---: | ---: |
+| Tokyo | 16–31 | 11.35% | 8.68% | 0.9835 |
+| Tokyo | 7–22 | 18.99% | 13.84% | 0.9839 |
+| Tokyo | 8–23 | 19.44% | 14.73% | 0.9817 |
+| Tokyo | 14–29 | 34.29% | 25.57% | 0.9825 |
+| Kyoto | 16–31 | 12.83% | 9.53% | 0.9911 |
+| Kyoto | 7–22 | 18.84% | 14.74% | 0.9892 |
+
+The rankings transfer between steps better than they predict final PNG similarity. On Tokyo, blocks 7–22 led to slightly higher SSIM than 16–31 despite a larger local error. On Kyoto the suffix was closer by both measures. Neither prompt shows a benefit from full dynamic ranking over a fixed suffix of the same width at step 5.
+
+### Live PNGs
+
+The control uses `qkv-fused` with paired gate/up. The table reports actual image block calls across eight steps. SSIM uses non-overlapping 8×8 luma tiles. RGB MAE is in 8-bit channel units. Equivalent PNGs share one row. The relative and low policies agreed on Tokyo at width 16. A fixed tail reproduced the low policy on both prompts at that width. The centered run also reproduced `cache-r8-5` from experiment 15 on Tokyo.
+
+| Scene | Mode | Blocks | RGB PSNR (dB) | Luma SSIM | RGB MAE | Alpha PSNR (dB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Tokyo | `skip-low-8-5` | 248 | 33.15 | 0.9854 | 1.712 | 74.61 |
+| Tokyo | `skip-low-16-5` | 240 | 32.79 | 0.9835 | 1.848 | 74.26 |
+| Tokyo | `skip-high-16-5` | 240 | 32.50 | 0.9825 | 1.832 | 74.42 |
+| Tokyo | `skip-inner-16-5` | 240 | 32.99 | 0.9839 | 1.751 | 74.27 |
+| Tokyo | `skip-center-16-5` | 240 | 32.03 | 0.9817 | 1.917 | 73.92 |
+| Tokyo | `skip-low-24-5` | 232 | 32.58 | 0.9827 | 1.892 | 74.08 |
+| Tokyo | `skip-tail-24-8` | 232 | 27.80 | 0.8805 | 4.608 | 39.63 |
+| Tokyo | `skip-tail-16-46` | 224 | 28.67 | 0.9611 | 3.244 | 71.18 |
+| Tokyo | `skip-tail-24-2468` | 160 | 18.94 | 0.7194 | 13.187 | 39.40 |
+| Kyoto | `skip-low-16-5` | 240 | 38.21 | 0.9911 | 1.037 | 72.63 |
+| Kyoto | `skip-inner-16-5` | 240 | 37.49 | 0.9892 | 1.108 | 71.58 |
+| Kyoto | `skip-tail-24-8` | 232 | 30.19 | 0.8839 | 3.939 | 37.17 |
+
+Every live skip changed pixels. With blocks 16–31 reused at step 5, at least one RGB channel changed by more than eight levels at 7.12% of Tokyo pixels and 2.32% of Kyoto pixels. This is a descriptive threshold. Moving the 24-block suffix from step 5 to step 8 on Tokyo reduced SSIM from 0.9827 to 0.8805. The late skip also affected alpha on both scenes. Reusing 16 blocks twice at steps 4 and 6 reduced Tokyo SSIM to 0.9611. The final step is a poor place to reuse a large residual on these inputs.
+
+### Timing on Tokyo
+
+A is `qkv-fused` and B is `skip-low-16-5`. Each pair used the same executable, a fresh process per image and the shared OS file cache. Wall time includes startup through PNG output and exit. Validation, warm-up and profiling were off. The two orders bracketed the other five ranked or centered runs. Individual step timers include GPU synchronization. CPU ranking and verification after the step timer count toward DiT and wall time.
+
+| Order | A wall (s) | B wall (s) | A DiT (s) | B DiT (s) | A step 5 (s) | B step 5 (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| AB | 27.75 | 36.31 | 23.4220 | 30.8729 | 2.8849 | 1.9982 |
+| BA | 43.07 | 36.31 | 37.9181 | 30.5011 | 5.5278 | 2.0667 |
+| Mean | 35.41 | 36.31 | 30.6701 | 30.6870 | 4.2063 | 2.0325 |
+
+B saved time on step 5 in both pairs. It lost 8.56 s on the first complete PNG and won 6.76 s on the second. The mean process time increased by 0.90 s. The VAE alone averaged 3.14 s for A and 3.99 s for B. These pairs show substantial variation outside the changed work.
+
+A separate local diagnostic added C, `skip-tail-16-5`. Each replay began with a copy of the same step 3 latent and a warm text prefix. Steps 3–5 include allocation, capture, ranking where applicable, Euler, synchronization, coverage checks and releasing the experimental buffers. The timer excludes input restoration, cross-run velocity comparisons and PNG generation. The four orders balance the mean position of each variant.
+
+| Order | A steps 3–5 (s) | B steps 3–5 (s) | C steps 3–5 (s) |
+| --- | ---: | ---: | ---: |
+| ABC | 14.1843 | 12.6409 | 11.5230 |
+| CBA | 14.2097 | 12.6749 | 14.3858 |
+| BCA | 14.7094 | 12.7096 | 11.4987 |
+| ACB | 13.6178 | 11.0858 | 10.9592 |
+| Mean | 14.1803 | 12.2778 | 12.0917 |
+
+B won all four three-step intervals and saved 13.42% on average. C won three and saved 14.73%. The 0.19 s difference between B and C is small compared with the spread. Step 5 alone averaged 5.273, 2.343 and 2.307 s respectively. All 554,496 velocity values matched across all passes on steps 3 and 4. B and C also matched each other on step 5, with 6.66% relative L2 error against A. Discarding the trial latents and resuming dense generation reproduced the control PNG.
+
+### Maximum skip schedule
+
+The most aggressive supported schedule, `skip-tail-24-2468`, executes 160 of 256 blocks. The two surrounding dense processes took 40.77 and 43.92 s. The trial took 27.17 s (35.84% below their mean), with DiT at 20.4166 s versus 35.573 s. SSIM fell to 0.7194. A single bracketed run describes the tradeoff on this input only.
+
+With 6.77 s outside DiT on average in these controls, reaching 10 s would require cutting DiT by 90.93% at that same overhead. Even if all DiT time scaled linearly with block count and caching were free, removing 37.5% would project to 29.01 s. The estimate is sensitive to load and assumes equal block costs across steps. The measured trial was faster than this simple projection.
+
+The benchmark checks per-step QKV order and paired gate/up counts. The independent analyzer reconstructs the selected spans and their source steps from the logs. `metal_test_dit_skip` checks the sampling layout, independent winners for all five ranking and control policies, the complete BF16 tail update and rejection of a stale source. Release binaries with embedded source and precompiled Metal were byte-identical to the previous build. Keep the production path unchanged.
+
+### Reproduction
+
+From a checkout with the prepared Tokyo and Kyoto fixtures, use a Python environment with NumPy and Pillow. Run with Metal API Validation disabled except where explicitly enabled. The timed groups run in fresh processes. The diagnostic probes also provide the hash-checked references.
+
+```bash
+set -e
+make -j4 build/bench_dit_throughput build/metal_test_dit_skip
+MTL_DEBUG_LAYER=1 ./build/metal_test_dit_skip
+out=$(mktemp -d build/dit-skip.XXXXXX)
+run_skip() {
+    local tag=$1 mode=$2 input=build/tokyo-1824
+    if [[ "$tag" == k-* ]]; then input=build/kyoto-fox-wagasa-semi-realistic; fi
+    local args=(./build/bench_dit_throughput --mode generate --ref-dir "$input"
+                --width 1824 --height 1216 --steps 8 --metal-latency-trial
+                --dit-experiment "$mode" --json-out "$out/$tag.json" --out-png "$out/$tag.png")
+    if [[ "$tag" == *debug* || "$mode" == skip-probe-* ]]; then
+        MTL_DEBUG_LAYER=1 "${args[@]}" > "$out/$tag.log" 2>&1
+    else
+        /usr/bin/time -p "${args[@]}" > "$out/$tag.log" 2>&1
+    fi
+}
+run_skip t-probe skip-probe-16
+run_skip k-probe skip-probe-16
+run_skip t-ab-a qkv-fused
+run_skip t-ab-b skip-low-16-5
+run_skip t-high skip-high-16-5
+run_skip t-center skip-center-16-5
+run_skip t-relative skip-relative-16-5
+run_skip t-low8 skip-low-8-5
+run_skip t-low24 skip-low-24-5
+run_skip t-ba-b skip-low-16-5
+run_skip t-ba-a qkv-fused
+run_skip t-tail skip-tail-16-5
+run_skip t-center-old cache-r8-5
+run_skip t-inner skip-inner-16-5
+run_skip t-final skip-tail-24-8
+run_skip k-debug-low skip-low-16-5
+run_skip k-debug-tail skip-tail-16-5
+run_skip k-debug-inner skip-inner-16-5
+run_skip k-debug-final skip-tail-24-8
+run_skip t-debug-multi skip-tail-16-46
+run_skip t-limit-a1 qkv-fused
+run_skip t-limit-b skip-tail-24-2468
+run_skip t-limit-a2 qkv-fused
+cmp "$out/t-ab-b.png" "$out/t-tail.png"
+cmp "$out/t-ab-b.png" "$out/t-relative.png"
+cmp "$out/t-center.png" "$out/t-center-old.png"
+cmp "$out/k-debug-low.png" "$out/k-debug-tail.png"
+python3 tools/analyze_dit_cache.py "$out/t-probe.png" "$out"/t-*.log --json-out "$out/tokyo.json"
+python3 tools/analyze_dit_cache.py "$out/k-probe.png" "$out"/k-*.log --json-out "$out/kyoto.json"
 ```
