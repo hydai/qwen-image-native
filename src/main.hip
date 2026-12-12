@@ -458,7 +458,8 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
 #endif
 #ifdef QWEN_METAL_THROUGHPUT_BENCH
     if (steps != 8) throw std::runtime_error("The throughput benchmark requires eight steps.");
-    printf("[throughput] experiment=%s (replay, tiles, rows, gates, blocks, sdpa-sweep, qkv-sweep and attn-steps include probe costs)\n",
+    printf("[throughput] experiment=%s (replay, tiles, rows, gates, blocks, sdpa-sweep, qkv-sweep, "
+           "attn-steps, i8-sweep, i8-gates, i8-refine, i8-qkv and i8-steps include probe costs)\n",
            throughput::experiment.c_str());
 #endif
     printf("[NATIVE] Loaded tok_ids=%zu sigmas=%zu (steps=%d) noise=%zu\n", tok_ids.size(), sigmas.size(), steps, noise_h.size());
@@ -640,7 +641,7 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
                     throughput::replay(dit, d_lat, sigma);
                 if (s == 1 && (throughput::experiment == "gates" || throughput::experiment == "blocks"))
                     throughput::block_study(dit, d_lat, sigma);
-                if (throughput::experiment == "attn-steps")
+                if (throughput::step_mode(throughput::experiment))
                     throughput::compare_steps(dit, d_lat, sigma, d_te_out, d_v, lat_elems);
                 else
 #endif

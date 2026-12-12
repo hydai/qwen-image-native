@@ -598,7 +598,14 @@ struct QwenImage21DiT {
         } else {
             if (!attention_quantized)
                 launch_convrot256_quant_i8_bf16(d_attn_o, d_x_q8, d_x_sc, M, DIM, st);
-            launch_gemm_i8_gate_resid(d_x_q8, d_x_sc, B.d_w_out, B.d_s_out, d_act, g1, M, DIM, DIM, st);
+#ifdef QWEN_METAL_THROUGHPUT_BENCH
+            if (!is_prefix && throughput::int8_mode(throughput::experiment))
+                throughput::int8_residual(d_x_q8, d_x_sc, B.d_w_out, B.d_s_out, d_act, g1, M, DIM, i);
+            else
+#endif
+            {
+                launch_gemm_i8_gate_resid(d_x_q8, d_x_sc, B.d_w_out, B.d_s_out, d_act, g1, M, DIM, DIM, st);
+            }
         }
 
 #ifdef QWEN_METAL_MLP_BENCH
@@ -656,7 +663,14 @@ struct QwenImage21DiT {
             else
 #endif
                 launch_convrot256_quant_i8_bf16(d_swiglu, d_x_q8, d_x_sc, M, INTER, st);
-            launch_gemm_i8_gate_resid(d_x_q8, d_x_sc, B.d_w_mlp_out, B.d_s_mlp_out, d_act, g2, M, DIM, INTER, st);
+#ifdef QWEN_METAL_THROUGHPUT_BENCH
+            if (!is_prefix && throughput::int8_mode(throughput::experiment))
+                throughput::int8_residual(d_x_q8, d_x_sc, B.d_w_mlp_out, B.d_s_mlp_out, d_act, g2, M, INTER, i);
+            else
+#endif
+            {
+                launch_gemm_i8_gate_resid(d_x_q8, d_x_sc, B.d_w_mlp_out, B.d_s_mlp_out, d_act, g2, M, DIM, INTER, st);
+            }
         }
     }
 

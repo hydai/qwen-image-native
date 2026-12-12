@@ -79,7 +79,7 @@ inline ushort attention_bf16(int dot, float xs, float ws) {
     return pack((float(dot) * xs) * ws);
 }
 
-template<bool grouped, bool shuffle>
+template<bool grouped, bool shuffle, int vec = 1, uint panel = 8, bool fixed = false>
 kernel void attention_qkv(device int8_t* x BUF(0), device const float* xs BUF(1),
                           device int8_t* weights BUF(2), device const float* ws BUF(3),
                           device ushort* q BUF(4), device ushort* key BUF(5), device ushort* val BUF(6),
@@ -89,7 +89,7 @@ kernel void attention_qkv(device int8_t* x BUF(0), device const float* xs BUF(1)
                           uint2 tile GROUP, uint tid LANE) {
     constexpr int bm = 64, bn = 128, dim = 4096;
     if constexpr (grouped) {
-        constexpr uint panel = 8, cols = 96;
+        constexpr uint cols = 96;
         uint linear = tile.y * cols + tile.x;
         uint first = linear / (panel * cols) * panel;
         uint height = min(panel, (uint(rows)+bm-1)/bm - first);
@@ -101,27 +101,44 @@ kernel void attention_qkv(device int8_t* x BUF(0), device const float* xs BUF(1)
     using Matrix = tensor<device int8_t, dextents<int, 2>, tensor_inline>;
     auto a = Matrix(x, dextents<int, 2>(dim, rows)).slice(0, row);
     auto b = Matrix(weights, dextents<int, 2>(dim, 3*dim)).slice(0, col);
-    matmul2d<matmul2d_descriptor(bm,bn,dynamic_extent,false,true), execution_simdgroups<4>> op;
+    matmul2d<matmul2d_descriptor(bm,bn,fixed ? dim : dynamic_extent,false,true), execution_simdgroups<4>> op;
     threadgroup int sums[bm * bn];
     using Shape = extents<int,bn,bm>;
     auto result = tensor<threadgroup int,Shape,tensor_inline>(sums,Shape());
     op.run(a,b,result);
     SYNC;
     int start = !part ? h * rows : h * keys + keys - rows;
-    if (part == 2) {
-        float sw = ws[col + tid];
-        for (int i = 0; i < bm && row+i < rows; ++i)
-            val[(start + row+i)*bn + tid] = attention_bf16(sums[i*bn+tid],xs[row+i],sw);
-        return;
-    }
     device ushort* dst = part ? key : q;
     device const float* norm = part ? knorm : qnorm;
-    if constexpr (!shuffle) {
-        float sw = ws[col + tid];
-        for (int i = 0; i < bm && row+i < rows; ++i) {
-            int at = i*bn + tid;
-            sums[at] = int(attention_bf16(sums[at],xs[row+i],sw));
+    if constexpr (vec == 1) {
+        if (part == 2) {
+            float sw = ws[col + tid];
+            for (int i = 0; i < bm && row+i < rows; ++i)
+                val[(start + row+i)*bn + tid] = attention_bf16(sums[i*bn+tid],xs[row+i],sw);
+            return;
         }
+        if constexpr (!shuffle) {
+            float sw = ws[col + tid];
+            for (int i = 0; i < bm && row+i < rows; ++i) {
+                int at = i*bn + tid;
+                sums[at] = int(attention_bf16(sums[at],xs[row+i],sw));
+            }
+            SYNC;
+        }
+    } else {
+        // Convert adjacent channels without changing the rounding before RMSNorm.
+        int c = tid * vec % bn;
+        for (int i = tid * vec / bn; i < bm && row+i < rows; i += vec) {
+            float scale = xs[row+i];
+            #pragma unroll
+            for (int j = 0; j < vec; ++j) {
+                int at = i*bn + c+j;
+                ushort value = attention_bf16(sums[at],scale,ws[col+c+j]);
+                if (part == 2) val[(start + row+i)*bn + c+j] = value;
+                else sums[at] = int(value);
+            }
+        }
+        if (part == 2) return;
         SYNC;
     }
     uint lane = tid % 32;
@@ -155,14 +172,22 @@ kernel void attention_qkv(device int8_t* x BUF(0), device const float* xs BUF(1)
         }
     }
 }
-#define FUSED_QKV(name, grouped, shuffle) \
-    template [[host_name(name)]] kernel void attention_qkv<grouped,shuffle>( \
+#define FUSED_QKV_IMPL(name, grouped, shuffle, vec, panel, fixed) \
+    template [[host_name(name)]] kernel void attention_qkv<grouped,shuffle,vec,panel,fixed>( \
         device int8_t*, device const float*, device int8_t*, device const float*, device ushort*, \
         device ushort*, device ushort*, device const float*, device const float*, device const float*, \
         device const float*, constant int&, constant int&, constant float&, uint2, uint)
+#define FUSED_QKV(name, grouped, shuffle) FUSED_QKV_IMPL(name,grouped,shuffle,1,8,false)
 FUSED_QKV("qkv_local",false,false);
 FUSED_QKV("qkv_local_grouped",true,false);
 FUSED_QKV("qkv_shuffle",false,true);
 FUSED_QKV("qkv_shuffle_grouped",true,true);
+FUSED_QKV_IMPL("qkv_v2", true,false,2,8,false);
+FUSED_QKV_IMPL("qkv_v4", true,false,4,8,false);
+FUSED_QKV_IMPL("qkv_v8", true,false,8,8,false);
+FUSED_QKV_IMPL("qkv_v4p4", true,false,4,4,false);
+FUSED_QKV_IMPL("qkv_v4p16",true,false,4,16,false);
+FUSED_QKV_IMPL("qkv_v4fix",true,false,4,8,true);
 #undef FUSED_QKV
+#undef FUSED_QKV_IMPL
 #endif

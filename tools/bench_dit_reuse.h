@@ -16,11 +16,21 @@ inline bool attention_mode(const std::string& mode) {
     return mode == "sdpa-sweep" || mode == "sdpa-head" || mode == "sdpa-b4" ||
            mode == "sdpa-b32" || mode == "attn-combo";
 }
+inline bool int8_mode(const std::string& mode) {
+    return mode == "i8-sweep" || mode == "i8-gates" || mode == "i8-refine" || mode == "i8-tuned";
+}
+inline bool step_mode(const std::string& mode) {
+    return mode == "attn-steps" || mode == "i8-steps";
+}
+inline int residual_calls = 0, vector_gates = 0;
+inline void int8_residual(const int8_t* x, const float* xs, const int8_t* w, const float* ws,
+                          uint16_t* dst, const float* gate, int rows, int depth, int block);
+
 inline bool qkv_mode(const std::string& mode) {
-    return mode == "qkv-sweep" || mode == "qkv-fused" || mode == "attn-combo";
+    return int8_mode(mode) || mode == "i8-qkv" || mode == "qkv-sweep" || mode == "qkv-fused" || mode == "attn-combo";
 }
 inline bool uses_packed() {
-    return experiment == "packed" || experiment == "attn-steps" ||
+    return experiment == "packed" || step_mode(experiment) ||
            attention_mode(experiment) || qkv_mode(experiment);
 }
 inline int qkv_calls = 0;
@@ -32,9 +42,11 @@ inline bool run_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, ui
 
 inline void select(const std::string& name) {
     if (name != "replay" && name != "control" && name != "rows" && name != "tiles" && name != "tuned" &&
-        name != "gates" && name != "blocks" && name != "packed" && name != "attn-steps" &&
+        name != "gates" && name != "blocks" && name != "packed" && !step_mode(name) &&
         !attention_mode(name) && !qkv_mode(name))
-        throw std::runtime_error("Expected --dit-experiment replay, control, rows, tiles, tuned, gates, blocks, packed, sdpa-sweep, sdpa-head, sdpa-b4, sdpa-b32, qkv-sweep, qkv-fused, attn-combo or attn-steps");
+        throw std::runtime_error("Expected --dit-experiment replay, control, rows, tiles, tuned, gates, blocks, packed, "
+                                 "sdpa-sweep, sdpa-head, sdpa-b4, sdpa-b32, qkv-sweep, qkv-fused, attn-combo, attn-steps, "
+                                 "i8-sweep, i8-gates, i8-refine, i8-qkv, i8-tuned or i8-steps");
     experiment = name;
 }
 
@@ -65,12 +77,7 @@ inline int8_t* upload_panels(const int8_t* gate_src, const int8_t* up_src) {
 }
 
 inline void packed_gate(const int8_t* x, const float* xs, const int8_t* w, const float* ws,
-                        uint16_t* dst, int m, bool prefix) {
-    if (prefix) ++packed_prefix;
-    else ++replaced;
-    metal::dispatch("gate_paired_grouped", MTLSizeMake(12288/64, (m+63)/64, 1),
-                    MTLSizeMake(128, 1, 1), true, x, xs, w, ws, dst, m);
-}
+                        uint16_t* dst, int m, bool prefix);
 
 // Per-block probes select the image gate/up only. The prefix, remaining
 // projections and ordinary denoising pass keep their production paths.
@@ -164,7 +171,17 @@ inline void observe(const char* name, const int8_t* codes, const float* scales, 
 }
 
 inline void end_step(bool timing_pass = false) {
-    if (experiment == "attn-steps") return; // Each inner pass was already checked.
+    if (step_mode(experiment)) return; // Each inner pass was already checked.
+    if (experiment == "i8-tuned") {
+        if (vector_gates != 32) throw std::runtime_error("Incomplete INT8 gate coverage");
+        vector_gates = 0;
+        if (step == 7 && !timing_pass) puts("[check] vector_gates=256");
+    }
+    if (int8_mode(experiment)) {
+        if (residual_calls != 2*32) throw std::runtime_error("Missing INT8 residual projection");
+        residual_calls = 0;
+        if (step == 7 && !timing_pass) puts("[check] residual_calls=512");
+    }
     if (qkv_mode(experiment)) {
         const bool sweep = experiment == "qkv-sweep";
         if (qkv_calls != ((!sweep || step == 1) ? 32 : 0))

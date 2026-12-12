@@ -20,6 +20,7 @@ All experiments below have M5 Max measurements. A matched M4 run is still open. 
 | [10 · Projection tiles](#experiment-10--projection-tiles) | Fixed epilogues and direct traversal at 64×64, 64×128 and 128×64 | 64×64 gate/up saved 0.76 s on average across four pairs. Two wins, one tie and one regression. Keep this in the benchmark. |
 | [11 · Paired gate/up](#experiment-11--paired-gateup) | Adjacent 64-channel panels, 32-block replay and coalesced weight upload | The grouped 64×128 paired tile reduced median matched gate time by 14.94% and matched block time by 3.63%. |
 | [12 · Attention layouts and QKV fusion](#experiment-12--attention-layouts-and-qkv-fusion) | Full-length BF16 SDPA and fused W8A8 projection, RMSNorm and RoPE | Grouped QKV fusion saved 9.62–10.27% in matched operator trials. The eight matched steps saved 3.23% with fusion and 0.10% with the best repeatable SDPA layout. |
+| [13 · INT8 projection stores](#experiment-13--int8-projection-stores) | Cooperative register output, tile order, SIMD groups and adjacent output channels | Processing four channels per thread saved 10.51–11.00% in attention output and 5.63–6.47% in MLP down in matched tests. Keep the fused QKV kernel from experiment 12. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -834,4 +835,78 @@ for run in packed-a qkv-fused-a qkv-fused-b packed-b qkv-fused-c packed-c packed
         > "$out/pairs/$run.log" 2>&1
 done
 python3 tools/analyze_sdpa.py "$out"/*.log --pairs "$out/pairs" --trial qkv-fused
+```
+
+## Experiment 13 · INT8 projection stores
+
+Can the INT8 matrix products feed the output operations more efficiently? Start from experiment 12's `qkv-fused`, including the paired gate/up weights from experiment 11, token-major BF16 attention and the latency trial. Use the same Tokyo inputs, M5 Max, 1824×1216 and eight steps. Only `bench_dit_throughput` includes these new modes. All keep INT8 multiplications, INT32 accumulation, FP32 scales and BF16 outputs.
+
+### Operator replays
+
+All four sweeps run in the second step across all 32 image blocks. Each trial uses the same live quantized inputs, scales and weights as its two reference dispatches. For residual projections the harness restores the entire incoming BF16 residual before each sample. For gate/up and the QKV vector sweep it fills the trial output with a sentinel before each sample, preserving the K/V prefix. It checks every output byte after GPU completion. Copies and checks are outside the measured intervals. Only the original control drives generation.
+
+Each kernel warms once in block zero, then runs four times per block in the rotated and reversed order from experiment 11. For each block the reference time is the mean of the two control medians. Each percentage below is the median relative time saved over the 32 blocks, with negative values indicating a slowdown. Absolute timings vary between processes. The sweeps were developed in sequence, so the early probes and the final combined binary have different kernel inventories.
+
+* `i8-sweep` compares threadgroup storage and direct access to cooperative tensor accumulator elements in registers. The latter uses the tensor's multidimensional indices for each store. At 64×128 and four SIMD groups, direct register output saved 5.70% and 4.73% in the attention projection but cost 5.58% and 4.69% in MLP down. The 128×256 and 256×128 register variants slowed both. Threadgroup storage with eight adjacent token tiles per weight panel gave the more useful starting point. The specialized 64×64 attention projection saved 5.88% and 4.73%, and 64×128 down saved 2.87% and 2.00%.
+* `i8-gates` keeps the interleaved 64+64 weight panels. Reducing four SIMD groups to two increased median gate/up time by 87.15%. Increasing to eight cost 3.92%. Changing the number of token tiles per panel or fixing the depth at compile time gave no saving. Assigning each thread two adjacent channels saved 0.90%.
+* `i8-refine` compares panel heights and groups of two, four or eight adjacent channels per thread. Each thread applies the activation scale first, then the weight scale. Image attention output uses a 64×64 tile. MLP down and paired gate/up use 64×128 tiles. The width controls how many adjacent channels a thread handles after multiplication. It leaves the quantization group size and precision unchanged.
+* `i8-qkv` uses two copies of experiment 12's grouped fused QKV kernel as controls. It tests adjacent channels in the INT32-to-BF16 conversion while retaining the Q/K reduction order, RoPE and intermediate BF16 rounding. The six variants increased elapsed time by 4.92–5.92%. Keep the original grouped kernel for QKV.
+
+| Projection | 2 channels, savings by run | 4 channels, savings by run | 8 channels, savings by run | 4 channels beat both controls, out of 32 |
+| --- | ---: | ---: | ---: | ---: |
+| Attention out | 9.01%, 8.95% | 11.00%, 10.51% | 9.88%, 8.84% | 30, 31 |
+| Gate/up | 1.18%, 1.57% | 1.44%, 1.59% | 1.00%, 1.41% | 22, 23 |
+| MLP down | 4.46%, 4.69% | 5.63%, 6.47% | 5.23%, 6.30% | 32, 32 |
+
+The two refinement runs had median absolute differences between duplicate controls of 2.34% and 1.73% for attention out, 1.39% and 1.25% for gate/up, and 0.82% and 0.95% for MLP down. The gate/up gain is near this variation. Summing the three isolated projection medians within each block gave median savings of 1.3563 ms and 1.4780 ms. These intervals exclude the rest of the block. All 15,104 timed samples across the six sweeps passed their output comparisons, including the partial final tile. The sweep PNGs matched the Tokyo control.
+
+### Combined kernels
+
+`i8-tuned` uses four adjacent channels for attention output, gate/up and MLP down with four SIMD groups and eight token tiles per weight panel. Prefix computations stay unchanged. An independent Kyoto run with 157 prefix tokens under Metal API Validation confirmed 512 image residual projections, 256 image gate/up operations and 256 fused QKV calls. The PNG matched the Kyoto reference byte for byte.
+
+The `i8-steps` mode compares the candidate and `qkv-fused` on identical latent inputs. Each step runs in both orders with alternating starting positions. Both variants warm on the first step. Only the reference velocity advances Euler. All 64 timed passes across two processes reproduced the 554,496 FP32 velocity values per step bit for bit. Both final PNGs matched. Summing the two-pass means across eight steps excludes warm-up, prefix preparation, Euler and output processing.
+
+| Matched steps | `qkv-fused` (s) | `i8-tuned` (s) | Saving | Faster steps / 8 |
+| --- | ---: | ---: | ---: | ---: |
+| Before the fresh pairs | 25.3260 | 25.4860 | −0.63% | 4 |
+| After the fresh pairs | 25.9799 | 25.3498 | 2.43% | 5 |
+
+### Fresh processes
+
+A uses `qkv-fused` from experiment 12 and B uses `i8-tuned`. Both run the same final benchmark binary with the same weights, input files, shared OS file cache and latency flag, without profiling or warm-up. Each wall time covers startup through PNG output and process exit. All eight PNGs matched the Tokyo control byte for byte. Each run reported a sampled peak Metal allocation of 10.354 GiB.
+
+| Order | A wall (s) | B wall (s) | A DiT (s) | B DiT (s) | A setup (s) | B setup (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| AB | 24.92 | 25.95 | 21.1508 | 21.8433 | 0.8756 | 1.0375 |
+| BA | 26.49 | 25.80 | 22.5089 | 21.9496 | 0.8575 | 0.8810 |
+| BA | 29.26 | 27.72 | 25.2558 | 23.6005 | 0.9639 | 0.8786 |
+| AB | 27.89 | 28.21 | 23.9247 | 24.1355 | 0.8670 | 0.9015 |
+| Mean | 27.1400 | 26.9200 | 23.2101 | 22.8822 | 0.8910 | 0.9246 |
+
+B averaged 0.22 s less wall time (0.81%) and 0.3278 s less DiT time (1.41%). **The first process in each pair was faster in all four pairs**, including both orders. The average difference between the first and second processes was 0.895 s. Both variants won twice. Keep the changes in the benchmark, as these results do not establish a repeatable improvement in full-image latency.
+
+With B's mean non-DiT time of 4.038 s, reaching 10 s would leave 5.962 s for the eight DiT steps, or about 23.3 ms per block including a share of the prefix and all other DiT work. Experiment 8 measured 32.67–34.91 ms for four raw INT8 products alone in another session. Changing how threads write the output cannot account for the full gap at those rates.
+
+### Reproduction
+
+Build `make -j4 build/bench_dit_throughput` and run from the checkout with the checkpoints and prepared Tokyo inputs. `i8-sweep`, `i8-gates`, `i8-refine`, `i8-qkv` and `i8-steps` include replay work. Use `qkv-fused` and `i8-tuned` for fresh-process comparisons.
+
+```bash
+set -e
+out=$(mktemp -d build/dit-int8.XXXXXX)
+mkdir "$out/pairs"
+bin=./build/bench_dit_throughput
+args=(--mode generate --width 1824 --height 1216 --steps 8 --metal-latency-trial --ref-dir build/tokyo-1824)
+for run in i8-sweep-1 i8-sweep-2 i8-gates-1 i8-refine-1 i8-refine-2 i8-qkv-1 i8-steps-1; do
+    "$bin" "${args[@]}" --dit-experiment "${run%-*}" --out-png "$out/$run.png" \
+        --json-out "$out/$run.json" > "$out/$run.log" 2>&1
+done
+for run in qkv-fused-a i8-tuned-a i8-tuned-b qkv-fused-b i8-tuned-c qkv-fused-c qkv-fused-d i8-tuned-d; do
+    /usr/bin/time -p "$bin" "${args[@]}" --dit-experiment "${run%-*}" \
+        --out-png "$out/pairs/$run.png" --json-out "$out/pairs/$run.json" \
+        > "$out/pairs/$run.log" 2>&1
+done
+"$bin" "${args[@]}" --dit-experiment i8-steps --out-png "$out/i8-steps-2.png" \
+    --json-out "$out/i8-steps-2.json" > "$out/i8-steps-2.log" 2>&1
+python3 tools/analyze_sdpa.py "$out"/*.log --pairs "$out/pairs" --trial i8-tuned
 ```

@@ -116,11 +116,19 @@ inline void run_qkv(const QwenDiTBlock& b, const int8_t* x, const float* xs,
         Kernel separate;
         const char* fused = nullptr;
     };
-    constexpr Variant cases[] = {
+    constexpr Variant original[] = {
         {"base",Kernel::Base}, {"wide",Kernel::Wide}, {"local",Kernel::Base,"qkv_local"},
         {"local8",Kernel::Base,"qkv_local_grouped"}, {"shuffle",Kernel::Base,"qkv_shuffle"},
         {"shuffle8",Kernel::Base,"qkv_shuffle_grouped"}, {"square",Kernel::Square}, {"repeat",Kernel::Base}
     };
+    constexpr Variant vectorized[] = {
+        {"base",Kernel::Base,"qkv_local_grouped"}, {"v2",Kernel::Base,"qkv_v2"},
+        {"v4",Kernel::Base,"qkv_v4"}, {"v8",Kernel::Base,"qkv_v8"},
+        {"v4p4",Kernel::Base,"qkv_v4p4"}, {"v4p16",Kernel::Base,"qkv_v4p16"},
+        {"v4fix",Kernel::Base,"qkv_v4fix"}, {"repeat",Kernel::Base,"qkv_local_grouped"}
+    };
+    const bool vector_sweep = experiment == "i8-qkv" && step == 1;
+    const auto& cases = vector_sweep ? vectorized : original;
     auto apply = [&](Variant option, uint16_t* oq, uint16_t* ok, uint16_t* ov) {
         if (option.fused) {
             metal::dispatch(option.fused, MTLSizeMake(96,(rows+63)/64,1), MTLSizeMake(128,1,1), true,
@@ -132,7 +140,7 @@ inline void run_qkv(const QwenDiTBlock& b, const int8_t* x, const float* xs,
             launch_rms_rope_qk_dit(oq,ok,b.d_norm_q,b.d_norm_k,cs,sn,rows,DiT::HEADS,DiT::EPS,keys,keys-rows);
         }
     };
-    if (experiment != "qkv-sweep") {
+    if (!vector_sweep && experiment != "qkv-sweep") {
         apply({"fused",Kernel::Base,"qkv_local_grouped"}, q,k,v);
         return;
     }
@@ -145,12 +153,20 @@ inline void run_qkv(const QwenDiTBlock& b, const int8_t* x, const float* xs,
         memcpy(ok.data + start, k + start, 2*prefix);
         memcpy(ov.data + start, v + start, 2*prefix);
     }
-    constexpr int count = std::size(cases), rounds = 4;
+    constexpr int count = std::size(original), rounds = 4;
     std::array<std::array<double,rounds>,count> times{};
     std::array<bool,count> accepted;
     accepted.fill(true);
     auto measure = [&](int j, int r) {
         if (!accepted[j]) return;
+        if (vector_sweep) {
+            memset(oq.data,0xff,2*nq);
+            for (int h = 0; h < DiT::HEADS; ++h) {
+                const size_t start = ((h+1)*keys-rows)*DiT::HEAD_DIM;
+                memset(ok.data+start,0xff,2*rows*DiT::HEAD_DIM);
+                memset(ov.data+start,0xff,2*rows*DiT::HEAD_DIM);
+            }
+        }
         GpuTimer timer;
         timer.start();
         apply(cases[j],oq.data,ok.data,ov.data);
@@ -180,10 +196,11 @@ inline void run_qkv(const QwenDiTBlock& b, const int8_t* x, const float* xs,
 
 // Repeat each complete step on the same latent. Rotate starting order and
 // reverse it to balance drift. Only the original velocity drives Euler.
-inline void compare_steps(DiT& d, const float* latent, float sigma, const float* te,
-                          float* velocity, size_t elements) {
-    constexpr const char* modes[] = {"packed","sdpa-b4","qkv-fused","attn-combo"};
-    constexpr int count = std::size(modes);
+template<size_t N>
+inline void compare_steps(const char* const (&modes)[N], DiT& d, const float* latent, float sigma,
+                          const float* te, float* velocity, size_t elements) {
+    const std::string study = experiment;
+    constexpr int count = N;
     Buffer<float> trial(elements);
     std::vector<float> expected(elements);
     const size_t bytes = elements * sizeof(float);
@@ -205,19 +222,29 @@ inline void compare_steps(DiT& d, const float* latent, float sigma, const float*
         first = false;
         if (rep >= 0) times[j][rep] = ms;
     };
-    // Both graph layouts and the fused kernels are ready before timing.
+    // Warm the endpoints, covering all graph layouts and kernels in this study.
     if (!step) {
         run(0,-1);
-        run(3,-1);
+        run(count-1,-1);
     }
     for (int rep = 0; rep < 2; ++rep)
         for (int j = 0; j < count; ++j)
             run((step+(rep ? count-1-j : j))%count,rep);
-    experiment = "attn-steps";
+    experiment = study;
     printf("[steps-ms] step=%d elements=%zu exact=1", step+1,elements);
     for (int j = 0; j < count; ++j)
         printf(" %s=%.4f,%.4f",modes[j],times[j][0],times[j][1]);
     putchar('\n');
     fflush(stdout);
+}
+
+inline void compare_steps(DiT& d, const float* latent, float sigma, const float* te,
+                          float* velocity, size_t elements) {
+    constexpr const char* attention[] = {"packed","sdpa-b4","qkv-fused","attn-combo"};
+    constexpr const char* int8[] = {"qkv-fused","i8-tuned"};
+    if (experiment == "i8-steps")
+        compare_steps(int8,d,latent,sigma,te,velocity,elements);
+    else
+        compare_steps(attention,d,latent,sigma,te,velocity,elements);
 }
 } // namespace throughput
