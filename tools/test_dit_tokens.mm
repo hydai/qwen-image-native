@@ -27,6 +27,9 @@ float feature(int row, int j) {
     return j%8 == slot ? float(corner(row)+1) : 0.f;
 }
 
+// A row-dependent signed change with zero and nonzero group means.
+float previous(int row, int j) { return float(2*corner(row)+(j%3)-3); }
+
 void run(const char* mode) {
     plan = parse(mode);
     Buffer<uint16_t> x(full*dim);
@@ -37,6 +40,19 @@ void run(const char* mode) {
             sn.data[i*64+j] = (corner(i) >> (j%3)) & 1;
             cs.data[i*64+j] = 1-sn.data[i*64+j];
         }
+    }
+    constexpr int step = 4; // Step 5 in the one-based schedule.
+    if (plan.compensated) {
+        start_capture(step-1,x.data);
+        hipDeviceSynchronize();
+        for (int i = 0; i < full; ++i)
+            for (int j = 0; j < dim; ++j)
+                x.data[i*dim+j] = bits(feature(i,j)+previous(i,j));
+        finish_capture(step-1,x.data);
+        hipDeviceSynchronize();
+        for (int i = 0; i < full; ++i)
+            for (int j = 0; j < dim; ++j)
+                x.data[i*dim+j] = bits(feature(i,j));
     }
     compress(x.data,cs.data,sn.data);
     hipDeviceSynchronize();
@@ -74,12 +90,23 @@ void run(const char* mode) {
             b.compact.data[r*dim+j] = bits(mean+1+r%4);
         }
     }
-    restore(x.data);
+    restore(x.data,step);
     hipDeviceSynchronize();
-    for (int i = 0; i < full; ++i)
-        for (int j = 0; j < dim; ++j)
-            if (x.data[i*dim+j] != bits(feature(i,j)+1+b.owner.data[i]%4))
+    for (int i = 0; i < full; ++i) {
+        int r = b.owner.data[i];
+        auto m = b.members.data[r];
+        for (int j = 0; j < dim; ++j) {
+            float change = 1+r%4;
+            if (plan.compensated && m[0] != m[3]) {
+                float mean = 0;
+                for (auto k : m) mean += previous(k,j)*0.25f;
+                change = plan.update*change+(1-plan.update)*mean+plan.detail*(previous(i,j)-mean);
+            }
+            if (x.data[i*dim+j] != bits(feature(i,j)+change))
                 throw std::runtime_error("Wrong token residual");
+        }
+    }
+    history.reset();
     buf.reset();
     printf("PASS %s\n",mode);
 }
@@ -87,8 +114,17 @@ void run(const char* mode) {
 
 int main() {
     @autoreleasepool {
+        auto schedule = parse("tokens-detail-quad-0-3467");
+        for (int s = 0; s < 8; ++s) {
+            constexpr int source[] = {-1,-1,1,1,-1,4,4,-1};
+            if (schedule.source(s) != source[s] || schedule.capture(s) != (s == 1 || s == 4))
+                throw std::runtime_error("Wrong full-step history");
+        }
         for (auto mode : {"tokens-id-4-5", "tokens-grid-4-5", "tokens-pair-4-5",
-                          "tokens-near-4-5", "tokens-quad-4-5", "tokens-mlp-4-5", "tokens-mlpnear-4-5"})
+                          "tokens-near-4-5", "tokens-quad-4-5", "tokens-mlp-4-5", "tokens-mlpnear-4-5",
+                          "tokens-detail-id-4-5", "tokens-detail-quad-4-5", "tokens-detail-pair-4-5",
+                          "tokens-detail-near-4-5", "tokens-half-grid-4-5", "tokens-blend-quad-4-5",
+                          "tokens-hold-quad-4-5"})
             run(mode);
     }
 }

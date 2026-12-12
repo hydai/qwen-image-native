@@ -24,6 +24,7 @@ All experiments below have M5 Max measurements. A matched M4 run is still open. 
 | [14 · Exact INT8 deltas](#experiment-14--exact-int8-deltas) | Temporal and spatial matches, per-row differences and grouped reductions | No unchanged 64×128 tile in either input. Reordering skipped at most 3.09% of a sampled projection. Keep ordinary W8A8 multiplication. |
 | [15 · Cross-step DiT cache](#experiment-15--cross-step-dit-cache) | Hold, velocity extrapolation, corrected updates and middle-block residuals | Reusing six steps reached 9.98 s on Tokyo with SSIM 0.5784. Correcting a single step retained far more detail. Keep eight complete evaluations for reference output. |
 | [16 · Spatial DiT token merging](#experiment-16--spatial-dit-token-merging) | Fixed and adaptive 2×2 merges across full blocks or MLP alone | One MLP-only step kept SSIM at 0.9925 on Tokyo and 0.9917 on Kyoto, removing 1.62% of projection work. Four-way merging in all blocks reduced Tokyo SSIM to 0.3379. Keep full rows. |
+| [17 · Cross-step compensation](#experiment-17--cross-step-compensation-for-merged-tokens) | Saved position differences, partial recovery and blending of group means | The step 5 blend improved SSIM from 0.9678 to 0.9834 on Tokyo and from 0.9690 to 0.9869 on Kyoto. Using the same saved mean for six consecutive steps reduced Tokyo SSIM to 0.5908. Keep the full grid. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -1190,6 +1191,124 @@ run_one t-ba-a qkv-fused
 python3 tools/analyze_dit_cache.py "$out/t-qkv-fused.png" "$out"/t-*.log --json-out "$out/tokyo.json"
 fixture=build/kyoto-fox-wagasa-semi-realistic
 for mode in qkv-fused tokens-id-4-12345678 tokens-mlpnear-4-5 tokens-{mlpnear,near}-4-456; do
+    run_one "k-$mode" "$mode"
+done
+python3 tools/analyze_dit_cache.py "$out/k-qkv-fused.png" "$out"/k-*.log --json-out "$out/kyoto.json"
+```
+
+## Experiment 17 · cross-step compensation for merged tokens
+
+Experiment 16 lost detail when neighboring image tokens shared one update across a span of DiT blocks. Here we restore differences between those positions from a previous full step. The M5 Max benchmark still uses W8A8, BF16 attention, `qkv-fused`, packed gate/up, 1824×1216, the original noise schedule, eight evaluations, wide down, all MPS upsampling stages and native VAE mid attention. Only the dedicated cache control skips any image blocks. The ordinary generator remains unchanged.
+
+### Reusing differences within a group
+
+Use `tokens-CORRECTION-METHOD-EDGE-STEPS` with the spatial methods from experiment 16. Both ends of the eight-step schedule stay full. For example, `tokens-detail-quad-4-46` saves the change across the middle 24 blocks on step 3 for use on step 4, then refreshes it on step 5 for use on step 6. Consecutive compressed steps read the same last full change. Group membership comes from the current step, even for adaptive pairs.
+
+Let `p[i]` be the last full step's output minus input at position `i` across the selected span. Let `m` be its mean over the current group, `c` the change in the current compact representative, and `x[i]` the current full-grid input. At restoration, the kernel computes the following expression for each channel of each merged member.
+
+```text
+out[i] = BF16(x[i] + (1 - update) * m + update * c + detail * (p[i] - m))
+```
+
+| Correction | Detail | Update | Effect |
+| --- | ---: | ---: | --- |
+| Omitted (experiment 16) | 0 | 1 | Broadcast the current representative change. |
+| `half` | 0.5 | 1 | Add half the saved within-group differences. |
+| `detail` | 1 | 1 | Add the full within-group differences. |
+| `blend` | 1 | 0.5 | Also average the old and new group changes. |
+| `hold` | 1 | 0 | Use only the saved change. This is a diagnostic for `quad` groups. |
+
+Singletons copy the current output directly. The benchmark saves a BF16 input and an FP32 difference (203.06 MiB together) only when a compressed run follows. All steps in a run read the same two buffers without a second model pass. The Metal kernel assigns each group and channel to a single thread. This avoids overlapping writes for repeated members in a pair. The diagnostic `hold` still computes and discards the compact output, so use `cache-r4-5` to measure the cost of reusing the saved change alone.
+
+### Checks
+
+The Tokyo control, `tokens-detail-id-4-456` and the original W8A8 PNG matched byte for byte. The `tokens-hold-quad-4-5` PNG matched `cache-r4-5`. The synthetic Metal tests compare full-grid outputs to independent CPU arithmetic using signed, spatially varying changes and exercise both reusing and refreshing the source step. The analyzer checks the capture steps, source indices and both coefficients as well as the block and projection row counts from experiment 16.
+
+### Step 5 with 2×2 pooling
+
+These runs combine each four-token cell across the middle 24 blocks. Each merged path removes 7.03% of all image projection multiply-accumulates. The residual-only control skips those 24 blocks entirely and removes 9.38%. PSNR (dB) and MAE use 8-bit RGB. SSIM uses non-overlapping 8×8 luma blocks. All values compare completed RGBA images to the corresponding original PNG.
+
+| Mode | Tokyo PSNR | Tokyo SSIM | Tokyo MAE | Kyoto PSNR | Kyoto SSIM | Kyoto MAE |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `tokens-quad-4-5` | 29.84 | 0.9678 | 2.895 | 31.43 | 0.9690 | 2.146 |
+| `tokens-half-quad-4-5` | 30.63 | 0.9709 | 2.655 | — | — | — |
+| `tokens-detail-quad-4-5` | 31.77 | 0.9755 | 2.354 | 32.25 | 0.9744 | 1.863 |
+| `tokens-blend-quad-4-5` | 33.33 | 0.9834 | 1.868 | 36.48 | 0.9869 | 1.251 |
+| `cache-r4-5` | 32.51 | 0.9823 | 1.854 | 38.06 | 0.9905 | 1.092 |
+
+On Tokyo, full detail recovery improved SSIM more than half recovery. Blending the two means improved SSIM a further 0.0079. Relative to just reusing the last full residual, the blend gained 0.0011 SSIM and 0.82 dB, with a slightly higher MAE. On Kyoto the same blend improved SSIM from 0.9690 to 0.9869 over the uncompensated merge. Reusing the full residual alone had higher SSIM (0.9905), higher PSNR and lower MAE on that input.
+
+### Pairing and longer schedules
+
+The first three Tokyo runs use adaptive pairs on step 5 with four full blocks on each end. The remaining runs use one representative per 2×2 cell in all 32 blocks of the indicated steps. The work estimate covers image projection products only, as in experiment 16. Each time below is a separate process observation.
+
+| Mode | Projection reduction | Wall (s) | DiT (s) | PSNR | SSIM | MAE |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `tokens-pair-4-5` | 4.69% | 45.69 | 40.5411 | 32.64 | 0.9813 | 2.001 |
+| `tokens-detail-pair-4-5` | 4.69% | 37.04 | 31.7390 | 33.24 | 0.9826 | 1.851 |
+| `tokens-blend-pair-4-5` | 4.69% | 40.40 | 34.2863 | 34.70 | 0.9872 | 1.549 |
+| `tokens-quad-0-46` | 18.75% | 33.04 | 27.5259 | 23.99 | 0.9080 | 6.179 |
+| `tokens-detail-quad-0-46` | 18.75% | 32.49 | 26.3337 | 25.13 | 0.9332 | 5.081 |
+| `tokens-blend-quad-0-46` | 18.75% | 35.17 | 28.3480 | 27.09 | 0.9520 | 3.975 |
+| `tokens-quad-0-234567` | 56.25% | 23.28 | 14.2213 | 15.90 | 0.6374 | 19.283 |
+| `tokens-detail-quad-0-234567` | 56.25% | 22.19 | 15.2443 | 15.98 | 0.6848 | 18.575 |
+| `tokens-blend-quad-0-234567` | 56.25% | 23.04 | 15.9483 | 16.10 | 0.5908 | 20.699 |
+
+With adaptive pairs the blend raised Tokyo SSIM from 0.9813 to 0.9872, removing 4.69% of projection products. On steps 4 and 6 the source steps were 3 and 5. Blending improved SSIM from 0.9080 to 0.9520 at the same projection count. Experiment 15's `cache-c-46` reached 0.9683 with six full evaluations, at the cost of skipping two passes. When compressing steps 2 through 7, every step reads the residual from step 1. Adding the saved detail still helped SSIM, but blending in that early mean hurt SSIM even as RGB PSNR increased. Different step selections and cache ages both changed between these schedules.
+
+### Process timing and the 10 s budget
+
+The first Tokyo sweep had large drift, with `qkv-fused` controls of 50.07 and 42.29 s. We selected the step 5 four-way blend for a separate comparison because it improved similarity over uncompensated pooling on Tokyo while preserving the same row counts. A is `qkv-fused` and B is `tokens-blend-quad-4-5`. The same executable ran serially with no warm-up. All wall times use `/usr/bin/time -p` through process exit, including setup, text encoding, sampling, decode and PNG output. DiT timings include the extra captures and compensation kernels. The repeated A files matched the control. The B files matched their first run.
+
+| Order | A wall (s) | B wall (s) | A DiT (s) | B DiT (s) | A setup (s) | B setup (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| AB | 36.87 | 39.47 | 31.2704 | 28.8031 | 1.1375 | 6.0766 |
+| BA | 33.47 | 34.07 | 28.1629 | 26.3933 | 1.6787 | 3.3131 |
+| Mean | 35.17 | 36.77 | 29.7167 | 27.5982 | 1.4081 | 4.6948 |
+
+The DiT stage was faster in both pairs, by 2.12 s (7.13%) on average. Setup averaged 3.29 s longer in the B launches, and wall time increased by 2.60 s and 0.60 s. Setup includes work outside the modified kernels. The first B run in the exploratory sweep recorded only 0.82 s of setup. Two pairs do not establish the cause of the variation or a reliable end-to-end speedup.
+
+For the three aggressive schedules, subtract the logged synchronized times of steps 2–7 from process time. The remaining time includes the first and last steps, other DiT bookkeeping and the rest of the process. This calculation holds all other timings fixed. It does not predict another machine or another load level.
+
+| Mode | Step 1 (s) | Steps 2–7 (s) | Step 8 (s) | Outside DiT (s) | Wall minus steps 2–7 (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `tokens-quad-0-234567` | 5.31 | 4.76 | 4.15 | 9.06 | 18.52 |
+| `tokens-detail-quad-0-234567` | 4.71 | 5.66 | 4.87 | 6.95 | 16.53 |
+| `tokens-blend-quad-0-234567` | 5.33 | 5.21 | 5.39 | 7.09 | 17.83 |
+
+Even removing all six middle step durations would leave 16.53–18.52 s on these runs. None of the compressed images matched the reference. Keep the original full-grid path for normal generation.
+
+### Reproduction
+
+Run from the checkout with the prepared fixtures, model weights, NumPy and Pillow. Keep validation off for process timings. The benchmark handles one image per process.
+
+```bash
+set -e
+make -j4 build/bench_dit_throughput build/metal_test_dit_tokens
+MTL_DEBUG_LAYER=1 ./build/metal_test_dit_tokens
+out=$(mktemp -d build/dit-compensation.XXXXXX)
+bin=./build/bench_dit_throughput
+args=(--mode generate --width 1824 --height 1216 --steps 8 --metal-latency-trial)
+run_one() {
+    /usr/bin/time -p "$bin" "${args[@]}" --ref-dir "$fixture" --dit-experiment "$2" \
+        --out-png "$out/$1.png" --json-out "$out/$1.json" > "$out/$1.log" 2>&1
+}
+fixture=build/tokyo-1824
+for mode in qkv-fused tokens-detail-id-4-456 cache-r4-5 tokens-hold-quad-4-5 \
+            tokens-quad-4-5 tokens-{detail,half,blend}-quad-4-5 \
+            tokens-quad-0-{46,234567} tokens-{detail,blend}-quad-0-{46,234567} \
+            tokens-pair-4-5 tokens-{detail,blend}-pair-4-5; do
+    run_one "t-$mode" "$mode"
+done
+cmp "$out/t-qkv-fused.png" "$out/t-tokens-detail-id-4-456.png"
+cmp "$out/t-cache-r4-5.png" "$out/t-tokens-hold-quad-4-5.png"
+run_one t-ab-a qkv-fused
+run_one t-ab-b tokens-blend-quad-4-5
+run_one t-ba-b tokens-blend-quad-4-5
+run_one t-ba-a qkv-fused
+python3 tools/analyze_dit_cache.py "$out/t-qkv-fused.png" "$out"/t-*.log --json-out "$out/tokyo.json"
+fixture=build/kyoto-fox-wagasa-semi-realistic
+for mode in qkv-fused tokens-quad-4-5 tokens-{detail,blend}-quad-4-5 cache-r4-5; do
     run_one "k-$mode" "$mode"
 done
 python3 tools/analyze_dit_cache.py "$out/k-qkv-fused.png" "$out"/k-*.log --json-out "$out/kyoto.json"

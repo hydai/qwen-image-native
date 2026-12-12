@@ -34,10 +34,28 @@ def entries(text, tag):
 
 
 def check_tokens(text, mode):
-    match = re.fullmatch(r"tokens-(id|grid|near|pair|quad|mlp|mlpnear)-(0|1|4|8|12)-([1-8]+)", mode)
-    if not match or list(match[3]) != sorted(set(match[3])):
+    match = re.fullmatch(r"tokens-(?:(detail|half|blend|hold)-)?"
+                         r"(id|grid|near|pair|quad|mlp|mlpnear)-(0|1|4|8|12)-([1-8]+)", mode)
+    if not match or list(match[4]) != sorted(set(match[4])):
         raise ValueError(f"Invalid token schedule {mode}")
-    kind, edge, steps = match[1], int(match[2]), set(map(int, match[3]))
+    correction, kind, edge, steps = match[1], match[2], int(match[3]), set(map(int, match[4]))
+    history = entries(text, "compensation")
+    if correction:
+        if (kind.startswith("mlp") or steps & {1, 8} or (correction == "hold" and kind != "quad")
+                or [int(r["step"]) for r in history] != list(range(1, 9))):
+            raise ValueError("Invalid correction schedule or coverage")
+        detail = 0.5 if correction == "half" else 1.
+        update = dict(detail=1., half=1., blend=0.5, hold=0.)[correction]
+        last = 0
+        for s, row in enumerate(history, 1):
+            capture = s not in steps and s+1 in steps
+            if capture:
+                last = s
+            if (int(row["captured"]) != int(capture) or int(row["source"]) != (last if s in steps else 0)
+                    or float(row["detail"]) != detail or float(row["update"]) != update):
+                raise ValueError(f"Incorrect full-step residual at step {s}")
+    elif history:
+        raise ValueError("Unexpected token correction")
     mlp_only = kind.startswith("mlp")
     groups = dict(id=4, grid=2, near=3, pair=2, quad=1, mlp=2, mlpnear=3)[kind]
     cells, full = 57*38, 114*76
@@ -129,6 +147,8 @@ def verify(path, reference, ref):
     text = path.read_text()
     data = json.loads(path.with_suffix(".json").read_text())
     mode = data["dit_experiment"]
+    if not mode.startswith("tokens-") and entries(text, "compensation"):
+        raise ValueError("Unexpected correction outside the token benchmark")
     config = dict(width=1824, height=1216, backend="metal", warmup=False, metal_latency_trial=True,
                   dit_mlp_row_quant=False, dit_wide_down=True, i4_mask=0, fa_i4_mode=0, fa_variant=0,
                   dit_profile="off", vae_mps_up_mask=31, vae_mid_attention="native")
@@ -148,7 +168,8 @@ def verify(path, reference, ref):
         wall = None
     png = path.with_suffix(".png")
     sha = digest(png)
-    if (mode in ("cache-probe", "qkv-fused") or mode.startswith("tokens-id-")) and sha != reference:
+    identity = mode.startswith("tokens-") and "-id-" in mode
+    if (mode in ("cache-probe", "qkv-fused") or identity) and sha != reference:
         raise ValueError(f"Drift in control {path}")
     got = rgba(png)
     psnr, ssim, mae, _ = metrics(ref[:, :, :3], got[:, :, :3])

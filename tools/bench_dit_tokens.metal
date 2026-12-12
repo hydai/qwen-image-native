@@ -92,3 +92,29 @@ kernel void token_restore(device ushort* x BUF(0), device const uint4* members B
     x[i] = m.x == m.w ? compact[k] :
         pack(unpack(x[i]) + (unpack(compact[k]) - unpack(initial[k])));
 }
+
+// A thread owns one channel of an entire group. With full correction,
+// the group follows the current compact change while preserving the last
+// full step's differences between members. Groups never overlap.
+kernel void token_compensate(device ushort* x BUF(0), device const uint4* members BUF(1),
+                             device const ushort* initial BUF(2), device const ushort* compact BUF(3),
+                             device const float* previous BUF(4), constant float& detail BUF(5),
+                             constant float& update BUF(6), uint k INDEX) {
+    uint4 m = members[k/4096];
+    uint4 offsets = m*4096+k%4096;
+    if (m.x == m.w) {
+        x[offsets.x] = compact[k];
+        return;
+    }
+    float4 old;
+    for (int j = 0; j < 4; ++j) old[j] = previous[offsets[j]];
+    float mean = (old.x+old.y+old.z+old.w)*0.25f;
+    float change = unpack(compact[k])-unpack(initial[k]);
+    float base = update == 1.f ? change : (mean+change)*0.5f;
+    // Repeated offsets encode a pair as [a,a,b,b].
+    for (int j = 0; j < 4; j += m.x == m.y ? 2 : 1) {
+        uint i = offsets[j];
+        float delta = update == 0.f ? old[j] : base+detail*(old[j]-mean);
+        x[i] = pack(unpack(x[i])+delta);
+    }
+}
