@@ -54,6 +54,10 @@ private:
 
 bool metal_try_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out,
                     int sq, int sk, int heads, bool head_major_output = false, int head_dim = 128);
+#ifdef QWEN_METAL_THROUGHPUT_BENCH
+bool metal_bench_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out,
+                      int sq, int sk, int heads, bool head_major_output, int head_dim, int batches);
+#endif
 #ifdef QWEN_METAL_ATTENTION_BENCH
 void metal_quantize_head_major(const uint16_t* x, int8_t* q, float* scales, int rows, int channels);
 bool select_attention_experiment(const char* name);

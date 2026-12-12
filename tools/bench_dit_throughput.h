@@ -334,3 +334,4 @@ inline void replay(DiT& d, const float* latent, float sigma) {
 } // namespace throughput
 
 #include "bench_dit_blocks.h"
+#include "bench_dit_sdpa.h"

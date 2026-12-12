@@ -458,7 +458,7 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
 #endif
 #ifdef QWEN_METAL_THROUGHPUT_BENCH
     if (steps != 8) throw std::runtime_error("The throughput benchmark requires eight steps.");
-    printf("[throughput] experiment=%s (control, tuned and packed give uninstrumented times)\n",
+    printf("[throughput] experiment=%s (replay, tiles, rows, gates, blocks, sdpa-sweep, qkv-sweep and attn-steps include probe costs)\n",
            throughput::experiment.c_str());
 #endif
     printf("[NATIVE] Loaded tok_ids=%zu sigmas=%zu (steps=%d) noise=%zu\n", tok_ids.size(), sigmas.size(), steps, noise_h.size());
@@ -640,8 +640,11 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
                     throughput::replay(dit, d_lat, sigma);
                 if (s == 1 && (throughput::experiment == "gates" || throughput::experiment == "blocks"))
                     throughput::block_study(dit, d_lat, sigma);
+                if (throughput::experiment == "attn-steps")
+                    throughput::compare_steps(dit, d_lat, sigma, d_te_out, d_v, lat_elems);
+                else
 #endif
-                dit.forward_step(d_lat, sigma, d_te_out, d_v, st);
+                    dit.forward_step(d_lat, sigma, d_te_out, d_v, st);
                 launch_euler_step(d_lat, d_v, sigma_next - sigma, (int)lat_elems, st);
                 float ms = timer.stop_ms(st);
 #ifdef QWEN_METAL

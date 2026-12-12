@@ -8,12 +8,33 @@
 #include <string>
 #include <vector>
 
+struct QwenDiTBlock;
+
 namespace throughput {
 inline std::string experiment = "replay";
+inline bool attention_mode(const std::string& mode) {
+    return mode == "sdpa-sweep" || mode == "sdpa-head" || mode == "sdpa-b4" ||
+           mode == "sdpa-b32" || mode == "attn-combo";
+}
+inline bool qkv_mode(const std::string& mode) {
+    return mode == "qkv-sweep" || mode == "qkv-fused" || mode == "attn-combo";
+}
+inline bool uses_packed() {
+    return experiment == "packed" || experiment == "attn-steps" ||
+           attention_mode(experiment) || qkv_mode(experiment);
+}
+inline int qkv_calls = 0;
+inline void run_qkv(const QwenDiTBlock& b, const int8_t* x, const float* xs, const float* cs, const float* sn,
+                    uint16_t* q, uint16_t* k, uint16_t* v, int rows, int keys, int block);
+inline int attention_calls = 0;
+inline bool run_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out,
+                     int8_t* quant, float* scales, int rows, int keys, int block);
+
 inline void select(const std::string& name) {
     if (name != "replay" && name != "control" && name != "rows" && name != "tiles" && name != "tuned" &&
-        name != "gates" && name != "blocks" && name != "packed")
-        throw std::runtime_error("Expected --dit-experiment replay, control, rows, tiles, tuned, gates, blocks or packed");
+        name != "gates" && name != "blocks" && name != "packed" && name != "attn-steps" &&
+        !attention_mode(name) && !qkv_mode(name))
+        throw std::runtime_error("Expected --dit-experiment replay, control, rows, tiles, tuned, gates, blocks, packed, sdpa-sweep, sdpa-head, sdpa-b4, sdpa-b32, qkv-sweep, qkv-fused, attn-combo or attn-steps");
     experiment = name;
 }
 
@@ -142,12 +163,27 @@ inline void observe(const char* name, const int8_t* codes, const float* scales, 
     }
 }
 
-inline void end_step() {
-    if (experiment == "packed") {
+inline void end_step(bool timing_pass = false) {
+    if (experiment == "attn-steps") return; // Each inner pass was already checked.
+    if (qkv_mode(experiment)) {
+        const bool sweep = experiment == "qkv-sweep";
+        if (qkv_calls != ((!sweep || step == 1) ? 32 : 0))
+            throw std::runtime_error("Incomplete QKV coverage");
+        if (step == 7 && !timing_pass) printf("[check] qkv_blocks=%d\n",sweep ? 32 : 256);
+        qkv_calls = 0;
+    }
+    if (attention_mode(experiment)) {
+        const bool sweep = experiment == "sdpa-sweep";
+        if (attention_calls != ((!sweep || step == 1) ? 32 : 0))
+            throw std::runtime_error("Incomplete SDPA coverage");
+        if (step == 7 && !timing_pass) printf("[check] sdpa_blocks=%d\n", sweep ? 32 : 256);
+        attention_calls = 0;
+    }
+    if (uses_packed()) {
         if (replaced != 32 || packed_prefix != 32 || panels_uploaded != 32)
             throw std::runtime_error("Incomplete paired gate/up path");
         replaced = 0;
-        if (step == 7)
+        if (step == 7 && !timing_pass)
             printf("[check] paired_image=256 paired_prefix=32 paired_weights=32 upload_ms=%.3f\n", panel_upload_ms);
     }
     if (experiment == "tuned") {

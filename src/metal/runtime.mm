@@ -10,6 +10,7 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -291,6 +292,14 @@ void end_encoding(id<MTLComputeCommandEncoder> enc, const char* name) {
 
 bool metal_try_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out,
                     int sq, int sk, int heads, bool head_major_output, int head_dim) {
+#ifdef QWEN_METAL_THROUGHPUT_BENCH
+    return metal_bench_sdpa(q,k,v,out,sq,sk,heads,head_major_output,head_dim,1);
+}
+
+bool metal_bench_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out,
+                      int sq, int sk, int heads, bool head_major_output, int head_dim, int batches) {
+    if (batches <= 0 || heads % batches || (batches != 1 && !head_major_output)) return false;
+#endif
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
     if (@available(macOS 15.0, *)) {
         @autoreleasepool {
@@ -301,10 +310,20 @@ bool metal_try_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, uin
                 MPSGraph* graph;
                 MPSGraphTensor *qt, *kt, *vt, *ot;
             };
+#ifdef QWEN_METAL_THROUGHPUT_BENCH
+            // A single graph call always processes all heads. Retain a graph
+            // per layout so rotation cannot trigger recompilation every pass.
+            using Key = std::tuple<int,int,int,int,int,bool>;
+            static std::map<Key,Graph> graphs;
+            auto& [graph, qt, kt, vt, ot] = graphs[{sq,sk,heads,head_dim,batches,head_major_output}];
+            MPSShape* qs = @[@(batches), @(heads/batches), @(sq), @(head_dim)];
+            MPSShape* ks = @[@(batches), @(heads/batches), @(sk), @(head_dim)];
+#else
             static Graph cache[2]{};
             auto& [graph, qt, kt, vt, ot] = cache[head_major_output];
             MPSShape* qs = @[@1, @(heads), @(sq), @(head_dim)];
             MPSShape* ks = @[@1, @(heads), @(sk), @(head_dim)];
+#endif
             auto data = [&](const uint16_t* ptr, MPSShape* shape) -> MPSGraphTensorData* {
                 // TensorData starts at the buffer base. Use the shader for offset views.
                 auto it = c.buffers.find(reinterpret_cast<uintptr_t>(ptr));

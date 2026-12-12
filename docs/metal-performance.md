@@ -19,6 +19,7 @@ All experiments below have M5 Max measurements. A matched M4 run is still open. 
 | [9 · Exact reuse](#experiment-9--exact-reuse) | Full INT8 image rows at matching positions and layers across adjacent steps | Zero identical rows in 7,762,944 comparisons. Skip a previous-step row cache for this workload. |
 | [10 · Projection tiles](#experiment-10--projection-tiles) | Fixed epilogues and direct traversal at 64×64, 64×128 and 128×64 | 64×64 gate/up saved 0.76 s on average across four pairs. Two wins, one tie and one regression. Keep this in the benchmark. |
 | [11 · Paired gate/up](#experiment-11--paired-gateup) | Adjacent 64-channel panels, 32-block replay and coalesced weight upload | The grouped 64×128 paired tile reduced median matched gate time by 14.94% and matched block time by 3.63%. |
+| [12 · Attention layouts and QKV fusion](#experiment-12--attention-layouts-and-qkv-fusion) | Full-length BF16 SDPA and fused W8A8 projection, RMSNorm and RoPE | Grouped QKV fusion saved 9.62–10.27% in matched operator trials. The eight matched steps saved 3.23% with fusion and 0.10% with the best repeatable SDPA layout. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -754,4 +755,83 @@ for run in control-a packed-a packed-b control-b packed-c control-c control-d pa
         > "$out/pairs/$run.log" 2>&1 || break
 done
 python3 tools/analyze_dit_blocks.py "$out/gates.log" "$out/blocks.log" --pairs "$out/pairs"
+```
+
+## Experiment 12 · attention layouts and QKV fusion
+
+This experiment starts from `packed` in experiment 11. All arms use the same W8A8 checkpoint, full-length BF16 attention, 1824×1216 Tokyo input, eight steps and latency trial. The changes apply to image blocks in `bench_dit_throughput` only. Prefix computation stays on the reference path.
+
+### Operator comparisons
+
+Both sweeps replay the real second step on all 32 blocks, with 8,664 queries, 8,726 keys and 32 heads of width 128. Each sweep uses the warm-up, rotated order, four timed passes, duplicate controls and per-block median comparison from experiment 11. The timings include GPU synchronization and exclude output checks. Only the reference advances the sampler. Each column below is a separate process. Positive values mean less time.
+
+* `sdpa-sweep` measures SDPA through rotation and INT8 quantization. The control uses MPSGraph's token-major result. The new kernel reads two adjacent heads per 256-channel transform directly from head-major output, keeping one scale per 4,096 channels. Reshaping the 32 heads to four batches of eight or 32 batches of one still uses one graph call. The padding cases extend only queries to 8,704 or 8,726 rows, include the copy cost and discard extra output rows.
+* `qkv-sweep` measures the INT8 projection through Q/K RMSNorm and RoPE after input quantization. Each 64×128 tile of the fused kernel covers one head. It applies the activation scale before the weight scale, rounds to BF16 and reuses the accumulator storage in threadgroup memory to normalize and rotate Q/K before writing them. The grouped version processes up to eight adjacent token tiles per weight panel.
+
+| Stage | Candidate | Median saving 1 | Median saving 2 | Faster than both controls, out of 32 |
+| --- | --- | ---: | ---: | ---: |
+| SDPA | 1×32 head-major | 0.88% | 0.56% | 21 / 16 |
+| SDPA | 4×8 head-major | 1.25% | 1.07% | 21 / 17 |
+| SDPA | 32×1 head-major | 1.46% | 0.41% | 21 / 16 |
+| SDPA | 1×32, Q padded to 8,704 | −0.39% | −0.13% | 11 / 11 |
+| SDPA | 1×32, Q padded to 8,726 | −0.78% | −1.14% | 6 / 5 |
+| SDPA | 4×8, Q padded to 8,704 | 0.05% | −0.02% | 11 / 14 |
+| QKV | Separate 64×128 | 5.67% | 6.23% | 32 / 32 |
+| QKV | Separate 64×64 | 4.00% | 3.90% | 29 / 32 |
+| QKV | Fused 64×128 | 7.03% | 6.96% | 32 / 32 |
+| QKV | Fused 64×128, grouped | 9.62% | 10.27% | 32 / 32 |
+
+All 1,024 timed SDPA samples in each run matched the control's BF16 elements in token order, INT8 codes and FP32 scale bits. A deliberate corruption of the last token verified the mismatch counters. The median absolute gaps between duplicate SDPA controls were 1.20% and 0.55% at reference medians of 30.001 and 47.026 ms. The 4×8 layout gave the most consistent small saving. Padding did not help.
+
+Six QKV cases including the controls passed every comparison of the post-RoPE Q/K and V buffers, including the K/V prefix, for 768 timed samples per run. Two other kernels using SIMD shuffles to exchange RoPE pairs changed Q and K in every block. They were excluded on the first mismatch per block. Grouped fusion saved a median 1.110 and 1.218 ms per block at reference medians of 10.980 and 11.860 ms. Duplicate controls differed by 1.00% and 0.87%.
+
+### Matched eight-step replay
+
+`attn-steps` keeps the text prefix cached and warms both graph layouts and the fused kernels once on step one. Each step runs all four variants on the same latent in rotating order and again in reverse. The table sums the mean of the two `forward_step` times at each step. Prefix preparation, Euler updates, the VAE and PNG writing are outside these intervals. Only the control velocity drives Euler. All 64 timed velocities matched bit for bit across 554,496 FP32 elements per step. The final PNG matched the Tokyo reference.
+
+| Variant | Sum (s) | Saving (s) | Saving | Faster steps / 8 |
+| --- | ---: | ---: | ---: | ---: |
+| `packed` | 22.6655 | — | — | — |
+| `sdpa-b4` | 22.6426 | 0.0229 | 0.10% | 4 |
+| `qkv-fused` | 21.9323 | 0.7332 | 3.23% | 7 |
+| `attn-combo` | 22.2592 | 0.4063 | 1.79% | 7 |
+
+In a separate Metal API Validation run, `attn-combo` applied both paths to all 256 image blocks on Kyoto with 157 prefix tokens. Its PNG matched the Kyoto reference (SHA-256 prefix `6111f2bb63f1d37e`). These checks cover two prompts on the M5 Max.
+
+### Fresh processes
+
+A selects `packed` and B adds only grouped QKV fusion with `qkv-fused`. The SDPA layout stays token-major. The same benchmark executable runs each image with a shared OS file cache, no profiling and no warm-up. Wall time includes startup through PNG output and process exit. All eight PNGs matched the Tokyo control byte for byte, and all sampled peak Metal allocations were 10.354 GiB.
+
+| Order | A wall (s) | B wall (s) | A DiT (s) | B DiT (s) | A setup (s) | B setup (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| AB | 26.28 | 24.51 | 22.5707 | 20.7142 | 0.8653 | 0.8541 |
+| BA | 28.56 | 24.48 | 23.9810 | 20.7404 | 0.9197 | 0.8536 |
+| BA | 28.60 | 28.87 | 24.7154 | 23.9553 | 0.8618 | 1.7159 |
+| AB | 27.66 | 27.24 | 23.4945 | 23.3438 | 0.8513 | 0.8917 |
+| Mean | 27.7750 | 26.2750 | 23.6904 | 22.1884 | 0.8745 | 1.0788 |
+
+B reduced mean wall time by 1.50 s (5.40%) with three wins, and mean DiT time by 1.502 s (6.34%) with four wins. The second pair accounts for 4.08 s of the 6.00 s total wall saving. In the third pair B spent 0.8541 s more in setup, offsetting a 0.7601 s DiT improvement. The spread in process timings and the smaller matched-step saving limit how much of the difference we can attribute to the new kernel.
+
+Keep grouped fusion for further testing in the benchmark. Retain token-major MPSGraph for the next baseline. At B's mean non-DiT time of 4.087 s the ten-second goal leaves 5.913 s for all eight steps, about 23.1 ms per image block including a share of the rest of DiT. The measured average is 86.7 ms. Further changes to SDPA layout alone are unlikely to close that gap.
+
+### Reproduction
+
+Build `make -j4 build/bench_dit_throughput` and run from the directory with the checkpoints and prepared inputs. The analyzer checks experiment settings, coverage and PNG hashes. Use only the fresh processes for end-to-end latency.
+
+```bash
+set -e
+out=$(mktemp -d build/dit-attention.XXXXXX)
+mkdir "$out/pairs"
+bin=./build/bench_dit_throughput
+args=(--mode generate --width 1824 --height 1216 --steps 8 --metal-latency-trial --ref-dir build/tokyo-1824)
+for run in sdpa-sweep-1 sdpa-sweep-2 qkv-sweep-1 qkv-sweep-2 attn-steps-1; do
+    "$bin" "${args[@]}" --dit-experiment "${run%-*}" --out-png "$out/$run.png" \
+        --json-out "$out/$run.json" > "$out/$run.log" 2>&1
+done
+for run in packed-a qkv-fused-a qkv-fused-b packed-b qkv-fused-c packed-c packed-d qkv-fused-d; do
+    /usr/bin/time -p "$bin" "${args[@]}" --dit-experiment "${run%-*}" \
+        --out-png "$out/pairs/$run.png" --json-out "$out/pairs/$run.json" \
+        > "$out/pairs/$run.log" 2>&1
+done
+python3 tools/analyze_sdpa.py "$out"/*.log --pairs "$out/pairs" --trial qkv-fused
 ```

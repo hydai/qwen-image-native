@@ -260,7 +260,7 @@ struct QwenImage21DiT {
             if (B.use_i4_gu) {
                 load_i4_proj(B.i4_gu, p + "img_mlp.gate_up", 24576, 4096, 64);
 #ifdef QWEN_METAL_THROUGHPUT_BENCH
-            } else if (throughput::experiment == "packed") {
+            } else if (throughput::uses_packed()) {
                 const auto gu = p + "img_mlp.gate_up";
                 if (st_i8.has(gu + ".weight")) {
                     const auto w = static_cast<const int8_t*>(st_i8.data_ptr(gu + ".weight"));
@@ -544,6 +544,14 @@ struct QwenImage21DiT {
         }
 
         // 1a. Attn QKV
+#ifdef QWEN_METAL_THROUGHPUT_BENCH
+        const bool probe_qkv = !is_prefix && throughput::qkv_mode(throughput::experiment) &&
+            (throughput::experiment != "qkv-sweep" || throughput::step == 1);
+        if (probe_qkv) {
+            launch_adaln_convrot256_quant_i8(d_act, s1, d_x_q8, d_x_sc, M, EPS, st);
+            throughput::run_qkv(B, d_x_q8, d_x_sc, rcos, rsin, d_q, k_dst, v_dst, M, Sk, i);
+        } else
+#endif
         if (B.use_i4_qkv) {
             const auto& P = B.i4_qkv;
             uint16_t* x_sm = P.d_lora_up ? d_x_smooth : nullptr;
@@ -557,11 +565,17 @@ struct QwenImage21DiT {
         }
 
         // 1b. QK RMSNorm + 3D RoPE + FlashAttention-2 (BF16 or Native RDNA 3.5 INT4!)
-        launch_rms_rope_qk_dit(d_q, k_dst, B.d_norm_q, B.d_norm_k, rcos, rsin, M, HEADS, EPS, kv_stride, kv_off, st);
+#ifdef QWEN_METAL_THROUGHPUT_BENCH
+        if (!probe_qkv)
+#endif
+            launch_rms_rope_qk_dit(d_q, k_dst, B.d_norm_q, B.d_norm_k, rcos, rsin, M, HEADS, EPS, kv_stride, kv_off, st);
 #ifdef QWEN_METAL_ATTENTION_BENCH
         if (!is_prefix && i == 0) ++attention_bench_step;
         const bool attention_quantized = !is_prefix && run_attention_experiment(d_q, k_dst, v_dst, d_attn_o,
             d_x_q8, d_x_sc, M, Sk, HEADS, i, attention_bench_step);
+#elif defined(QWEN_METAL_THROUGHPUT_BENCH)
+        const bool attention_quantized = !is_prefix && throughput::attention_mode(throughput::experiment) &&
+            throughput::run_sdpa(d_q, k_dst, v_dst, d_attn_o, d_x_q8, d_x_sc, M, Sk, i);
 #else
         constexpr bool attention_quantized = false;
 #endif
@@ -608,7 +622,7 @@ struct QwenImage21DiT {
         } else {
             launch_adaln_convrot256_quant_i8(d_act, s2, d_x_q8, d_x_sc, M, EPS, st);
 #ifdef QWEN_METAL_THROUGHPUT_BENCH
-            if (throughput::experiment == "packed")
+            if (throughput::uses_packed())
                 throughput::packed_gate(d_x_q8, d_x_sc, B.d_w_gu, B.d_s_gu, d_swiglu, M, is_prefix);
             else
 #endif
