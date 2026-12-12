@@ -1,11 +1,14 @@
 """Offline checks for Metal pipeline replay and fresh-process comparisons."""
 import unittest
 
+from bench_dit_sustained import CASES, STORES
 from analyze_dit_pipeline import (
     ARMS,
+    STORE_ARMS,
     KERNELS,
     blocks,
     check_pipelines,
+    down_width,
     matched_steps,
     paired_processes,
     summarize,
@@ -41,21 +44,102 @@ def step_records():
     return "\n".join(rows)
 
 
-def sweep_records(shift):
+def sweep_records(shift, arms=ARMS):
     rows = []
     for i in range(32):
         s, chunk = divmod(i, 4)
         block = chunk * 8 + (s + shift) % 8
         for rnd in range(4):
             offset = (i + 3 * (rnd // 2)) % 6
-            order = ARMS[offset:] + ARMS[:offset]
+            order = arms[offset:] + arms[:offset]
             for slot, mode in enumerate(order[::-1] if rnd % 2 else order):
                 gate = dict(base=10, repeat=12, cap=9).get(mode, 11)
+                down = dict(down1=2, down4=1.5).get(mode, 1)
                 rows.append(
                     f"[pipeline-block] step={s+1} block={block} round={rnd} slot={slot} "
-                    f"mode={mode} qkv=2 out=1 gate={gate} down=1 sdpa=3 wall=21"
+                    f"mode={mode} qkv=2 out=1 gate={gate} down={down} sdpa=3 wall=21"
                 )
     return "\n".join(rows)
+
+
+def store_states():
+    rows = []
+    for name in ("base", "gate4", "down4", "both4", "down1"):
+        gate = "guvec4" if name in ("gate4", "both4") else KERNELS[2]
+        down = dict(down4="down_v4", both4="down_v4", down1="tgwide").get(name, KERNELS[3])
+        for i, kernel in enumerate((*KERNELS[:2], gate, down)):
+            rows.append(
+                f"[pipeline-state] mode={name} kernel={kernel} simd=32 max=1024 required=0x0x0 "
+                f"bytes={16384 if i == 1 else 32768}"
+            )
+    return "\n".join(rows) + "\n[stores] prefix_qkv=32 prefix_gate=31 "
+
+
+class StoreTests(unittest.TestCase):
+    def test_store_sweeps(self):
+        for shift, mode in ((0, "sweep"), (4, "sweep-shift")):
+            log = (
+                store_states() + "guvec4=256 down_v4=256 tgwide=128\n"
+                + sweep_records(shift, STORE_ARMS)
+                + f"\n[pipeline] mode={mode} forwards=8 samples=32 projections=4096\n"
+            )
+            check_pipelines(log, mode, stores=True)
+            data = blocks(log, shift, STORE_ARMS)
+            self.assertEqual(down_width(data), {"wins": 32, "saving_pct": 25.0})
+            self.assertEqual(summarize(data, STORE_ARMS)["down"]["trials"]["down1"]["saving_pct"], -100)
+            with self.assertRaises(ValueError):
+                blocks(log, shift)
+            with self.assertRaises(ValueError):
+                check_pipelines(log, mode)
+
+    def test_prefix_coverage_and_kernel_identity(self):
+        log = (
+            store_states() + "guvec4=256 down_v4=256 tgwide=0\n"
+            "[pipeline] mode=both4 forwards=8 samples=0 projections=1024\n"
+        )
+        check_pipelines(log, "both4", stores=True)
+        for old, new in (
+            ("prefix_gate=31", "prefix_gate=32"),
+            ("prefix_qkv=32", "prefix_qkv=31"),
+            ("guvec4=256", "guvec4=255"),
+            ("down_v4=256", "down_v4=0"),
+            ("tgwide=0", "tgwide=256"),
+            ("kernel=guvec4", "kernel=gate_paired_grouped"),
+            ("kernel=down_v4", "kernel=tgwide"),
+            ("kernel=project_int8 ", "kernel=out_v4 "),
+            ("[stores]", "[stores] [stores]"),
+        ):
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                check_pipelines(log.replace(old, new, 1), "both4", stores=True)
+
+    def test_store_launches_compare_only_to_their_own_control(self):
+        for tag, mode in STORES.items():
+            self.assertEqual(CASES[tag], ("bench_dit_stores", "--dit-fused", "--pipeline-experiment", mode))
+        original = dict(case="O", block=1, wall=20, setup=1, png=19.9, dit=dict(seconds=16, mcycles=900))
+        down = dict(case="W", block=1, wall=19, setup=1, png=18.8, dit=dict(seconds=15, mcycles=850))
+        result = paired_processes([original, down, down, original], "O", STORES)
+        self.assertEqual(result["wins"]["png"], 2)
+        self.assertAlmostEqual(result["mean_delta"]["png"], -1.1)
+        for tag in ("D", "F", "Q"):
+            self.assertIsNone(paired_processes([{**original, "case": tag}, down], "O", STORES))
+
+    def test_matched_coverage_includes_candidate_warmup(self):
+        for mode, counts in (
+            ("gate4", (544, 0, 0)),
+            ("down4", (0, 544, 0)),
+            ("both4", (544, 544, 0)),
+            ("down1", (0, 0, 544)),
+        ):
+            log = (
+                store_states() + "guvec4=%d down_v4=%d tgwide=%d\n" % counts
+                + step_records().replace("mode=cap", "mode=" + mode)
+                + f"\n[pipeline] mode=steps-{mode} forwards=34 samples=0 projections=4352\n"
+            )
+            check_pipelines(log, "steps-" + mode, stores=True)
+            result = matched_steps(log, mode, [540] + [360] * 7)
+            self.assertAlmostEqual(result["trial"], 0.64)
+            with self.assertRaises(ValueError):
+                check_pipelines(log.replace("544", "512", 1), "steps-" + mode, stores=True)
 
 
 class PipelineTests(unittest.TestCase):

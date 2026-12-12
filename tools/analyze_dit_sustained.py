@@ -7,7 +7,7 @@ from pathlib import Path
 from statistics import mean, median
 
 from analyze_dit_pipeline import check_pipelines, paired_processes
-from bench_dit_sustained import CASES, FIELDS, FILES, LAYOUTS, PIPELINES, PREFIXES, TE_CASES, TOKYO, digest, write
+from bench_dit_sustained import CASES, FIELDS, FILES, LAYOUTS, PIPELINES, PREFIXES, STORES, TE_CASES, TOKYO, digest, write
 
 
 def require(condition, what):
@@ -126,7 +126,8 @@ def check_layout(log, case):
 
 
 def check_generation(meta, log, case, events):
-    fused = case in ("F", "M") or case in TE_CASES or case in PIPELINES
+    pipeline = STORES.get(case) or PIPELINES.get(case)
+    fused = case in ("F", "M") or case in TE_CASES or pipeline is not None
     expected = dict(
         width=1824,
         height=1216,
@@ -146,11 +147,11 @@ def check_generation(meta, log, case, events):
     require(all(meta[k] == v for k, v in expected.items()), "Unexpected generation settings")
     mode = CASES[case][-1] if CASES[case][0] == "bench_dit_throughput" else None
     require(meta.get("dit_experiment") == mode, "Unexpected experiment")
-    require(meta.get("pipeline_experiment") == PIPELINES.get(case), "Unexpected pipeline experiment")
-    if case in PIPELINES:
-        check_pipelines(log, PIPELINES[case])
+    require(meta.get("pipeline_experiment") == pipeline, "Unexpected pipeline experiment")
+    if pipeline:
+        check_pipelines(log, pipeline, case in STORES)
     else:
-        require("[pipeline" not in log, "Unexpected pipeline instrumentation")
+        require("[pipeline" not in log and "[stores]" not in log, "Unexpected pipeline instrumentation")
     lib = "metallib" if case == "M" else "source"
     markers = (
         "Apple M5 Max",
@@ -412,6 +413,8 @@ def analyze(folder):
         report["paired_pipeline"] = pairs
     if pairs := paired_processes(results, "Q", LAYOUTS):
         report["paired_layout"] = pairs
+    if pairs := paired_processes(results, "O", STORES):
+        report["paired_stores"] = pairs
     return report
 
 
@@ -452,8 +455,10 @@ if __name__ == "__main__":
         print(f"{paired['candidate']} minus L, median paired difference in seconds")
         for key, value in paired["median_delta"].items():
             print(f"{key:8} {value:+.4f} s, {paired['wins'][key]}/{len(paired['pairs'])} wins")
-    if paired := report.get("paired_pipeline") or report.get("paired_layout"):
-        control = "D" if "paired_pipeline" in report else "Q"
+    for key, control in (("paired_pipeline", "D"), ("paired_layout", "Q"), ("paired_stores", "O")):
+        if key not in report:
+            continue
+        paired = report[key]
         print(f"{paired['candidate']} minus {control}, paired differences in seconds or millions of active GPU cycles")
         for key, value in paired["median_delta"].items():
             print(

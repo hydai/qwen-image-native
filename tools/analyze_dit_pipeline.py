@@ -6,10 +6,11 @@ from pathlib import Path
 import re
 from statistics import mean, median
 
-from bench_dit_sustained import PIPELINES, TOKYO, digest, write
+from bench_dit_sustained import PIPELINES, STORES, TOKYO, digest, write
 
 MODES = tuple(PIPELINES.values())
 ARMS = (*MODES, "repeat")
+STORE_ARMS = (*STORES.values(), "repeat")
 KERNELS = ("qkv_local_grouped", "project_int8", "gate_paired_grouped", "project_int8_wide_down")
 PROJECTIONS = ("qkv", "out", "gate", "down")
 METRICS = (*PROJECTIONS, "projections", "sdpa", "wall")
@@ -20,16 +21,40 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def check_pipelines(log, mode):
+def check_stores(log, target, sweep, steps):
+    # A sweep visits each candidate four times on 32 blocks. A paired
+    # trajectory runs 16 candidate passes plus one candidate warm-up.
+    def count(*modes):
+        if sweep:
+            return len(modes) * 4 * 32
+        return int(target in modes) * (17 if steps else 8) * 32
+
+    gate = count("gate4", "both4")
+    down = count("down4", "both4")
+    scalar = count("down1")
+    marker = f"[stores] prefix_qkv=32 prefix_gate=31 guvec4={gate} down_v4={down} tgwide={scalar}"
+    require(log.splitlines().count(marker) == log.count("[stores]") == 1, "Invalid MLP stores or fused prefix")
+
+
+def check_pipelines(log, mode, stores=False):
     sweep = mode in ("sweep", "sweep-shift")
     steps = mode.startswith("steps-")
     target = mode.removeprefix("steps-")
-    require(sweep or target in MODES[int(steps) :], "Unknown pipeline mode")
-    expected = MODES if sweep else ("base", target) if target != "base" else ("base",)
+    modes = STORE_ARMS[:-1] if stores else MODES
+    require(sweep or target in modes[int(steps) :], "Unknown pipeline mode")
+    if stores:
+        check_stores(log, target, sweep, steps)
+    else:
+        require("[stores]" not in log, "Unexpected MLP store instrumentation")
+    expected = modes if sweep or stores else ("base", target) if target != "base" else ("base",)
     lines = re.findall(r"^\[pipeline-state\] (.+)$", log, re.M)
-    require(len(lines) == len(expected) * 4, "Incomplete pipeline states")
+    require(len(lines) == log.count("[pipeline-state]") == len(expected) * 4, "Incomplete pipeline states")
     for i, line in enumerate(lines):
         name, kernel = expected[i // 4], KERNELS[i % 4]
+        if name in ("gate4", "both4") and i % 4 == 2:
+            kernel = "guvec4"
+        if name in ("down4", "both4", "down1") and i % 4 == 3:
+            kernel = "tgwide" if name == "down1" else "down_v4"
         maximum = 128 if name in ("cap", "all") else 1024
         shape = "128x1x1" if name in ("fixed", "all") else "0x0x0"
         memory = 16384 if i % 4 == 1 else 32768
@@ -38,29 +63,30 @@ def check_pipelines(log, mode):
             f"Unexpected M5 Max pipeline state for {name} {kernel}",
         )
     fwd, samples = 34 if steps else 8, 32 if sweep else 0
-    n = 128 * fwd + 4 * samples * 4 * len(ARMS)
+    n = 128 * fwd + 4 * samples * 4 * (len(modes) + 1)
     marker = f"[pipeline] mode={mode} forwards={fwd} samples={samples} projections={n}"
     require(log.splitlines().count(marker) == 1 and log.count("[pipeline]") == 1, "Invalid projection coverage")
     require(
-        log.count("[pipeline-block]") == samples * 4 * len(ARMS)
+        log.count("[pipeline-block]") == samples * 4 * (len(modes) + 1)
         and log.count("[pipeline-step]") == (34 if steps else 0),
         "Unexpected diagnostic records",
     )
 
 
-def blocks(log, shift):
+def blocks(log, shift, arms=ARMS):
     lines = re.findall(r"^\[pipeline-block\] (.+)$", log, re.M)
-    require(len(lines) == 32 * 4 * len(ARMS), "Missing block records")
+    n = len(arms)
+    require(len(lines) == 32 * 4 * n, "Missing block records")
     output = []
     for sample in range(32):
         step = sample // 4
         block = (step + shift) % 8 + 8 * (sample % 4)
-        measurements = {k: [] for k in ARMS}
+        measurements = {k: [] for k in arms}
         for r in range(4):
-            for slot in range(len(ARMS)):
-                idx = (sample + (r // 2) * 3 + (5 - slot if r % 2 else slot)) % 6
-                arm = ARMS[idx]
-                line = lines[(sample * 4 + r) * len(ARMS) + slot]
+            for slot in range(n):
+                idx = (sample + (r // 2) * (n // 2) + (n - 1 - slot if r % 2 else slot)) % n
+                arm = arms[idx]
+                line = lines[(sample * 4 + r) * n + slot]
                 header = f"step={step+1} block={block} round={r} slot={slot} mode={arm} "
                 require(line.startswith(header), "Wrong step, block or rotation")
                 fields = line[len(header) :].split()
@@ -82,10 +108,10 @@ def blocks(log, shift):
     return output
 
 
-def summarize(rows):
+def summarize(rows, arms=ARMS):
     summary = {}
     for metric in METRICS:
-        data = {arm: [r["ms"][arm][metric] for r in rows] for arm in ARMS}
+        data = {arm: [r["ms"][arm][metric] for r in rows] for arm in arms}
         controls = list(zip(data["base"], data["repeat"]))
         ref = [mean(pair) for pair in controls]
         summary[metric] = dict(
@@ -96,10 +122,19 @@ def summarize(rows):
                     saving_pct=median(100 * (r - v) / r for v, r in zip(data[arm], ref)),
                     wins=sum(v < min(pair) for v, pair in zip(data[arm], controls)),
                 )
-                for arm in MODES[1:]
+                for arm in arms[1:-1]
             },
         )
     return summary
+
+
+def down_width(rows):
+    """Compare the two specialized down kernels without changing gate/up or tile shape."""
+    pairs = [(r["ms"]["down1"]["down"], r["ms"]["down4"]["down"]) for r in rows]
+    return dict(
+        saving_pct=median(100 * (one - four) / one for one, four in pairs),
+        wins=sum(four < one for one, four in pairs),
+    )
 
 
 def matched_steps(log, target, elapsed):
@@ -166,7 +201,7 @@ def paired_processes(runs, control="D", modes=PIPELINES):
     )
 
 
-def analyze(path):
+def analyze(path, stores=False):
     meta = json.loads(path.with_suffix(".json").read_text())
     mode = meta["pipeline_experiment"]
     log = path.read_text()
@@ -199,20 +234,33 @@ def analyze(path):
         ),
         "Unexpected fixture or instrumentation",
     )
-    check_pipelines(log, mode)
+    if stores:
+        require(
+            meta["backend"] == "metal" and not meta["dit_mlp_row_quant"]
+            and meta["fa_variant"] == meta["fa_i4_mode"] == meta["i4_mask"] == 0
+            and abs(sum(meta["dit_step_ms"]) / 1000 - meta["dit_total_s"]) < 0.01
+            and "sigmas=9 (steps=8) noise=554496" in log,
+            "Expected eight W8A8 image steps with the default quantizer",
+        )
+    check_pipelines(log, mode, stores)
     if mode.startswith("steps-"):
         return dict(mode=mode, **matched_steps(log, mode[6:], meta["dit_step_ms"]))
     require(mode.startswith("sweep"), "Use analyze_dit_sustained.py for fresh processes")
-    results = blocks(log, 4 if mode == "sweep-shift" else 0)
-    return dict(mode=mode, blocks=results, summary=summarize(results))
+    arms = STORE_ARMS if stores else ARMS
+    results = blocks(log, 4 if mode == "sweep-shift" else 0, arms)
+    report = dict(mode=mode, blocks=results, summary=summarize(results, arms))
+    if stores:
+        report["down4_vs_down1"] = down_width(results)
+    return report
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
+    parser.add_argument("--stores", action="store_true", help="Check bench_dit_stores kernels and prefix coverage")
     parser.add_argument("--json-out", type=Path)
     args = parser.parse_args()
-    result = analyze(args.log)
+    result = analyze(args.log, args.stores)
     if "steps" in result:
         print(
             f"Matched eight steps, base {result['base']:.4f} s, {result['mode']} {result['trial']:.4f} s, "
@@ -223,5 +271,7 @@ if __name__ == "__main__":
         for key, r in result["summary"].items():
             trials = " ".join(f"{arm} {v['saving_pct']:+.2f}/{v['wins']}" for arm, v in r["trials"].items())
             print(f"{key:12} {r['reference_ms']:7.3f} {r['control_gap_pct']:6.2f}     {trials}")
+        if width := result.get("down4_vs_down1"):
+            print(f"down4 vs down1: median saving {width['saving_pct']:+.2f}%, {width['wins']}/32 wins")
     if args.json_out:
         write(args.json_out, result)

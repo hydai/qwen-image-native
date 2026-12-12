@@ -11,13 +11,31 @@ static Pipeline states[Count][4];
 static bool active;
 static int calls;
 
+#ifdef QWEN_METAL_STORE_BENCH
+static int prefix_qkv, prefix_gate, vector_gate, vector_down, scalar_down;
+static const char* store_name(Mode m, int i) {
+    if (i == 2) return gate_kernel(m);
+    if (i == 3 && down_kernel(m)) return down_kernel(m);
+    return functions[i];
+}
+#endif
+
 void prepare() {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
     if (@available(macOS 26.0, *)) {
         auto& c = ctx();
         for (int m = 0; m < Count; ++m) {
+#ifndef QWEN_METAL_STORE_BENCH
             if (!sweep && m != Base && m != selected) continue;
+#endif
             for (int i = 0; i < 4; ++i) {
+#ifdef QWEN_METAL_STORE_BENCH
+                // Prepare the same set in every process, including the control.
+                NSString* name = @(store_name(Mode(m),i));
+                if (!supports_threadgroup(name,128)) fail(@"Missing store pipeline");
+                Pipeline p = c.pipelines[name];
+                const bool fixed = false;
+#else
                 NSString* name = @(functions[i]);
                 Pipeline p = c.pipelines[name];
                 if (!p) fail(@"Expected the original projection pipeline");
@@ -32,14 +50,15 @@ void prepare() {
                                                              reflection:nil error:&error];
                     if (!p) fail(error.localizedDescription);
                 }
-                const auto req = p.requiredThreadsPerThreadgroup;
                 const bool fixed = m == Fixed || m == All;
+#endif
+                const auto req = p.requiredThreadsPerThreadgroup;
                 if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 128 ||
                     (fixed && (req.width != 128 || req.height != 1 || req.depth != 1)))
                     fail(@"Incompatible projection threadgroup");
                 states[m][i] = p;
                 printf("[pipeline-state] mode=%s kernel=%s simd=%zu max=%zu required=%zux%zux%zu bytes=%zu\n",
-                       names[m],functions[i],size_t(p.threadExecutionWidth),size_t(p.maxTotalThreadsPerThreadgroup),
+                       names[m],name.UTF8String,size_t(p.threadExecutionWidth),size_t(p.maxTotalThreadsPerThreadgroup),
                        size_t(req.width),size_t(req.height),size_t(req.depth),size_t(p.staticThreadgroupMemoryLength));
             }
         }
@@ -57,6 +76,26 @@ void begin_image() {
 }
 
 static Pipeline choose(const char* name, Pipeline original) {
+#ifdef QWEN_METAL_STORE_BENCH
+    const bool gate = !strcmp(name,"guvec4"), down = !strcmp(name,"down_v4"), scalar = !strcmp(name,"tgwide");
+    if (!active) {
+        if (gate || down || scalar) fail(@"Store experiment outside image blocks");
+        prefix_qkv += !strcmp(name,functions[0]);
+        prefix_gate += !strcmp(name,functions[2]);
+        return original;
+    }
+    // Observe the actual encoder, including projection order and pipeline identity.
+    if (gate || down || scalar || !strcmp(name,functions[0]) || !strcmp(name,functions[1]) ||
+        !strcmp(name,functions[2]) || !strcmp(name,functions[3])) {
+        int i = calls++ % 4;
+        if (strcmp(name,store_name(current,i)) || original != states[current][i])
+            fail(@"Unexpected MLP store dispatch");
+        vector_gate += gate;
+        vector_down += down;
+        scalar_down += scalar;
+    }
+    return original;
+#else
     if (!active) return original;
     for (int i = 0; i < 4; ++i) {
         if (strcmp(name,functions[i])) continue;
@@ -66,6 +105,7 @@ static Pipeline choose(const char* name, Pipeline original) {
         return states[current][i];
     }
     return original;
+#endif
 }
 
 void end_image() {
@@ -73,6 +113,12 @@ void end_image() {
         fail(@"Incomplete projection coverage");
     active = false;
     ++forwards;
+#ifdef QWEN_METAL_STORE_BENCH
+    if (prefix_qkv != 32 || prefix_gate != 31) fail(@"Unexpected fused prefix coverage");
+    if (step == 7 && forwards == (paired ? 34 : 8))
+        printf("[stores] prefix_qkv=%d prefix_gate=%d guvec4=%d down_v4=%d tgwide=%d\n",
+               prefix_qkv,prefix_gate,vector_gate,vector_down,scalar_down);
+#endif
 }
 
 void measure(int block, int round, int slot, int index, double wall_ms) {
@@ -85,10 +131,15 @@ void measure(int block, int round, int slot, int index, double wall_ms) {
         if (v.size() != 1 || !(v[0] > 0)) fail(@"Missing projection time");
         return v[0];
     };
+#ifdef QWEN_METAL_STORE_BENCH
+    const char* gate = gate_kernel(current);
+#else
+    const char* gate = functions[2];
+#endif
     printf("[pipeline-block] step=%d block=%d round=%d slot=%d mode=%s "
            "qkv=%.6f out=%.6f gate=%.6f down=%.6f sdpa=%.6f wall=%.6f\n",
            step+1,block,round,slot,index == Count ? "repeat" : names[index],
-           ms("qkv_local_grouped"),ms("attention_out"),ms("gate_paired_grouped"),
+           ms("qkv_local_grouped"),ms("attention_out"),ms(gate),
            ms("mlp_down"),ms("attention_sdpa"),wall_ms);
 }
 } // namespace dit_pipeline

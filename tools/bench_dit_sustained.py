@@ -26,7 +26,9 @@ FILES = {
 TE_CASES = {"L": "normal", "R": "ahead", "S": "ordered", "T": "ordered-ahead", "A": "adaptive"}
 PIPELINES = {"D": "base", "I": "simd", "C": "cap", "X": "fixed", "P": "all"}
 LAYOUTS = {"Q": "qkv-fused", "H": "attn-combo", "V": "i8-tuned", "J": "joint-layout"}
+STORES = {"O": "base", "G": "gate4", "W": "down4", "Y": "both4", "K": "down1"}
 CASES = {
+    **{k: ("bench_dit_stores", "--dit-fused", "--pipeline-experiment", v) for k, v in STORES.items()},
     **{k: ("bench_dit_pipeline", "--dit-fused", "--pipeline-experiment", v) for k, v in PIPELINES.items()},
     **{k: ("bench_te_load", "--dit-fused", "--te-experiment", v) for k, v in TE_CASES.items()},
     **{k: ("bench_dit_throughput", "--dit-experiment", v) for k, v in LAYOUTS.items()},
@@ -228,7 +230,8 @@ def main():
         "N instrumented default QoS, U instrumented user-initiated QoS, "
         "B latency trial, F fused, M precompiled fused, "
         "L normal TE, R read ahead, S file order, T file order with read-ahead, A adaptive, "
-        "D default pipelines, I SIMD multiple, C cap 128, X fixed 128, P all three",
+        "D default pipelines, I SIMD multiple, C cap 128, X fixed 128, P all three, "
+        "O original MLP stores, G gate4, W down4, Y both4, K down1",
     )
     parser.add_argument("--fresh-te", action="store_true", help="Use a fresh APFS TE clone per launch")
     parser.add_argument("--blocks", type=int, default=1)

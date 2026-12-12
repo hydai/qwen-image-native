@@ -1,5 +1,8 @@
 #include "kernels.h"
 #include "parameters.h"
+#ifdef QWEN_METAL_STORE_BENCH
+#include "bench_dit_pipeline.h"
+#endif
 #ifdef QWEN_METAL_THROUGHPUT_BENCH
 #include "bench_dit_reuse.h"
 #endif
@@ -106,6 +109,14 @@ static void project(const void* x, const float* xs, const void* w, const float* 
 #endif
         // Prefix length is at most 512. Only change the long image-token MLP down projection.
         bool wide = op == GatedResidual && k == 12288 && n == 4096 && m > 512 && metal_uses_wide_down();
+#ifdef QWEN_METAL_STORE_BENCH
+        if (wide && m == 8664) {
+            if (auto kernel = dit_pipeline::down_kernel(dit_pipeline::current)) {
+                groups(kernel, n / 128, (m + 63) / 64, 128, x, xs, w, ws, out, second, m, k);
+                return;
+            }
+        }
+#endif
         int width = wide ? 128 : 64;
         groups(wide ? "project_int8_wide_down" : "project_int8", (n + width - 1) / width,
                (m + 63) / 64, 128, x, xs, w, ws, out, second, third, p);
@@ -132,7 +143,11 @@ void launch_gemm_i8_split_qkv(const int8_t* x, const float* xs, const int8_t* w,
 }
 void metal_paired_gate(const int8_t* x, const float* xs, const int8_t* weights, const float* ws,
                        uint16_t* dst, int rows) {
-    groups("gate_paired_grouped", 12288 / 64, (rows + 63) / 64, 128, x, xs, weights, ws, dst, rows);
+    const char* kernel = "gate_paired_grouped";
+#ifdef QWEN_METAL_STORE_BENCH
+    if (rows == 8664) kernel = dit_pipeline::gate_kernel(dit_pipeline::current);
+#endif
+    groups(kernel, 12288 / 64, (rows + 63) / 64, 128, x, xs, weights, ws, dst, rows);
 }
 void metal_fused_qkv(const int8_t* x, const float* xs, const int8_t* weights, const float* ws,
                      uint16_t* q, uint16_t* key, uint16_t* value, const float* qnorm, const float* knorm,

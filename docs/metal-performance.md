@@ -38,6 +38,7 @@ All experiments below have M5 Max measurements. A matched M4 run is still open. 
 | [28 · Text encoder read-ahead](#experiment-28--text-encoder-read-ahead) | File order and one-layer read-ahead with measured page residency | With zero resident samples, adaptive read-ahead saved a median 2.55 s of TE load across four pairs and won 4/4 wall comparisons. Keep it in the benchmark. |
 | [29 · DiT pipeline threadgroup sizes](#experiment-29--dit-pipeline-threadgroup-sizes) | Four descriptor settings with unchanged 128-thread dispatches | Capping at 128 saved 0.37% on the projection total in one sweep and cost 0.04% in the next. Two of four wall wins. Keep the default pipelines. |
 | [30 · Head-major attention and INT8 projection stores](#experiment-30--head-major-attention-and-int8-projection-stores) | Four layouts on the same latent, then two series of fresh launches | Matched DiT time fell 3.97%. The combination won 6/8 PNG pairs. Keep both changes in the benchmark. |
+| [31 · Fused MLP projection stores](#experiment-31--fused-mlp-projection-stores) | Gate/up, down, both and a scalar specialized down control | Down saved 5.62–6.51% in isolation. Four-channel down won 6/8 fresh PNG pairs. Keep it experimental. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -2491,4 +2492,122 @@ MTL_DEBUG_LAYER=1 ./build/bench_dit_throughput --mode generate \
     --ref-dir build/kyoto-fox-wagasa-semi-realistic --width 1824 --height 1216 --steps 8 \
     --metal-latency-trial --dit-experiment joint-layout --out-png "$out/kyoto.png"
 cmp "$out/kyoto.png" build/kyoto-fox-wagasa-semi-realistic.png
+```
+
+## Experiment 31 · Fused MLP projection stores
+
+[Experiment 30](#experiment-30--head-major-attention-and-int8-projection-stores) found a larger change in the MLP than in attention. Which MLP projection accounts for it? The separate `bench_dit_stores` executable uses the generation path's `--metal-latency-trial --dit-fused` prefix. It checks that prefix preparation executes 32 QKV and 31 gate/up dispatches. The last prefix layer stops at K/V. The image path retains all 8,664 rows, original QKV, SDPA and attention output, BF16 activation boundaries, W8A8, the default quantizer and wide down. All arms prepare the same pipelines from the same source. No new Metal shader is needed.
+
+| Launch | `--pipeline-experiment` | Gate/up | Down |
+| --- | --- | --- | --- |
+| O | `base` | Grouped paired | Generic wide |
+| G | `gate4` | `guvec4` | Generic wide |
+| W | `down4` | Grouped paired | `down_v4` |
+| Y | `both4` | `guvec4` | `down_v4` |
+| K | `down1` | Grouped paired | `tgwide` |
+
+All three down kernels use 64 × 128 tiles, four SIMD groups and panels of eight token tiles. The two specialized kernels differ only in the number of adjacent output channels written per thread. Comparing `down4` to `down1` isolates that change. The comparison to the generic wide kernel also includes specialization of the gated residual operation and its scaling expression.
+
+### Matched block replays
+
+The M5 Max ran the Tokyo seed-42 fixture at 1824×1216 for eight steps on macOS 26.7.3. The two sweeps use the [experiment 29 schedule](#experiment-29--dit-pipeline-threadgroup-sizes), visiting each layer at two different steps. Each of the 64 samples has four rotated and reversed runs per setting, including a second copy of the base configuration. Each replay restores the input residual and fills the other output buffers with a sentinel. All 1,536 replays matched BF16 Q, K, V including the prefix, attention output, SwiGLU and the outgoing residual byte for byte.
+
+The profiler synchronizes each operator to measure its GPU time. Block wall time also includes dispatch and waits. Per sample, compare the median of four passes against the mean of the two control medians. For the control gap, divide the absolute difference of the two medians by their mean for each sample, then report the median ratio. Each entry shows the first sweep followed by the shifted sweep. Positive savings favor the candidate. Wins require beating both controls.
+
+| Metric | Arm | Control (ms) | Gap (%) | Saved (%) | Wins out of 32 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Gate/up | gate4 | 18.74 / 23.32 | 2.03 / 1.78 | +1.01 / +2.00 | 15 / 21 |
+| Gate/up | both4 | 18.74 / 23.32 | 2.03 / 1.78 | +0.66 / +2.40 | 13 / 21 |
+| Down | down1 | 10.13 / 12.75 | 1.75 / 1.65 | +2.06 / +2.80 | 21 / 24 |
+| Down | down4 | 10.13 / 12.75 | 1.75 / 1.65 | +5.62 / +6.51 | 27 / 29 |
+| Down | both4 | 10.13 / 12.75 | 1.75 / 1.65 | +5.72 / +6.68 | 26 / 27 |
+| Four projections | down4 | 42.77 / 54.06 | 2.07 / 2.81 | +0.80 / +1.23 | 16 / 18 |
+| Four projections | both4 | 42.77 / 54.06 | 2.07 / 2.81 | +1.98 / +2.57 | 19 / 17 |
+| Block wall | gate4 | 75.80 / 96.48 | 2.46 / 2.66 | -0.06 / +0.35 | 9 / 11 |
+| Block wall | down1 | 75.80 / 96.48 | 2.46 / 2.66 | +0.84 / +1.78 | 12 / 16 |
+| Block wall | down4 | 75.80 / 96.48 | 2.46 / 2.66 | +1.12 / +1.75 | 14 / 12 |
+| Block wall | both4 | 75.80 / 96.48 | 2.46 / 2.66 | +1.22 / +1.62 | 16 / 15 |
+
+Isolating the store width, down4 saved a median 3.49% over down1 on the first sweep and 3.93% on the shifted sweep. It won 25 and 27 of 32 direct comparisons. The gate4 saving was below the control gap on the first sweep and just above it on the second. No setting saved more than the duplicate control gap in the median block wall time on either sweep.
+
+### Matched DiT steps
+
+Each candidate has its own paired trajectory. The benchmark runs the control and candidate in ABBA order on odd steps and BAAB on even steps. Two extra passes warm both arms and populate the text cache. All 192 measured passes and 12 warm-ups matched every one of the 554,496 FP32 velocity values for their step. Only the control advances Euler. Each time below totals the two-pass means over eight steps. It covers image forward dispatch through GPU completion, excluding warm-up, prefix fill, validation, Euler, VAE and writing the PNG.
+
+| Candidate | Base (s) | Trial (s) | Saved (%) | Wins / 8 | Base MHz | Trial MHz | Cycle saving (%) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| gate4 | 24.7948 | 24.8514 | -0.23 | 6 | 965.3 | 961.5 | +0.70 |
+| down4 | 24.0505 | 23.8583 | +0.80 | 4 | 998.9 | 990.7 | +1.49 |
+| both4 | 30.5536 | 30.6964 | -0.47 | 4 | 825.6 | 815.8 | +1.07 |
+| down1 | 26.5400 | 25.6333 | +3.42 | 8 | 904.6 | 925.0 | +1.20 |
+| down4 repeat | 25.1597 | 25.0073 | +0.61 | 5 | 957.9 | 963.3 | +0.04 |
+| down1 repeat | 26.9953 | 26.6754 | +1.18 | 5 | 892.5 | 900.3 | +0.33 |
+
+The two down4 trajectories saved +0.80% and +0.61%. They averaged 24.6051 s for the control and 24.4328 s for the candidate (+0.70% saved, 9/16 wins). The scalar down1 repeat was added after the first down1 run won all eight steps. It saved +1.18% on the repeat. The two scalar trajectories together saved +2.29% (13/16 wins). These are separate comparisons with their own controls. Both down1 runs had a frequency advantage, about 20 MHz and 8 MHz respectively. The direct width comparison in the block replays avoids comparing absolute times across processes.
+
+GPU frequency is weighted by active time. Estimated active cycles integrate frequency times active fraction over each interval, clipping both endpoints against the native monotonic timestamps. They include other GPU clients. Across the six paired trajectories and fresh launches, `macmon 0.12.2` returned 2,521 system-wide readings at a requested 500 ms interval. The longest gap was 694.1 ms. Both down4 and down1 saved 0.76% in pooled estimated cycles to two decimal places. Moving the down4 measurement windows by ±250 ms gave savings of -0.44% to +1.69% across the two runs, including the original windows.
+
+### Fresh launches
+
+After the first sweep we chose W for full generation because its down saving exceeded the duplicate-control gap while the isolated gate change did not. We ran OWWOWOOW followed by WOOWOWWO as one series of 16 independent processes with a shared OS file cache. We repeated the down4 and down1 trajectories after this series. All 16 independent launches used the same executable and Tokyo inputs, no warm-up, no profiling, no Metal validation, native VAE mid attention and all five MPS upsampling stages. PNG time runs from process launch through the save marker. Wall time includes exit. Adjacent launches form pairs.
+
+| Run | Setup (s) | DiT (s) | GPU MHz | Billion cycles | VAE (s) | PNG (s) | Exit (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 01-O | 8.369 | 18.6800 | 1440.6 | 26.760 | 2.418 | 30.578 | 30.62 |
+| 02-W | 1.215 | 22.2030 | 1208.0 | 26.712 | 2.389 | 26.236 | 26.28 |
+| 03-W | 1.150 | 19.6406 | 1234.0 | 23.960 | 2.006 | 23.653 | 23.69 |
+| 04-O | 1.047 | 21.2635 | 1214.0 | 25.671 | 2.821 | 25.527 | 25.55 |
+| 05-W | 0.918 | 26.2302 | 1008.0 | 26.379 | 3.270 | 30.742 | 30.78 |
+| 06-O | 1.006 | 27.9057 | 868.8 | 23.754 | 3.109 | 32.485 | 32.52 |
+| 07-O | 1.317 | 27.0628 | 891.3 | 23.871 | 2.691 | 31.528 | 31.55 |
+| 08-W | 0.885 | 24.6504 | 955.1 | 23.332 | 2.927 | 28.807 | 28.84 |
+| 09-W | 1.004 | 26.6423 | 884.2 | 23.316 | 2.911 | 31.015 | 31.05 |
+| 10-O | 1.276 | 26.6448 | 933.8 | 24.799 | 3.118 | 31.519 | 31.56 |
+| 11-O | 1.510 | 28.6710 | 905.4 | 25.958 | 3.117 | 33.721 | 33.76 |
+| 12-W | 1.503 | 29.3769 | 857.1 | 25.127 | 3.082 | 34.419 | 34.48 |
+| 13-O | 1.851 | 30.8758 | 834.2 | 25.684 | 3.496 | 36.709 | 36.77 |
+| 14-W | 1.628 | 29.9096 | 863.7 | 25.778 | 3.002 | 35.019 | 35.10 |
+| 15-W | 1.300 | 25.7683 | 924.6 | 23.653 | 2.647 | 30.164 | 30.19 |
+| 16-O | 0.865 | 23.1543 | 1031.4 | 23.762 | 2.581 | 26.898 | 26.92 |
+
+W reached the save marker first in 6 of 8 pairs. O and W averaged 31.121 and 30.007 s to PNG, respectively. The mean paired saving was +1.114 s and the median was +1.717 s. W finished 2.670 s earlier on average in the first half and 0.442 s later in the second. Leaving out one pair at a time gave mean savings from +0.653 to +1.739 s.
+
+There was a 30-minute gap between the shifted sweep and this series. Setup took 8.369 s on the first O and 1.215 s on the following W. In that pair W saved 4.342 s to PNG despite a 3.523 s longer DiT. The other seven pairs averaged +0.653 s saved to PNG. Across all launches DiT averaged 25.5322 s for O and 25.5527 s for W, with 25.032 and 24.782 billion estimated active cycles (+1.00% saved).
+
+W saved time on the down operation in both sweeps, but the two halves of the fresh series disagreed. Setup alone averaged 0.955 s less on W. The full DiT averaged 0.020 s longer on W, while VAE averaged 0.140 s less with no VAE change. Do not attribute the 1.114 s mean PNG saving to the store change. Keep the store variants in the benchmark. The release binaries and shaders were byte-identical to the merged baseline. All 24 Tokyo PNGs and both Kyoto PNGs (down4 and both4 with 157 prefix tokens under Metal API Validation) matched their respective references.
+
+In the two sweeps the down operation accounted for a median 13.28% and 13.34% of profiled control block time. All four projections together accounted for 56.01% and 55.35%, and SDPA for 39.33% and 37.30%. These are within-sample ratios under operator synchronization. The shifts in clock speed and added waits limit extrapolation to full generation.
+
+The fastest launch (03-W) took 23.653 s through PNG and 23.69 s through exit. DiT took 19.6406 s. Holding the other 4.012 s fixed leaves 5.988 s for DiT to meet the 10 s goal, a further 69.5% reduction. The same image matrix work would have to run at 3.28 times its observed rate. Counting a multiply and add as two operations, the 256 blocks require 967.5 trillion INT8 projection operations and 317.1 trillion BF16 attention matrix operations. These logical counts exclude softmax, quantization and other operations.
+
+### Reproduction
+
+On M5 Max with the macOS 26 SDK, Bash, Python 3.11 or newer, macmon and the prepared Tokyo and Kyoto inputs, run the following from the repository root. Probe JSON totals include all replays. Compare only the matched intervals reported by the analyzer. The local replay measurements additionally recorded macmon over those intervals.
+
+```bash
+set -e
+make -j4 build/bench_dit_stores
+python3 -B -m unittest discover -s tools -p 'test_*.py'
+out=$(mktemp -d build/dit-stores.XXXXXX)
+store_probe() {
+    local stem=$1 option=$2
+    env -u MTL_DEBUG_LAYER ./build/bench_dit_stores --mode generate --ref-dir build/tokyo-1824 \
+        --width 1824 --height 1216 --steps 8 --metal-latency-trial --dit-fused \
+        --pipeline-experiment "$option" --json-out "$out/$stem.json" --out-png "$out/$stem.png" \
+        > "$out/$stem.log" 2>&1
+    python3 -B tools/analyze_dit_pipeline.py --stores "$out/$stem.log" --json-out "$out/$stem-summary.json"
+}
+store_probe first sweep
+for arm in gate4 down4 both4 down1; do store_probe "$arm" "steps-$arm"; done
+store_probe shifted sweep-shift
+python3 -B tools/bench_dit_sustained.py "$out/fresh" --order OWWOWOOWWOOWOWWO --interval 500
+store_probe after steps-down4
+store_probe scalar-after steps-down1
+python3 -B tools/analyze_dit_sustained.py "$out/fresh" --json-out "$out/fresh-summary.json"
+for arm in down4 both4; do
+    MTL_DEBUG_LAYER=1 ./build/bench_dit_stores --mode generate --ref-dir build/kyoto-fox-wagasa-semi-realistic \
+        --width 1824 --height 1216 --steps 8 --metal-latency-trial --dit-fused \
+        --pipeline-experiment "$arm" --out-png "$out/kyoto-$arm.png"
+    cmp "$out/kyoto-$arm.png" build/kyoto-fox-wagasa-semi-realistic.png
+done
 ```

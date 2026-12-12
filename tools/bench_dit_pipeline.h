@@ -7,9 +7,22 @@
 #include <vector>
 
 namespace dit_pipeline {
+#ifdef QWEN_METAL_STORE_BENCH
+// Same tile geometry and weights. Only image MLP projections can change.
+enum Mode { Base, Gate4, Down4, Both4, Down1, Count };
+inline constexpr const char* names[] = {"base", "gate4", "down4", "both4", "down1"};
+inline const char* gate_kernel(Mode m) {
+    return m == Gate4 || m == Both4 ? "guvec4" : "gate_paired_grouped";
+}
+inline const char* down_kernel(Mode m) {
+    if (m == Down4 || m == Both4) return "down_v4";
+    return m == Down1 ? "tgwide" : nullptr;
+}
+#else
 // All variants use the production shader source, tile geometry and buffers.
 enum Mode { Base, Simd, Cap, Fixed, All, Count };
 inline constexpr const char* names[] = {"base", "simd", "cap", "fixed", "all"};
+#endif
 inline std::string experiment;
 inline Mode selected = Base, current = Base;
 inline bool sweep = false, paired = false;
@@ -29,8 +42,9 @@ inline void select(const std::string& name) {
             return;
         }
     }
-    throw std::runtime_error("Expected --pipeline-experiment base, simd, cap, fixed, all, "
-                             "sweep, sweep-shift or steps-<candidate>");
+    std::string options;
+    for (auto name : names) options += std::string(name) + ", ";
+    throw std::runtime_error("Expected --pipeline-experiment " + options + "sweep, sweep-shift or steps-<candidate>");
 }
 
 void prepare();
