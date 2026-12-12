@@ -1,13 +1,11 @@
 #ifdef QWEN_TENSOR_INT8
 // Read two adjacent heads per H256 segment and emit token-major INT8.
 // The lane ownership, reductions and rounding match rotate_out.
-kernel void rotate_heads(device const ushort* x BUF(0), device char* q BUF(1),
-                         device float* scales BUF(2), constant int& stride BUF(3),
-                         uint row GROUP, uint tid LANE) {
-    threadgroup float peaks[8];
+inline void rotate_head_pair(device const ushort* x, device char* q, device float* scales,
+                             uint stride, uint row, uint tid, uint pair, threadgroup float* peaks) {
     float v[16];
     uint offset = (tid / 16) * 256 + tid % 16;
-    uint source = (2 * (tid / 16) * stride + row) * 128 + tid % 16;
+    uint source = (2 * pair * stride + row) * 128 + tid % 16;
     for (int i = 0; i < 8; ++i) {
         v[i] = unpack(x[source + i * 16]);
         v[i+8] = unpack(x[source + stride * 128 + i * 16]);
@@ -34,6 +32,25 @@ kernel void rotate_heads(device const ushort* x BUF(0), device char* q BUF(1),
     if (!tid) scales[row] = scale;
     for (int i = 0; i < 16; ++i)
         q[row * 4096 + offset + i*16] = char(rint(clamp(v[i] / scale, -127.f, 127.f)));
+}
+
+kernel void rotate_heads(device const ushort* x BUF(0), device char* q BUF(1),
+                         device float* scales BUF(2), constant int& stride BUF(3),
+                         uint row GROUP, uint tid LANE) {
+    threadgroup float peaks[8];
+    rotate_head_pair(x,q,scales,stride,row,tid,tid/16,peaks);
+}
+
+// Select the group's local pair but still reduce across all 32 heads.
+kernel void rotate_groups(device const ushort* a BUF(0), device const ushort* b BUF(1),
+                          device const ushort* c BUF(2), device const ushort* d BUF(3),
+                          device char* q BUF(4), device float* scales BUF(5),
+                          constant int& stride BUF(6), constant int& heads BUF(7),
+                          uint row GROUP, uint tid LANE) {
+    threadgroup float peaks[8];
+    uint pair = tid/16, group = pair/(heads/2);
+    device const ushort* x = group == 0 ? a : group == 1 ? b : group == 2 ? c : d;
+    rotate_head_pair(x,q,scales,stride,row,tid,pair%(heads/2),peaks);
 }
 
 // Extra queries are ignored. K/V, including the original prefix, never change.
@@ -72,6 +89,14 @@ kernel void sdpa_compare(device const ushort4* reference BUF(0), device const us
 #endif
 
 #ifdef QWEN_TENSOR_INT8
+#define GROUP_QKV(name, heads) \
+    template [[host_name(name)]] kernel void attention_qkv<true,false,1,8,false,heads>( \
+        device int8_t*, device const float*, device int8_t*, device const float*, device ushort*, \
+        device ushort*, device ushort*, device const float*, device const float*, device const float*, \
+        device const float*, constant int&, constant int&, constant float&, uint2, uint)
+GROUP_QKV("qkv_heads16",16);
+GROUP_QKV("qkv_heads8",8);
+#undef GROUP_QKV
 #define FUSED_QKV_IMPL(name, grouped, shuffle, vec, panel, fixed) \
     template [[host_name(name)]] kernel void attention_qkv<grouped,shuffle,vec,panel,fixed>( \
         device int8_t*, device const float*, device int8_t*, device const float*, device ushort*, \

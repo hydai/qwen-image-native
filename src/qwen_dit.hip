@@ -560,9 +560,11 @@ struct QwenImage21DiT {
             launch_gemm_i8_gate_resid(cached->codes.get(), cached->scales.get(), B.d_w_out, B.d_s_out,
                                       d_act, g1, M, DIM, DIM, st);
         } else {
+        const bool grouped = !is_prefix && throughput::overlap::active(throughput::experiment);
+#else
+        constexpr bool grouped = false;
 #endif
-
-        if (!is_prefix) {
+        if (!is_prefix && !grouped) {
             launch_copy_prefix_kv_headmajor(
                 d_pfx_k_cache + (size_t)i * S_prefix * DIM,
                 d_pfx_v_cache + (size_t)i * S_prefix * DIM,
@@ -575,7 +577,17 @@ struct QwenImage21DiT {
             (throughput::experiment != "qkv-sweep" || throughput::step == 1);
         if (probe_qkv) {
             launch_adaln_convrot256_quant_i8(d_act, s1, d_x_q8, d_x_sc, M, EPS, st);
-            throughput::run_qkv(B, d_x_q8, d_x_sc, rcos, rsin, d_q, k_dst, v_dst, M, Sk, i);
+            if (grouped) {
+                if (i != throughput::qkv_calls++ || i != throughput::attention_calls++)
+                    throw std::runtime_error("Unexpected split attention block");
+                size_t offset = size_t(i) * S_prefix * DIM;
+                throughput::overlap::run(throughput::experiment,throughput::step,i,
+                    {M,Sk,d_x_q8,d_x_sc,B.d_w_qkv,B.d_s_qkv,B.d_norm_q,B.d_norm_k,rcos,rsin,
+                     d_pfx_k_cache+offset,d_pfx_v_cache+offset,EPS},
+                    {d_q,k_dst,v_dst,d_attn_o},d_x_q8,d_x_sc);
+            } else {
+                throughput::run_qkv(B, d_x_q8, d_x_sc, rcos, rsin, d_q, k_dst, v_dst, M, Sk, i);
+            }
         } else
 #elif defined(QWEN_METAL)
         if (fused) {
@@ -610,8 +622,8 @@ struct QwenImage21DiT {
         const bool attention_quantized = !is_prefix && run_attention_experiment(d_q, k_dst, v_dst, d_attn_o,
             d_x_q8, d_x_sc, M, Sk, HEADS, i, attention_bench_step);
 #elif defined(QWEN_METAL_THROUGHPUT_BENCH)
-        const bool attention_quantized = !is_prefix && throughput::attention_mode(throughput::experiment) &&
-            throughput::run_sdpa(d_q, k_dst, v_dst, d_attn_o, d_x_q8, d_x_sc, M, Sk, i);
+        const bool attention_quantized = grouped || (!is_prefix && throughput::attention_mode(throughput::experiment) &&
+            throughput::run_sdpa(d_q, k_dst, v_dst, d_attn_o, d_x_q8, d_x_sc, M, Sk, i));
 #else
         constexpr bool attention_quantized = false;
 #endif

@@ -23,6 +23,12 @@ struct Context {
     id<MTLCommandQueue> queue;
     id<MTLLibrary> library;
     MPSCommandBuffer* pending;
+#ifdef QWEN_METAL_THROUGHPUT_BENCH
+    id<MTLCommandQueue> attention_queue;
+    id<MTLEvent> heads_ready, attention_done;
+    uint64_t sequence = 0;
+    std::vector<id<MTLCommandBuffer>> submitted;
+#endif
     id<MTLBuffer> unused_argument;
     unsigned count = 0;
     bool wide_down = false;
@@ -114,6 +120,13 @@ struct Context {
         [pending waitUntilCompleted];
         if (pending.status == MTLCommandBufferStatusError)
             fail(pending.error.localizedDescription);
+#ifdef QWEN_METAL_THROUGHPUT_BENCH
+        for (auto buffer : submitted) {
+            [buffer waitUntilCompleted];
+            if (buffer.status == MTLCommandBufferStatusError) fail(buffer.error.localizedDescription);
+        }
+        submitted.clear();
+#endif
         if (profile_first) {
             double start = profile_first.GPUStartTime, end = last.GPUEndTime;
             if (start <= 0 || end < start) fail(@"Missing Metal GPU timestamps.");
@@ -310,6 +323,52 @@ void end_encoding(id<MTLComputeCommandEncoder> enc, const char* name) {
     ctx().finish_dispatch(name);
 }
 } // namespace metal
+
+#ifdef QWEN_METAL_THROUGHPUT_BENCH
+// One event per direction. Each producer signal covers the prefix and
+// projection for a disjoint group. A final wait protects reuse of the inputs,
+// all group buffers and the in-place quantizer on the original queue.
+void metal_bench_pipeline(int groups, bool early, const std::function<void(int)>& project,
+                          const std::function<void(int)>& attend) {
+    @autoreleasepool {
+        auto& c = ctx();
+        if ((groups != 2 && groups != 4) || c.profile != MetalDiTProfile::Off)
+            fail(@"Expected two or four unprofiled head groups.");
+        if (!c.attention_queue) {
+            c.attention_queue = [c.device newCommandQueue];
+            c.heads_ready = [c.device newEvent];
+            c.attention_done = [c.device newEvent];
+            if (!c.attention_queue || !c.heads_ready || !c.attention_done)
+                fail(@"Missing Metal queue or events for attention.");
+        }
+        // Keep the existing batch budget, but never flush inside either
+        // command buffer. At most eight producer and four consumer encodes.
+        unsigned before = c.count;
+        c.count = 0;
+        uint64_t first = c.sequence + 1;
+        c.sequence += groups;
+        for (int i = 0; i < groups; ++i) {
+            project(i);
+            [c.command_buffer().rootCommandBuffer encodeSignalEvent:c.heads_ready value:first+i];
+        }
+        c.submitted.push_back(c.pending.rootCommandBuffer);
+        [c.pending commit];
+        c.pending = [MPSCommandBuffer commandBufferFromCommandQueue:c.attention_queue];
+        if (!c.pending) fail(@"Missing attention command buffer.");
+        for (int i = 0; i < groups; ++i) {
+            [c.pending.rootCommandBuffer encodeWaitForEvent:c.heads_ready value:early ? first+i : c.sequence];
+            attend(i);
+        }
+        // MPSGraph may have advanced the wrapper to another command buffer.
+        [c.pending.rootCommandBuffer encodeSignalEvent:c.attention_done value:c.sequence];
+        c.submitted.push_back(c.pending.rootCommandBuffer);
+        [c.pending commit];
+        c.pending = nil;
+        [c.command_buffer().rootCommandBuffer encodeWaitForEvent:c.attention_done value:c.sequence];
+        c.count += before;
+    }
+}
+#endif
 
 bool metal_try_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out,
                     int sq, int sk, int heads, bool head_major_output, int head_dim) {

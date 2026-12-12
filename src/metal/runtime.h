@@ -63,6 +63,9 @@ private:
 bool metal_try_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out,
                     int sq, int sk, int heads, bool head_major_output = false, int head_dim = 128);
 #ifdef QWEN_METAL_THROUGHPUT_BENCH
+#include <functional>
+void metal_bench_pipeline(int groups, bool early, const std::function<void(int)>& project,
+                          const std::function<void(int)>& attend);
 bool metal_bench_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out,
                       int sq, int sk, int heads, bool head_major_output, int head_dim, int batches);
 #endif

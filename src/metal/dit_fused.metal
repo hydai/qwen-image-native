@@ -61,7 +61,7 @@ inline ushort attention_bf16(int dot, float xs, float ws) {
     return pack((float(dot) * xs) * ws);
 }
 
-template<bool grouped, bool shuffle, int vec = 1, uint panel = 8, bool fixed = false>
+template<bool grouped, bool shuffle, int vec = 1, uint panel = 8, bool fixed = false, int heads = 32>
 kernel void attention_qkv(device int8_t* x BUF(0), device const float* xs BUF(1),
                           device int8_t* weights BUF(2), device const float* ws BUF(3),
                           device ushort* q BUF(4), device ushort* key BUF(5), device ushort* val BUF(6),
@@ -71,18 +71,20 @@ kernel void attention_qkv(device int8_t* x BUF(0), device const float* xs BUF(1)
                           uint2 tile GROUP, uint tid LANE) {
     constexpr int bm = 64, bn = 128, dim = 4096;
     if constexpr (grouped) {
-        constexpr uint cols = 96;
+        constexpr uint cols = 3 * heads;
         uint linear = tile.y * cols + tile.x;
         uint first = linear / (panel * cols) * panel;
         uint height = min(panel, (uint(rows)+bm-1)/bm - first);
         uint i = linear % (panel * cols);
         tile = uint2(i / height, first + i % height);
     }
-    int row = tile.y * bm, col = tile.x * bn;
-    int part = tile.x / 32, h = tile.x % 32;
+    // A benchmark slice binds weights/scales at its first head. The distance
+    // between the Q, K and V panels is still the full model width.
+    int part = tile.x / heads, h = tile.x % heads;
+    int row = tile.y * bm, col = part * dim + h * bn;
     using Matrix = tensor<device int8_t, dextents<int, 2>, tensor_inline>;
     auto a = Matrix(x, dextents<int, 2>(dim, rows)).slice(0, row);
-    auto b = Matrix(weights, dextents<int, 2>(dim, 3*dim)).slice(0, col);
+    auto b = Matrix(weights, dextents<int, 2>(dim, 2*dim + heads*bn)).slice(0, col);
     matmul2d<matmul2d_descriptor(bm,bn,fixed ? dim : dynamic_extent,false,true), execution_simdgroups<4>> op;
     threadgroup int sums[bm * bn];
     using Shape = extents<int,bn,bm>;

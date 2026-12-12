@@ -33,6 +33,7 @@ All experiments below have M5 Max measurements. A matched M4 run is still open. 
 | [23 · Sampled queries](#experiment-23--spatial-updates-for-cached-attention) | Refresh half or a quarter of image queries with full K/V and interpolate changes from the preceding step | Matched steps 4–5 saved 10.41% or 24.82% with half gain. Every live candidate changed the PNG. Keep dense attention. |
 | [24 · Skipping DiT blocks](#experiment-24--skipping-contiguous-dit-blocks) | Reuse a contiguous residual selected by drift or a fixed suffix | Reusing the last 16 blocks at step 5 saved 14.73% on matched steps 3–5. Skipping 96 of 256 blocks took 27.17 s with SSIM 0.7194 on Tokyo. Keep dense generation. |
 | [25 · H256 input quantization](#experiment-25--h256-input-quantization) | Rotate groups of 4 or 16 adjacent channels and combine paired gate/up with H256 | Both layouts preserved the PNG but increased mean wall time. Both fused gate variants lost all 32 blocks. Keep the original row quantizer. |
+| [26 · Pipelining QKV and attention](#experiment-26--pipelining-qkv-and-attention) | Split 32 heads over two Metal queues, compare per-group and final waits, pad SDPA for BF16 parity | The exact split took 8.16% longer in matched eight-step replay. Unpadded groups changed both PNGs. Keep the single graph. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -2016,4 +2017,133 @@ run_h256 k-debug-v4 h256-v4
 run_h256 k-debug-v16 h256-v16
 run_h256 t-steps2 h256-steps
 python3 tools/analyze_dit_hadamard.py "$out"/*.log --json-out "$out/results.json"
+```
+
+## Experiment 26 · Pipelining QKV and attention
+
+Experiment 12 changed the batch layout inside one MPSGraph SDPA call. This experiment splits the 32 heads into independent calls. Can attention for one group start while later INT8 QKV projections are still running? The target remains one 1824×1216 PNG from a fresh process, M5 Max, eight steps, seed 42, W8A8 and full BF16 attention.
+
+### Execution and checks
+
+Each group owns Q, K, V and a head-major SDPA output in separate Metal buffers. The grouped 64×128 QKV template still uses a 4,096-channel gap between Q, K and V weights. Bind the first weight and scale of the current group and copy the corresponding cached text prefix. One final kernel reads adjacent pairs of heads directly from their group, applies H256 and computes one scale across all 4,096 channels per token. Projection and attention still use every valid query and key.
+
+| Schedule | Command queues | When SDPA for group i can start |
+| --- | --- | --- |
+| Single | One | Encoded immediately after projection i on the same queue |
+| Barrier | Two | After the last projection |
+| Early | Two | After projection i |
+
+The two-queue paths use the same signals, waits, buffers and graph shapes. Only the event value awaited by each SDPA changes. A return event orders the final quantizer and prevents reusing inputs or group buffers prematurely. This permits overlap. Only the timings can show whether it reduces latency.
+
+### Graph shape and precision
+
+On this device the graph shape affected BF16 rounding. With 8,664 queries, a synthetic sweep compared the first head against a 32-head call using the same Q, K and V. At both 8,726 and 8,821 keys, 8, 16, 17 and 18 heads changed results. The tested 19, 20 and 32 heads matched. This is an observation for those inputs and this runtime. It does not identify the algorithm inside MPSGraph.
+
+* `2` uses two calls with 16 heads each. `4` uses four calls with 8 heads each.
+* `19` uses two calls with 16 real and three zero heads each. The extra heads occupy the tails of the SDPA buffers. No projection computes those six heads and no quantizer reads them. Attention processes 18.75% more heads.
+* `metal_test_dit_overlap` compares schedules at 65, 513 and 8,664 queries, including non-aligned tail tiles and both real prefix lengths. Deliberately changed prefix, Q, V and output values test the comparison itself. All 12 configurations passed Metal API Validation.
+
+At Tokyo step 2 all cases reproduced the original Q, K and V, including the prefix. Each unpadded split changed **36,354,513 of 1,135,607,808** BF16 attention elements, **9,811,891** subsequent INT8 codes and **263,225 of 277,248** FP32 scale bit patterns across 32 blocks. Both schedules on two queues matched their own serial split, including those outputs. All padded cases matched the unsplit result. The sweep advances the original trajectory only.
+
+### Matched block timings
+
+Each interval starts with the prefix copy and ends after the attention output quantizer. It includes encoding and synchronization. Both controls run the ordinary fused QKV followed by token-major SDPA. The head-major control keeps one graph call and changes how the output is consumed. Before timing each variant in the first block, run it once. Rotate and reverse four measured passes per block. Input restoration, poisoning the destinations and comparing every output are outside the interval.
+
+Take each case's median in a block, average the two control medians for the reference, then take the median of the 32 paired percentage savings. Positive values mean less time. The last two columns compare only Early to Barrier for the same split. Each sweep is a separate process.
+
+| Through quantization | ms 1 | ms 2 | Saved 1 | Saved 2 | vs Barrier 1 | vs Barrier 2 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control | 56.187 | 64.434 | — | — | — | — |
+| One head-major graph | 57.132 | 65.904 | -1.05% | -1.20% | — | — |
+| 2 × 16 Single | 61.031 | 70.452 | -9.55% | -8.08% | — | — |
+| 2 × 16 Barrier | 62.257 | 70.185 | -10.64% | -7.23% | — | — |
+| 2 × 16 Early | 62.837 | 72.810 | -11.98% | -9.36% | +0.11% | -0.97% |
+| 4 × 8 Single | 62.101 | 70.597 | -9.78% | -7.19% | — | — |
+| 4 × 8 Barrier | 61.973 | 72.207 | -10.68% | -9.20% | — | — |
+| 4 × 8 Early | 63.893 | 73.142 | -13.39% | -11.93% | -2.19% | -3.18% |
+| 2 × (16 + 3) Single | 64.104 | 75.609 | -15.28% | -15.49% | — | — |
+| 2 × (16 + 3) Barrier | 66.207 | 75.682 | -16.42% | -15.40% | — | — |
+| 2 × (16 + 3) Early | 64.908 | 75.205 | -14.66% | -13.87% | +1.60% | +0.44% |
+
+The median absolute gaps between the two controls were 2.22% and 2.61% of their means. Padded Early beat Barrier in 19 and 16 blocks, with paired savings of 1.60% and 0.44%. It beat the unsplit reference in 0 and 3 blocks. Starting earlier did not recover the cost of splitting.
+
+A separate local diagnostic used Metal encoder timestamps on each projection and a one-thread marker on each side of every graph call. In each of 32 blocks at step 2, two passes compared the same group sizes and waits. For the padded split, the interval between the first graph's markers intersected the second projection in 60/64 Early samples and 0/64 Barrier samples. The median intersection was 36.24% of the Early span from first projection start to last marker end. The elapsed span from first projection start to last projection end grew to 2.38× the paired Barrier span at the median. These intervals include waits and scheduling. The markers bound possible concurrency without measuring simultaneous arithmetic. The comparison tables exclude this build.
+
+### Matched eight-step replay
+
+`overlap-steps` repeats the padded schedules and the control on the same latent twice per step in opposing orders after warming both graph shapes. Compare all 554,496 FP32 velocity elements on every pass. Only the control drives the Euler update. Sum the eight per-step means without prefix preparation, Euler updates or decoding.
+
+| Schedule | Eight steps (s) | Saved | Faster steps |
+| --- | ---: | ---: | ---: |
+| Control | 33.8755 | — | — |
+| Padded barrier | 37.8446 | -11.72% | 0/8 |
+| Padded early | 36.6402 | -8.16% | 1/8 |
+
+### Fresh processes and output
+
+A uses `qkv-fused`, B uses `overlap-early19`, C uses `overlap-early2` and D uses `overlap-early4`. Each trial starts a new process with a shared OS file cache. Time includes initialization, the model, decoding, PNG writing and exit. No warm-up, profiling or Metal validation in these timings. Large variation in the first two controls prompted two more adjacent comparisons of A and B in ABBA order. The first column gives the execution order. All samples appear under their variant letter.
+
+| Order | A wall | B wall | C wall | D wall | A DiT | B DiT | C DiT | D DiT |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| ABCD | 33.41 | 38.56 | 41.33 | 37.17 | 28.7444 | 33.0231 | 32.8537 | 32.3037 |
+| DCBA | 51.03 | 52.35 | 42.17 | 40.66 | 45.5439 | 44.1473 | 36.1391 | 34.9172 |
+| AB | 20.97 | 25.49 | — | — | 17.2461 | 21.7575 | — | — |
+| BA | 25.92 | 25.06 | — | — | 21.6891 | 21.3422 | — | — |
+
+All times are seconds. The control took 17.62 s longer in DCBA than in ABCD. VAE time in B also changed from 3.36 to 6.25 s without a VAE code change. C and D both lost to A in ABCD and beat it in DCBA, while producing the same modified PNG on Tokyo. Their two-run wall means do not establish a repeatable gain.
+
+The ABBA set began about 282 seconds after the preceding Kyoto process. Its first run used the same control binary and input as before. We did not record a continuous GPU frequency or temperature trace, so the reason for the change in absolute time is unknown. The additional ABBA comparison averaged 23.445 s for A and 25.275 s for B. Across all four pairs the means were 32.8325 s and 35.3650 s. B was faster in 1 of the four pairs. In matched step replay, B took 8.16% longer than A. The padded path matched both Tokyo and Kyoto reference PNGs. Each unpadded split produced the same bytes as the other split within each scene.
+
+| Output vs original | Same bytes | RGB PSNR (dB) | Luma SSIM | RGB MAE | Alpha PSNR (dB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Tokyo B | Yes | — | 1.0000 | 0 | — |
+| Tokyo C | No | 25.70 | 0.9478 | 3.680 | 71.84 |
+| Tokyo D | No | 25.70 | 0.9478 | 3.680 | 71.84 |
+| Kyoto B | Yes | — | 1.0000 | 0 | — |
+| Kyoto C | No | 32.50 | 0.9700 | 1.553 | 69.59 |
+| Kyoto D | No | 32.50 | 0.9700 | 1.553 | 69.59 |
+
+Keep the existing full-head schedule. The fastest control took 20.97 s, including 17.2461 s of DiT. Holding the remaining 3.724 s fixed would leave 6.276 s for DiT, a 63.61% reduction. In a simple model that only overlaps two stages without changing their individual rates, even halving the entire DiT time would leave 12.35 s per image. This overstates the savings because only part of each image block can overlap. This estimate applies only to the stated scheduling model. The graph split offered no repeatable path to that saving. The regular generation executables retain 32 heads. The source-compiled Tokyo and precompiled Kyoto runs with the fused trial reproduced the original reference bytes under Metal API Validation.
+
+### Reproduction
+
+Run in Bash with the two prepared fixtures, NumPy and Pillow. The first sweep used the build before the mode lookup and shared AdaLN call were simplified. The remaining runs used the clean build. Repeat both sweeps with the current binary. The analyzer checks output hashes for controls, padded paths and replays. The separate timestamp diagnostic used an instrumented local build. The commands below reproduce the schedule and image comparisons. For the unpadded paths the analyzer reports RGB PSNR, mean absolute error, 8×8 luminance SSIM and separate alpha PSNR. It excludes validation and instrumented runs from process comparisons.
+
+```bash
+set -e
+make -j4 build/bench_dit_throughput build/metal_test_dit_overlap
+MTL_DEBUG_LAYER=1 ./build/metal_test_dit_overlap
+out=$(mktemp -d build/dit-overlap.XXXXXX)
+run_overlap() {
+    local tag=$1 mode=$2 input=build/tokyo-1824
+    if [[ "$tag" == k-* ]]; then input=build/kyoto-fox-wagasa-semi-realistic; fi
+    local args=(./build/bench_dit_throughput --mode generate --ref-dir "$input"
+                --width 1824 --height 1216 --steps 8 --metal-latency-trial
+                --dit-experiment "$mode" --json-out "$out/$tag.json" --out-png "$out/$tag.png")
+    if [[ "$tag" == *debug* ]]; then
+        MTL_DEBUG_LAYER=1 "${args[@]}" > "$out/$tag.log" 2>&1
+    else
+        env -u MTL_DEBUG_LAYER /usr/bin/time -p "${args[@]}" > "$out/$tag.log" 2>&1
+    fi
+}
+run_overlap t-sweep overlap-sweep
+run_overlap t-abcd-a qkv-fused
+run_overlap t-abcd-b overlap-early19
+run_overlap t-abcd-c overlap-early2
+run_overlap t-abcd-d overlap-early4
+run_overlap t-dcba-d overlap-early4
+run_overlap t-dcba-c overlap-early2
+run_overlap t-dcba-b overlap-early19
+run_overlap t-dcba-a qkv-fused
+run_overlap t-sweep2 overlap-sweep
+run_overlap t-steps overlap-steps
+run_overlap k-debug-padded overlap-early19
+run_overlap k-debug-two overlap-early2
+run_overlap k-debug-four overlap-early4
+run_overlap t-ab-a qkv-fused
+run_overlap t-ab-b overlap-early19
+run_overlap t-ba-b overlap-early19
+run_overlap t-ba-a qkv-fused
+python3 tools/analyze_dit_overlap.py build/latency-10s/control1.png "$out"/t-*.log --json-out "$out/tokyo.json"
+python3 tools/analyze_dit_overlap.py build/kyoto-fox-wagasa-semi-realistic.png "$out"/k-*.log --json-out "$out/kyoto.json"
 ```

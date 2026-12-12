@@ -252,7 +252,10 @@ inline void compare_steps(DiT& d, const float* latent, float sigma, const float*
     constexpr const char* int8[] = {"qkv-fused","i8-tuned"};
     constexpr const char* registers[] = {"qkv-fused","greg64v4","greg128v4"};
     constexpr const char* rotations[] = {"qkv-fused","h256-v4","h256-v16"};
-    if (experiment == "h256-steps")
+    constexpr const char* overlap_modes[] = {"qkv-fused","overlap-barrier19","overlap-early19"};
+    if (experiment == "overlap-steps")
+        compare_steps(overlap_modes,d,latent,sigma,te,velocity,elements);
+    else if (experiment == "h256-steps")
         compare_steps(rotations,d,latent,sigma,te,velocity,elements);
     else if (experiment == "i8-reg-steps")
         compare_steps(registers,d,latent,sigma,te,velocity,elements);

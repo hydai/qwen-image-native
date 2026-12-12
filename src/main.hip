@@ -480,7 +480,7 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
             if (!std::isfinite(sigmas[i]) || (i && sigmas[i] >= sigmas[i-1]))
                 throw std::runtime_error("Expected strictly decreasing finite sigmas");
     }
-    printf("[throughput] experiment=%s (replay, cache-probe, skip-probe, h256-sweep, h256-gate, h256-steps, temporal-probe, query-check, tiles, rows, delta, delta-replay, gates, blocks, sdpa-sweep, sdpa-mass, qkv-sweep, "
+    printf("[throughput] experiment=%s (replay, cache-probe, skip-probe, overlap-sweep, overlap-steps, h256-sweep, h256-gate, h256-steps, temporal-probe, query-check, tiles, rows, delta, delta-replay, gates, blocks, sdpa-sweep, sdpa-mass, qkv-sweep, "
            "attn-steps, i8-sweep, i8-gates, i8-registers, i8-refine, i8-qkv, i8-steps and i8-reg-steps include probe costs)\n",
            throughput::experiment.c_str());
 #endif

@@ -10,6 +10,7 @@
 #include "bench_dit_cache.h"
 #include "bench_dit_skip.h"
 #include "bench_dit_hadamard.h"
+#include "bench_dit_overlap.h"
 #include "bench_dit_temporal.h"
 #include "bench_dit_query.h"
 #include "bench_dit_delta.h"
@@ -20,7 +21,7 @@ struct QwenDiTBlock;
 namespace throughput {
 inline std::string experiment = "replay";
 inline bool attention_mode(const std::string& mode) {
-    return query::plan.mask || mode == "sdpa-mass" || mode == "sdpa-sweep" || mode == "sdpa-head" || mode == "sdpa-b4" ||
+    return overlap::active(mode) || query::plan.mask || mode == "sdpa-mass" || mode == "sdpa-sweep" || mode == "sdpa-head" || mode == "sdpa-b4" ||
            mode == "sdpa-b32" || mode == "attn-combo";
 }
 inline bool int8_mode(const std::string& mode) {
@@ -33,14 +34,15 @@ inline bool register_trial(const std::string& mode) {
     return mode == "greg64v4" || mode == "greg128v4";
 }
 inline bool step_mode(const std::string& mode) {
-    return mode == "h256-steps" || mode == "attn-steps" || mode == "i8-steps" || mode == "i8-reg-steps";
+    return mode == "overlap-steps" || mode == "h256-steps" ||
+           mode == "attn-steps" || mode == "i8-steps" || mode == "i8-reg-steps";
 }
 inline int residual_calls = 0, vector_gates = 0;
 inline void int8_residual(const int8_t* x, const float* xs, const int8_t* w, const float* ws,
                           uint16_t* dst, const float* gate, int rows, int depth, int block);
 
 inline bool qkv_mode(const std::string& mode) {
-    return hadamard::active(mode) || mode == "h256-gate" || skip::plan.width ||
+    return overlap::active(mode) || hadamard::active(mode) || mode == "h256-gate" || skip::plan.width ||
            query::plan.mask || temporal::plan.active() || tokens::plan.mask ||
            cache::plan.kind != cache::Kind::Off || int8_mode(mode) || register_trial(mode) ||
            mode == "i8-qkv" || mode == "qkv-sweep" || mode == "qkv-fused" ||
@@ -69,6 +71,7 @@ inline void select(const std::string& name) {
         !attention_mode(name) && !qkv_mode(name))
         throw std::runtime_error("Expected --dit-experiment replay, control, rows, delta, delta-replay, tiles, tuned, gates, blocks, packed, "
                                  "h256-sweep, h256-gate, h256-v4, h256-v16, h256-steps, "
+                                 "overlap-sweep, overlap-steps, overlap-{single,barrier,early}{2,4,19}, "
                                  "sdpa-sweep, sdpa-mass, sdpa-head, sdpa-b4, sdpa-b32, qkv-sweep, qkv-fused, attn-combo, attn-steps, "
                                  "i8-sweep, i8-gates, i8-registers, i8-refine, i8-qkv, i8-tuned, i8-steps, i8-reg-steps, cache-probe "
                                  "cache-{v,x,c,r1,r4,r8,r12}-STEPS, temporal-probe, temporal-{low,high}-COUNT-STEPS "
@@ -206,6 +209,8 @@ inline void end_step(bool timing_pass = false) {
         delta::replayed = 0;
         if (step == 7) puts("[check] delta_samples=21");
     }
+    if (step == 7 && !timing_pass && (overlap::active(experiment) || experiment == "overlap-steps"))
+        overlap::scratch = {};
     if (step_mode(experiment)) return; // Each inner pass was already checked.
     if (experiment == "i8-tuned" || register_trial(experiment)) {
         if (vector_gates != 32) throw std::runtime_error("Incomplete INT8 gate coverage");
