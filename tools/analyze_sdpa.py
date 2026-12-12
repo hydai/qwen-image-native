@@ -22,14 +22,14 @@ def load(path, mode):
         raise ValueError("Expected an unwarmed packed W8A8 run")
     markers = ["Apple M5 Max", "Native DiT 8 steps total", "S_keep=62)",
                f"[throughput] experiment={mode} "]
-    if mode not in ("attn-steps", "i8-steps"):
+    if mode not in ("attn-steps", "i8-steps", "i8-reg-steps"):
         markers.append("[check] paired_image=256 paired_prefix=32 paired_weights=32")
     for marker in markers:
         if marker not in log:
             raise ValueError(f"Missing {marker}")
     # Distinguish image projection counts from the paired prefix work.
     counts = {}
-    if mode in ("i8-sweep", "i8-refine", "i8-gates", "i8-tuned"):
+    if mode in ("i8-sweep", "i8-refine", "i8-gates", "i8-registers", "i8-tuned"):
         counts.update(residual_calls=512, qkv_blocks=256)
     if mode == "i8-tuned":
         counts["vector_gates"] = 256
@@ -57,6 +57,7 @@ INT8_CASES = {
         stage: "tg64 tgwide tgtall regwide regtall reg128 reg128_4 reg128_2p reg256 reg256t"
         for stage in ("out", "down")
     },
+    "i8-registers": {"gate": "greg64 greg64v4 greg64x8 greg128 greg128v4 greg128x4 gdual64 gdual128"},
     "i8-gates": {"gate": "gu2 gu4 gu16 gu32 gu2sg gu8sg guvec gufix"},
     "i8-refine": {
         "out": "tg64 out_p2 out_p4 out_p16 out_v2 out_v4 out_v8",
@@ -161,7 +162,8 @@ def combined(samples):
 
 def steps(path, mode):
     _, log = load(path, mode)
-    cases = (["qkv-fused", "i8-tuned"] if mode == "i8-steps" else
+    cases = (["qkv-fused", "greg64v4", "greg128v4"] if mode == "i8-reg-steps" else
+             ["qkv-fused", "i8-tuned"] if mode == "i8-steps" else
              ["packed", "sdpa-b4", "qkv-fused", "attn-combo"])
     rows = []
     for line in log.splitlines():
@@ -227,7 +229,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     for path in args.logs:
         mode = json.loads(path.with_suffix(".json").read_text())["dit_experiment"]
-        if mode in ("attn-steps", "i8-steps"):
+        if mode in ("attn-steps", "i8-steps", "i8-reg-steps"):
             steps(path, mode)
         else:
             sweep(path, mode)

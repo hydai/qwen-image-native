@@ -27,6 +27,8 @@ All experiments below have M5 Max measurements. A matched M4 run is still open. 
 | [17 · Cross-step compensation](#experiment-17--cross-step-compensation-for-merged-tokens) | Saved position differences, partial recovery and blending of group means | The step 5 blend improved SSIM from 0.9678 to 0.9834 on Tokyo and from 0.9690 to 0.9869 on Kyoto. Using the same saved mean for six consecutive steps reduced Tokyo SSIM to 0.5908. Keep the full grid. |
 | [18 · VAE output convolution](#experiment-18--vae-output-convolution) | Compute 32 pixels per SIMD group and reuse four rows of RGBA weights | At 1824×1216 the layer median fell from 84.82 to 5.34 ms with identical BF16 output. The full process won one of two pairs. Keep it in the opt-in M5 Max trial. |
 | [19 · Fused DiT generation](#experiment-19--fused-dit-generation) | Paired gate/up, fused QKV on image and text rows, and an early return in the final prefix block | The trial won three of four Tokyo pairs, averaging 30.77 s against 31.43 s. All reference PNGs matched. Keep `--dit-fused` opt-in because process timing varied widely. |
+| [20 · Register gate/up](#experiment-20--gateup-in-cooperative-tensors) | Pair INT32 gate and up results within a lane before SwiGLU | The 64-row variant saved 0.33% and 1.45% in matched eight-step replays. Fresh processes averaged 0.355 s slower. Keep it in the benchmark. |
+| [21 · Attention concentration](#experiment-21--spatial-attention-mass) | Sample 8×8 spatial query tiles across all heads, blocks and steps | Even with full scores available, retaining 99.99% mean attention mass required 124.48 of 150 image tiles on Tokyo and 124.81 on Kyoto. Keep full attention. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -1432,3 +1434,103 @@ shasum -a 256 "$out"/*.png
 ```
 
 The Metal inference test covers 1, 62, 157, 512 and 577 rows, nonzero prefix offsets and the final partial tile group. It compares all post-RoPE Q/K, V and SwiGLU values against the original kernels. Under Metal API Validation, the source build reproduced Kyoto at 1824×1216 with 157 prefix tokens, and the precompiled build reproduced the 768×768 apple reference. The throughput target's `qkv-fused` mode also reproduced the Tokyo control after sharing the kernels.
+
+## Experiment 20 · Gate/up in cooperative tensors
+
+Experiment 19 writes 64×128 INT32 dot products to 32 KiB of threadgroup memory before reading each pair of gate and up channels. Can the same lane read both accumulators directly? The paired weight panels place corresponding channels 64 columns apart. On this M5 Max, the 64×128 tile with four SIMD groups and the 128×128 tile with eight groups mapped these columns to the same lane, 16 slots apart. With eight groups on 64×128 the offset was eight. The benchmark uses the tensor coordinates to check the pairing. This layout is device and compiler dependent.
+
+The `i8-registers` mode keeps the grouped traversal and the original activation-first rescaling, SwiGLU and BF16 rounding. It probes single-channel and four-channel stores with a 128-column product. Two other cases run separate 64-column products using matching cooperative tensor coordinates. All use the existing 64+64 weight panels. The control and its repeat use `gate_paired_grouped`. Only the control advances the model.
+
+### Matched operator replays
+
+Both runs used 1824×1216 Tokyo, W8A8, BF16 attention and the latency trial. In step two each of the 32 image blocks replayed all ten cases four times, with warm-up in block zero, rotation and reversal of order as in experiment 13. The replay poisons the output and compares all 106,463,232 BF16 elements, including the partial final tile. Times include dispatch and synchronization and exclude checks. The percentages are median per-block savings against the mean of the two control medians. The last column counts blocks faster than both controls in each run.
+
+| Kernel | Rows × columns | SIMD groups | Channels per store loop | Saving 1 | Saving 2 | Wins vs both / 32 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `greg64` | 64×128 | 4 | 1 | −12.18% | −17.89% | 3, 0 |
+| `greg64v4` | 64×128 | 4 | 4 | 3.94% | 2.24% | 17, 12 |
+| `greg64x8` | 64×128 | 8 | 4 | −1.07% | −0.12% | 12, 9 |
+| `greg128` | 128×128 | 8 | 1 | −13.81% | −19.92% | 4, 2 |
+| `greg128v4` | 128×128 | 8 | 4 | 2.36% | 3.05% | 11, 17 |
+| `greg128x4` | 128×128 | 4 | 4 | −41.40% | −45.21% | 0, 0 |
+| `gdual64` | 2 × 64×64 | 4 | 4 | −9.21% | −10.69% | 5, 3 |
+| `gdual128` | 2 × 128×64 | 4 | 4 | −18.09% | −21.95% | 1, 0 |
+
+All 2,560 timed Tokyo samples passed the comparison. A third sweep on Kyoto passed under Metal API Validation. The Tokyo controls had median absolute gaps of 7.10% and 8.46%, larger than the best median saving. The two four-channel cases with gains in both sweeps went on to full-step testing.
+
+### Matched steps
+
+`i8-reg-steps` compares the two candidates with `qkv-fused` on identical latents. As in experiment 12, the first and last variants warm once, then each step runs twice per variant in rotating and reverse order. Only the reference velocity advances Euler. The times sum the two-pass means over all eight steps. These intervals exclude the prefix fill, Euler and everything outside DiT. All 96 timed FP32 velocities matched at every one of 554,496 positions and both Tokyo PNGs matched the original.
+
+| Run | Reference (s) | 64 rows (s) | Saving | Faster steps | 128 rows (s) | Saving | Faster steps |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 29.2447 | 29.1467 | 0.33% | 4/8 | 29.4440 | −0.68% | 4/8 |
+| 2 | 28.1629 | 27.7558 | 1.45% | 6/8 | 27.7887 | 1.33% | 3/8 |
+
+### Fresh processes
+
+A separate local build of the generator tested the 64-row kernel on the actual sampler trajectory. With `--metal-latency-trial --dit-fused` the same executable used `gate_paired_grouped` for A and `greg64v4` for B. A test-only launcher checked the selected kernel for all 256 image gate/up calls. Both used the fused prefix path. Each row below pairs two fresh Tokyo processes at 1824×1216 and eight steps, with no warm-up, profiling or validation layer. The OS file cache was shared. Wall time includes startup through PNG output and process exit.
+
+| Order | A wall (s) | B wall (s) | A DiT (s) | B DiT (s) | A setup (s) | B setup (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| AB | 37.930 | 40.920 | 30.5223 | 32.2538 | 2.3403 | 4.0593 |
+| BA | 44.460 | 42.180 | 33.8842 | 33.6196 | 4.6062 | 3.7986 |
+| Mean | 41.195 | 41.550 | 32.2032 | 32.9367 | 3.4733 | 3.9290 |
+
+B lost 2.99 s running second and won 2.28 s running first. Its mean wall time was 0.355 s longer (0.86%), with 0.733 s more in DiT. All four wall times increased in execution order. Setup and VAE times also varied substantially. Two pairs give no reliable evidence of a speedup. Compare the variants within this session only. All four Tokyo PNGs matched the reference byte for byte. Two more B runs under Metal API Validation matched Kyoto at 1824×1216 and the apple at 768×768. Keep the register variants in the benchmark. The regular source and precompiled generation binaries stayed byte-identical to the builds from experiment 19.
+
+### Reproduction
+
+The replay modes below require `bench_dit_throughput`. Direct selection of either register kernel is disabled. The whole-process times of these instrumented runs include replay work.
+
+```bash
+set -e
+make -j4 build/bench_dit_throughput
+out=$(mktemp -d build/dit-registers.XXXXXX)
+for tag in i8-registers-1 i8-registers-2 i8-reg-steps-1 i8-reg-steps-2; do
+    ./build/bench_dit_throughput --mode generate --ref-dir build/tokyo-1824 \
+        --width 1824 --height 1216 --steps 8 --metal-latency-trial \
+        --dit-experiment "${tag%-*}" --json-out "$out/$tag.json" \
+        --out-png "$out/$tag.png" > "$out/$tag.log" 2>&1
+done
+python3 tools/analyze_sdpa.py "$out"/*.log
+```
+
+## Experiment 21 · Spatial attention mass
+
+The second-step profile in experiment 19 measured 36.804 ms for dense attention per image block. Can we discard spatial K/V tiles while preserving most of the attention probability? The `sdpa-mass` diagnostic reads the actual BF16 Q and K after RoPE. It leaves the normal dense attention and all subsequent computations intact. It measures how concentrated the scores are. It does not measure sparse attention latency or image quality.
+
+The 114×76 grid has 150 tiles of up to 8×8 image tokens, including partial edges. For every step, block and head the probe samples one query tile. With zero-based step, block and head indices, its index is `((step * 32 + block) * 37 + head * 53) % 150`. Every head visits all 150 spatial tiles across the 256 step/block pairs. Each prompt contributes 8,192 sampled groups containing 473,112 valid queries in total.
+
+The GPU computes a log-sum-exp of the scaled dot products over each key tile and groups of at most 64 prefix keys. The host normalizes each query independently and averages tile weights over the valid queries in the group. All prefix keys stay. Taking image tiles in descending weight order gives the minimum count for a **shared mask at a mean retained-mass threshold**, assuming perfect knowledge of the dense scores. Each group has one vote, even on an edge. A threshold on the mean does not guarantee the same retained weight for every query or constrain the error in V.
+
+For each of 256 step/block pairs, an independent CPU calculation assigned keys from their absolute positions and recomputed one complete query in double precision. The largest absolute log-mass deviations were 0.00000454 or less on Tokyo and 0.00000567 or less on Kyoto. Both Metal API Validation runs matched the original PNGs. Tokyo had 62 text tokens and Kyoto had 157.
+
+| Mean retained mass | Tokyo mean tiles | Kyoto mean tiles | Tokyo median | Kyoto median | Groups needing all 150, Tokyo / Kyoto |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 99% | 73.11 | 71.99 | 79 | 77 | 0 / 0 |
+| 99.9% | 104.92 | 104.70 | 127 | 126 | 64 / 48 |
+| 99.99% | 124.48 | 124.81 | 145 | 144 | 1,611 / 1,454 |
+| 99.9999% | 143.73 | 143.99 | 150 | 150 | 5,602 / 5,621 |
+
+With a fixed budget of 75 image tiles, even the best selection retained only 95.96% on Tokyo and 96.29% on Kyoto on average. Keeping the surrounding 3×3 neighborhood plus text retained 72.03% and 72.59%. Each prompt had 34 of 1,024 block/head combinations where the local rule met 99% at all eight sampled steps, with 29 in common. None reached 99.9% across all eight steps.
+
+At 99.99%, step 1 in block 12 required about 149 tiles on both prompts, while step 8 in block 23 required about 73. For the exploratory subset of blocks 21–25 at steps 6–8, the means were 80.29 and 80.15. Applying perfect selection only to that subset would remove about 2.7% of the sampled image tile visits over a whole generation. Actual speed depends on edge sizes, selection costs, mask representation and kernel throughput. Keep full attention for reference output.
+
+### Reproduction
+
+The diagnostic includes extra score computation, CPU checks and synchronization. Exclude its process time from latency comparisons.
+
+```bash
+set -e
+make -j4 build/bench_dit_throughput
+out=$(mktemp -d build/dit-mass.XXXXXX)
+for scene in tokyo kyoto; do
+    input=build/tokyo-1824
+    if [[ "$scene" == kyoto ]]; then input=build/kyoto-fox-wagasa-semi-realistic; fi
+    MTL_DEBUG_LAYER=1 ./build/bench_dit_throughput --mode generate --ref-dir "$input" \
+        --width 1824 --height 1216 --steps 8 --metal-latency-trial --dit-experiment sdpa-mass \
+        --json-out "$out/$scene.json" --out-png "$out/$scene.png" > "$out/$scene.log" 2>&1
+done
+python3 tools/analyze_dit_mass.py "$out/tokyo.log" "$out/kyoto.log" --json-out "$out/mass.json"
+```

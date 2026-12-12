@@ -1,4 +1,5 @@
 #pragma once
+#include "bench_dit_mass.h"
 
 namespace throughput {
 struct AttentionCase {
@@ -13,6 +14,10 @@ inline bool run_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, ui
     if (sweep && step != 1) return false;
     if (rows != 8664 || keys < rows || block != attention_calls++)
         throw std::runtime_error("Unexpected attention shape or block order");
+    if (experiment == "sdpa-mass") {
+        mass::sample(q,k,keys-rows,block);
+        return false; // Let the normal full-resolution attention drive generation.
+    }
     auto apply = [&](AttentionCase c, uint16_t* y, int8_t* codes, float* scale, uint16_t* pad) {
         if (c.stride != rows) {
             metal::dispatch("pad_queries", MTLSizeMake((c.stride+7)/8,32,1), MTLSizeMake(256,1,1),
@@ -244,7 +249,10 @@ inline void compare_steps(DiT& d, const float* latent, float sigma, const float*
                           float* velocity, size_t elements) {
     constexpr const char* attention[] = {"packed","sdpa-b4","qkv-fused","attn-combo"};
     constexpr const char* int8[] = {"qkv-fused","i8-tuned"};
-    if (experiment == "i8-steps")
+    constexpr const char* registers[] = {"qkv-fused","greg64v4","greg128v4"};
+    if (experiment == "i8-reg-steps")
+        compare_steps(registers,d,latent,sigma,te,velocity,elements);
+    else if (experiment == "i8-steps")
         compare_steps(int8,d,latent,sigma,te,velocity,elements);
     else
         compare_steps(attention,d,latent,sigma,te,velocity,elements);

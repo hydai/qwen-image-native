@@ -90,3 +90,51 @@ FUSED_QKV_IMPL("qkv_v4fix",true,false,4,8,true);
 #undef FUSED_QKV
 #undef FUSED_QKV_IMPL
 #endif
+
+#ifdef QWEN_TENSOR_INT8
+// Diagnostic only. One SIMD group computes log(sum(exp(QK / sqrt(128))))
+// over one 8x8 image tile or 64 consecutive prefix keys for one query.
+// A log sum per tile avoids materializing the dense attention matrix.
+inline int spatial_token(uint tile, uint pos) {
+    uint x = (tile % 15) * 8 + pos % 8, y = (tile / 15) * 8 + pos / 8;
+    return x < 114 && y < 76 ? int(y * 114 + x) : -1;
+}
+
+kernel void sdpa_tile_mass(device const ushort4* q BUF(0), device const ushort4* k BUF(1),
+                           device float* logmass BUF(2), constant int& prefix BUF(3),
+                           constant int& phase BUF(4), uint3 group GROUP, uint lane LANE) {
+    constexpr int rows = 114 * 76, tiles = 150;
+    int keys = rows + prefix, head = group.z;
+    int query = spatial_token((phase + 53*head) % tiles, group.y);
+    if (query < 0) return;
+    auto query_ptr = q + (head * rows + query) * 32;
+    float scores[2];
+    for (uint j = 0; j < 2; ++j) {
+        int pos = lane + j * 32;
+        int key;
+        if (group.x < tiles) {
+            key = spatial_token(group.x, pos);
+            if (key >= 0) key += prefix;
+        } else {
+            key = (int(group.x) - tiles) * 64 + pos;
+            if (key >= prefix) key = -1;
+        }
+        float score = -1e30f;
+        if (key >= 0) {
+            auto key_ptr = k + (head * keys + key) * 32;
+            float4 sum = 0.f;
+            for (int i = 0; i < 32; ++i) {
+                float4 a = as_type<float4>(uint4(query_ptr[i]) << 16);
+                float4 b = as_type<float4>(uint4(key_ptr[i]) << 16);
+                sum += a * b;
+            }
+            score = (sum.x + sum.y + sum.z + sum.w) * rsqrt(128.f);
+        }
+        scores[j] = score;
+    }
+    float peak = simd_max(max(scores[0], scores[1]));
+    float mass = simd_sum(exp(scores[0] - peak) + exp(scores[1] - peak));
+    if (!lane)
+        logmass[(head * 64 + group.y) * (tiles + (prefix+63)/64) + group.x] = peak + log(mass);
+}
+#endif

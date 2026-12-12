@@ -16,22 +16,29 @@ struct QwenDiTBlock;
 namespace throughput {
 inline std::string experiment = "replay";
 inline bool attention_mode(const std::string& mode) {
-    return mode == "sdpa-sweep" || mode == "sdpa-head" || mode == "sdpa-b4" ||
+    return mode == "sdpa-mass" || mode == "sdpa-sweep" || mode == "sdpa-head" || mode == "sdpa-b4" ||
            mode == "sdpa-b32" || mode == "attn-combo";
 }
 inline bool int8_mode(const std::string& mode) {
-    return mode == "i8-sweep" || mode == "i8-gates" || mode == "i8-refine" || mode == "i8-tuned";
+    return mode == "i8-sweep" || mode == "i8-gates" || mode == "i8-refine" ||
+           mode == "i8-registers" || mode == "i8-tuned";
+}
+// Register pairing is GPU-layout dependent. Only replay it against a
+// reference velocity, never use it to advance a standalone generation.
+inline bool register_trial(const std::string& mode) {
+    return mode == "greg64v4" || mode == "greg128v4";
 }
 inline bool step_mode(const std::string& mode) {
-    return mode == "attn-steps" || mode == "i8-steps";
+    return mode == "attn-steps" || mode == "i8-steps" || mode == "i8-reg-steps";
 }
 inline int residual_calls = 0, vector_gates = 0;
 inline void int8_residual(const int8_t* x, const float* xs, const int8_t* w, const float* ws,
                           uint16_t* dst, const float* gate, int rows, int depth, int block);
 
 inline bool qkv_mode(const std::string& mode) {
-    return tokens::plan.mask || cache::plan.kind != cache::Kind::Off || int8_mode(mode) || mode == "i8-qkv" ||
-           mode == "qkv-sweep" || mode == "qkv-fused" || mode == "attn-combo";
+    return tokens::plan.mask || cache::plan.kind != cache::Kind::Off || int8_mode(mode) || register_trial(mode) ||
+           mode == "i8-qkv" || mode == "qkv-sweep" || mode == "qkv-fused" ||
+           mode == "sdpa-mass" || mode == "attn-combo";
 }
 inline bool uses_packed() {
     return experiment == "packed" || step_mode(experiment) ||
@@ -45,14 +52,15 @@ inline bool run_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, ui
                      int8_t* quant, float* scales, int rows, int keys, int block);
 
 inline void select(const std::string& name) {
+    if (register_trial(name)) throw std::runtime_error("Use i8-reg-steps to replay register gates");
     cache::plan = cache::parse(name);
     tokens::plan = tokens::parse(name);
     if (name != "replay" && name != "delta" && name != "delta-replay" && name != "control" && name != "rows" &&
         name != "tiles" && name != "tuned" && name != "gates" && name != "blocks" && name != "packed" && !step_mode(name) &&
         !attention_mode(name) && !qkv_mode(name))
         throw std::runtime_error("Expected --dit-experiment replay, control, rows, delta, delta-replay, tiles, tuned, gates, blocks, packed, "
-                                 "sdpa-sweep, sdpa-head, sdpa-b4, sdpa-b32, qkv-sweep, qkv-fused, attn-combo, attn-steps, "
-                                 "i8-sweep, i8-gates, i8-refine, i8-qkv, i8-tuned, i8-steps, cache-probe "
+                                 "sdpa-sweep, sdpa-mass, sdpa-head, sdpa-b4, sdpa-b32, qkv-sweep, qkv-fused, attn-combo, attn-steps, "
+                                 "i8-sweep, i8-gates, i8-registers, i8-refine, i8-qkv, i8-tuned, i8-steps, i8-reg-steps, cache-probe "
                                  "cache-{v,x,c,r1,r4,r8,r12}-STEPS or tokens-METHOD-EDGE-STEPS");
     experiment = name;
 }
@@ -186,7 +194,7 @@ inline void end_step(bool timing_pass = false) {
         if (step == 7) puts("[check] delta_samples=21");
     }
     if (step_mode(experiment)) return; // Each inner pass was already checked.
-    if (experiment == "i8-tuned") {
+    if (experiment == "i8-tuned" || register_trial(experiment)) {
         if (vector_gates != 32) throw std::runtime_error("Incomplete INT8 gate coverage");
         vector_gates = 0;
         if (step == 7 && !timing_pass) puts("[check] vector_gates=256");

@@ -104,7 +104,7 @@ inline bool int8_gate(const int8_t* x, const float* xs, const int8_t* w, const f
                         MTLSizeMake(128,1,1), true, x,xs,w,ws,dst,rows);
         return true;
     }
-    if ((experiment != "i8-gates" && experiment != "i8-refine") || step != 1) return false;
+    if ((experiment != "i8-gates" && experiment != "i8-refine" && experiment != "i8-registers") || step != 1) return false;
     if (rows != 8664) throw std::runtime_error("Unexpected INT8 gate input");
     constexpr Int8Tile cases[] = {
         {"base"}, {"gu2",64,64,4}, {"gu4",64,64,4}, {"gu16",64,64,4}, {"gu32",64,64,4},
@@ -112,10 +112,18 @@ inline bool int8_gate(const int8_t* x, const float* xs, const int8_t* w, const f
     };
     auto apply = [&](Int8Tile t, uint16_t* out) {
         const char* name = t.rows ? t.name : "gate_paired_grouped";
-        metal::dispatch(name, MTLSizeMake(12288/64,(rows+63)/64,1),
+        const int height = t.rows ? t.rows : 64;
+        metal::dispatch(name, MTLSizeMake(12288/64,(rows+height-1)/height,1),
                         MTLSizeMake(t.rows ? t.groups*32 : 128,1,1), true, x,xs,w,ws,out,rows);
     };
-    if (experiment == "i8-refine") {
+    if (experiment == "i8-registers") {
+        constexpr Int8Tile registers[] = {
+            {"base"}, {"greg64",64,64,4}, {"greg64v4",64,64,4}, {"greg64x8",64,64,8},
+            {"greg128",128,64,8}, {"greg128v4",128,64,8}, {"greg128x4",128,64,4},
+            {"gdual64",64,64,4}, {"gdual128",128,64,4}, {"repeat"}
+        };
+        sweep_int8(registers,"gate",block,dim,dst,size_t(rows)*12288,false,apply);
+    } else if (experiment == "i8-refine") {
         constexpr Int8Tile more[] = {
             {"base"}, {"guvec",64,64,4}, {"guvec4",64,64,4}, {"guvec8",64,64,4},
             {"guv2p4",64,64,4}, {"guv2p16",64,64,4}, {"guv2fix",64,64,4}, {"repeat"}
@@ -135,6 +143,13 @@ inline void packed_gate(const int8_t* x, const float* xs, const int8_t* w, const
         if (tokens::plan.mask) {
             if (m != tokens::plan.rows(step,block,true)) throw std::runtime_error("Wrong MLP token count");
             tokens::gate_rows += m;
+        }
+        if (register_trial(experiment)) {
+            if (m != 8664 || block != vector_gates++) throw std::runtime_error("Unexpected register gate");
+            const int height = experiment == "greg64v4" ? 64 : 128;
+            metal::dispatch(experiment.c_str(), MTLSizeMake(12288/64,(m+height-1)/height,1),
+                            MTLSizeMake(height*2,1,1), true, x,xs,w,ws,dst,m);
+            return;
         }
         if (int8_mode(experiment) && int8_gate(x,xs,w,ws,dst,m,block)) return;
     }

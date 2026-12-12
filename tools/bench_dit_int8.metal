@@ -141,3 +141,76 @@ I8_GATE("guv2p16",4, 16, false, 2);
 I8_GATE("guv2fix",4,  8, true, 2);
 #undef I8_GATE
 #endif
+
+#ifdef QWEN_TENSOR_INT8
+// A paired panel places matching gate/up channels 64 columns apart.
+// On the measured M5 Max these can be in the same lane of one cooperative
+// tensor. Check the coordinates before using that device-specific pairing.
+// Missing stores fail the poisoned-output comparison in the replay.
+template<int pair, int vec, class T>
+inline void write_gate_pair(thread T& g, thread T& u, device const float* xs, device const float* ws,
+                            device ushort* dst, int row, int col, int rows) {
+    #pragma clang fp reassociate(off)
+    constexpr int n = 12288;
+    #pragma unroll
+    for (ushort i = 0; i < g.get_capacity(); i += vec) {
+        if ((i & pair) || i + pair + vec > g.get_capacity()) continue;
+        if (!g.is_valid_element(i) || !u.is_valid_element(i + pair)) continue;
+        auto a = g.get_multidimensional_index(i);
+        auto b = u.get_multidimensional_index(i + pair);
+        int m = row + a[1], c = col + a[0];
+        if (m >= rows || a[1] != b[1] || a[0] + vec > 64 || a[0] % vec ||
+            b[0] != a[0] + (pair ? 64 : 0)) continue;
+        float scale = xs[m];
+        #pragma unroll
+        for (ushort j = 0; j < vec; ++j) {
+            float gate = (float(g[i+j]) * scale) * ws[c+j];
+            float up = (float(u[i+pair+j]) * scale) * ws[n+c+j];
+            dst[m*n+c+j] = pack(silu(gate) * up);
+        }
+    }
+}
+
+// A zero pair offset uses two independent 64-column products. Both
+// cooperative tensors use the same coordinates. All cases keep INT32 sums.
+template<int bm, int groups, int pair, int vec>
+kernel void register_gate(device int8_t* x BUF(0), device const float* xs BUF(1),
+                          device int8_t* w BUF(2), device const float* ws BUF(3),
+                          device ushort* dst BUF(4), constant int& rows BUF(5), uint2 tile GROUP) {
+    constexpr int depth = 4096, n = 12288, width = pair ? 128 : 64;
+    constexpr uint panel = 8, cols = n / 64;
+    uint linear = tile.y * cols + tile.x;
+    uint first = linear / (panel * cols) * panel;
+    uint height = min(panel, (uint(rows)+bm-1)/bm - first);
+    uint pos = linear % (panel * cols);
+    int row = (first + pos % height) * bm, col = (pos / height) * 64;
+    using Matrix = tensor<device int8_t, dextents<int, 2>, tensor_inline>;
+    auto a = Matrix(x, dextents<int, 2>(depth, rows)).slice(0, row);
+    auto weights = Matrix(w, dextents<int, 2>(depth, 2*n));
+    auto b = weights.slice(0, 2*col);
+    matmul2d<matmul2d_descriptor(bm,width,dynamic_extent,false,true), execution_simdgroups<groups>> op;
+    auto g = op.template get_destination_cooperative_tensor<decltype(a), decltype(b), int>();
+    op.run(a,b,g);
+    if constexpr (pair) {
+        write_gate_pair<pair,vec>(g,g,xs,ws,dst,row,col,rows);
+    } else {
+        auto b2 = weights.slice(0, 2*col+64);
+        auto u = op.template get_destination_cooperative_tensor<decltype(a), decltype(b2), int>();
+        op.run(a,b2,u);
+        write_gate_pair<0,vec>(g,u,xs,ws,dst,row,col,rows);
+    }
+}
+#define REG_GATE(name, m, sg, p, v) \
+    template [[host_name(name)]] kernel void register_gate<m,sg,p,v>( \
+        device int8_t*, device const float*, device int8_t*, device const float*, device ushort*, \
+        constant int&, uint2)
+REG_GATE("greg64",     64, 4, 16, 1);
+REG_GATE("greg64v4",   64, 4, 16, 4);
+REG_GATE("greg64x8",   64, 8,  8, 4);
+REG_GATE("greg128",   128, 8, 16, 1);
+REG_GATE("greg128v4", 128, 8, 16, 4);
+REG_GATE("greg128x4", 128, 4, 16, 4);
+REG_GATE("gdual64",    64, 4,  0, 4);
+REG_GATE("gdual128",  128, 4,  0, 4);
+#undef REG_GATE
+#endif
