@@ -8,6 +8,8 @@
 #include <string>
 #include <vector>
 
+#include "bench_dit_delta.h"
+
 struct QwenDiTBlock;
 
 namespace throughput {
@@ -41,10 +43,10 @@ inline bool run_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, ui
                      int8_t* quant, float* scales, int rows, int keys, int block);
 
 inline void select(const std::string& name) {
-    if (name != "replay" && name != "control" && name != "rows" && name != "tiles" && name != "tuned" &&
-        name != "gates" && name != "blocks" && name != "packed" && !step_mode(name) &&
+    if (name != "replay" && name != "delta" && name != "delta-replay" && name != "control" && name != "rows" &&
+        name != "tiles" && name != "tuned" && name != "gates" && name != "blocks" && name != "packed" && !step_mode(name) &&
         !attention_mode(name) && !qkv_mode(name))
-        throw std::runtime_error("Expected --dit-experiment replay, control, rows, tiles, tuned, gates, blocks, packed, "
+        throw std::runtime_error("Expected --dit-experiment replay, control, rows, delta, delta-replay, tiles, tuned, gates, blocks, packed, "
                                  "sdpa-sweep, sdpa-head, sdpa-b4, sdpa-b32, qkv-sweep, qkv-fused, attn-combo, attn-steps, "
                                  "i8-sweep, i8-gates, i8-refine, i8-qkv, i8-tuned or i8-steps");
     experiment = name;
@@ -146,11 +148,15 @@ inline size_t projection = 0;
 inline int step = -1;
 
 inline void observe(const char* name, const int8_t* codes, const float* scales, int rows, int k) {
-    if (step < 0 || experiment != "rows") return;
+    if (step < 0 || (experiment != "rows" && experiment != "delta")) return;
     size_t slot = projection % counts.size();
     if (projection >= history.size() || std::strcmp(names[slot], name) ||
         rows != 8664 || k != (slot == 3 ? 12288 : 4096))
         throw std::runtime_error("Unexpected image projection order or shape");
+    if (experiment == "delta") {
+        delta::observe(projection++,step,name,codes,k);
+        return;
+    }
     auto& prev = history[projection++];
     auto& hits = counts[slot];
     hipDeviceSynchronize();
@@ -171,6 +177,11 @@ inline void observe(const char* name, const int8_t* codes, const float* scales, 
 }
 
 inline void end_step(bool timing_pass = false) {
+    if (experiment == "delta-replay") {
+        if (delta::replayed != delta::blocks.size()) throw std::runtime_error("Missing delta replay");
+        delta::replayed = 0;
+        if (step == 7) puts("[check] delta_samples=21");
+    }
     if (step_mode(experiment)) return; // Each inner pass was already checked.
     if (experiment == "i8-tuned") {
         if (vector_gates != 32) throw std::runtime_error("Incomplete INT8 gate coverage");
@@ -207,6 +218,12 @@ inline void end_step(bool timing_pass = false) {
         if (replaced != 32) throw std::runtime_error("Expected 32 specialized gate/up products per step");
         replaced = 0;
         if (step == 7) puts("[check] gate_up_square=256");
+    }
+    if (experiment == "delta") {
+        if (projection != history.size()) throw std::runtime_error("Incomplete delta sample");
+        delta::finish(step);
+        projection = 0;
+        return;
     }
     if (experiment != "rows") return;
     if (projection != history.size()) throw std::runtime_error("Incomplete projection sample");

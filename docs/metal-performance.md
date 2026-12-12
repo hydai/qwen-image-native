@@ -21,6 +21,7 @@ All experiments below have M5 Max measurements. A matched M4 run is still open. 
 | [11 · Paired gate/up](#experiment-11--paired-gateup) | Adjacent 64-channel panels, 32-block replay and coalesced weight upload | The grouped 64×128 paired tile reduced median matched gate time by 14.94% and matched block time by 3.63%. |
 | [12 · Attention layouts and QKV fusion](#experiment-12--attention-layouts-and-qkv-fusion) | Full-length BF16 SDPA and fused W8A8 projection, RMSNorm and RoPE | Grouped QKV fusion saved 9.62–10.27% in matched operator trials. The eight matched steps saved 3.23% with fusion and 0.10% with the best repeatable SDPA layout. |
 | [13 · INT8 projection stores](#experiment-13--int8-projection-stores) | Cooperative register output, tile order, SIMD groups and adjacent output channels | Processing four channels per thread saved 10.51–11.00% in attention output and 5.63–6.47% in MLP down in matched tests. Keep the fused QKV kernel from experiment 12. |
+| [14 · Exact INT8 deltas](#experiment-14--exact-int8-deltas) | Temporal and spatial matches, per-row differences and grouped reductions | No unchanged 64×128 tile in either input. Reordering skipped at most 3.09% of a sampled projection. Keep ordinary W8A8 multiplication. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -909,4 +910,70 @@ done
 "$bin" "${args[@]}" --dit-experiment i8-steps --out-png "$out/i8-steps-2.png" \
     --json-out "$out/i8-steps-2.json" > "$out/i8-steps-2.log" 2>&1
 python3 tools/analyze_sdpa.py "$out"/*.log --pairs "$out/pairs" --trial i8-tuned
+```
+
+## Experiment 14 · exact INT8 deltas
+
+Can a smaller unit of reuse recover enough integer products to help when whole rows never repeat in experiment 9? Both probes use the ordinary W8A8 projections with `--metal-latency-trial`, 1824×1216 and eight steps on M5 Max. They leave the sampler on the original computation. Their process times include inspection or replay work and cannot measure generation latency.
+
+### Where exact reuse is possible
+
+`delta` scans the quantized inputs of QKV, attention output, gate/up and MLP down across all 32 image blocks. It compares each token with its previous step and separately with its left and upper neighbors in the current 114×76 grid, excluding boundaries. The Metal pass counts equal aligned groups from 1 to 256 codes and tests signed differences in 16 bits. An independent scalar check covers the first valid row, row 4,097 and the last row of each comparison. The probe retains 6.35 GiB of previous codes for one step.
+
+Each input supplied 47,695,527,936 pairs of codes across seven step transitions. Neither had an equal full row out of 7,762,944 or an equal 64-token × 128-channel tile out of 5,849,088, including partial tiles of 24 tokens. Each 128-code match occurred in attention output. Block zero accounted for 61,804 of 61,805 matches on Tokyo and 62,642 of 62,645 on Kyoto, out of 372,621,312 groups per input.
+
+The percentages below weight each input group by how many multiply-accumulates (MACs) it contributes. The four output widths are 12,288, 4,096, 24,576 and 4,096. MLP down also has three times the input depth. The estimates allow skipping every matching group independently at zero overhead. The first step contributes no temporal savings and is excluded from the temporal denominator.
+
+| Input | Temporal, single code | Temporal, 4 codes | Temporal, 128 codes | Left, 128 codes | Above, 128 codes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Tokyo, 62 prefix tokens | 3.2773% | 0.02747% | 0.00766% | 0.00112% | 0.00111% |
+| Kyoto, 157 prefix tokens | 3.3153% | 0.02665% | 0.00776% | 0.00120% | 0.00122% |
+
+Across steps, 3,602,837 differences on Tokyo and 3,542,197 on Kyoto exceeded signed INT8 range. These affected 6.98% and 7.01% of rows. Only 5,538 and 2,974 whole tiles, respectively, fit in signed INT4, under 0.1% on each input.
+
+### Matched attention output replay
+
+`delta-replay` samples blocks 0, 16 and 31 on all seven transitions. The cache holds the last INT8 codes and the exact INT32 product for each sampled block (169.22 MiB per block). Reconstruct the new product as `X_prev W + (X_now − X_prev) W`. A row with any difference outside [−128, 127] uses a full product of its current codes. Apply current activation and weight scales, gating and residual rounding after reconstruction.
+
+* `dense` multiplies all differences with a 64×64 output tile and updates the cache.
+* `prefix` also buckets token rows by the length of their unchanged leading groups, gathers them and skips the common prefix of each tile. The last tile uses the remaining 24 rows.
+* `ranked` estimates the match frequency of each 128-channel group on the first transition. It permutes the input and weight channels together and uses that fixed ordering for steps 3–8. Each sampled block adds 16 MiB of permuted weights.
+
+The synchronized times include difference encoding, history updates, multiplication, scale conversion and the residual write. Grouped paths include CPU bucketing, the synchronization it needs and GPU gathering. Allocation, restoring the incoming residual, verification and one-time calibration are outside these intervals. Each case runs four times in rotating and reversed order. The reference per step and block averages the medians of two copies of the ordinary projection. Percent changes are medians of matched ratios across 18 step/block pairs per process, excluding calibration step 2. Positive values mean slower.
+
+| Run in execution order | Control (ms) | Dense delta | Prefix | Ranked | Duplicate control gap |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Tokyo 1 | 4.1492 | +19.56% | +38.02% | +37.82% | 2.53% |
+| Kyoto 1 | 4.2058 | +20.76% | +48.76% | +42.68% | 2.33% |
+| Kyoto 2 | 4.2773 | +21.92% | +53.06% | +44.63% | 2.50% |
+| Tokyo 2 | 4.3862 | +20.65% | +51.15% | +44.75% | 2.46% |
+
+None of the three candidates beat both controls in any of the 72 held-out comparisons per candidate. Calibration took an additional 1.64–5.64 ms per sampled block. In the natural order the grouped path skipped nothing. Ranking omitted 28,288 of 4,990,464 row groups on Tokyo and 29,120 on Kyoto across the 18 samples per run. All savings came from block zero, with a maximum at step 6 of 7,792/277,248 (2.81%) and 8,560/277,248 (3.09%) respectively.
+
+Each of the 1,008 timed candidate passes on real data (four processes × 21 samples × three cases × four repeats) matched all 35,487,744 direct INT32 products and every BF16 residual element. A separate self-test exercises overflow, partial and complete skips, including the tail. The scans and replays reproduced both control PNGs byte for byte. This verifies the original sampling trajectory and the sampled projection outputs. The candidates were never substituted for full-image generation.
+
+### Synthetic prefixes
+
+After the real replays, change the previous codes only, keeping step 8 block 31, the current input and the expected output fixed. Every row shares exactly the chosen number of leading groups. One byte changes by one in each remaining group. This removes overflow and fragmentation and measures the same `prefix` implementation with two controls. Synthetic cache preparation is outside the timer. Each point below counts how often the grouped projection beat both controls in four processes.
+
+| Share of K omitted | 0% | 12.5% | 25% | 37.5% | 50% | 62.5% | 75% | 87.5% | 100% |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Wins out of four | 0 | 0 | 0 | 0 | 2 | 4 | 3 | 4 | 4 |
+
+At 62.5% the grouped path saved 18.45–25.84%. Variation at 50% and 75% precludes an exact crossover estimate. Even the best real layer fell far short of the first point with any wins. Keep the experiment in the benchmark. No change to ordinary generation or claimed reduction in time to PNG.
+
+### Reproduction
+
+Use `make -j4 build/bench_dit_throughput` on the checkout with checkpoints and the prepared Tokyo input. Keep the JSON and PNG next to each log. For the second fixture use `build/kyoto-fox-wagasa-semi-realistic` as the reference directory and pass `--fixture kyoto` to the analyzer.
+
+```bash
+set -e
+out=$(mktemp -d build/dit-delta.XXXXXX)
+bin=./build/bench_dit_throughput
+args=(--mode generate --width 1824 --height 1216 --steps 8 --metal-latency-trial --ref-dir build/tokyo-1824)
+for run in delta-1 delta-replay-1 delta-replay-2; do
+    "$bin" "${args[@]}" --dit-experiment "${run%-*}" --out-png "$out/$run.png" \
+        --json-out "$out/$run.json" > "$out/$run.log" 2>&1
+done
+python3 tools/analyze_dit_delta.py "$out/delta-1.log" "$out"/delta-replay-*.log
 ```

@@ -599,7 +599,9 @@ struct QwenImage21DiT {
             if (!attention_quantized)
                 launch_convrot256_quant_i8_bf16(d_attn_o, d_x_q8, d_x_sc, M, DIM, st);
 #ifdef QWEN_METAL_THROUGHPUT_BENCH
-            if (!is_prefix && throughput::int8_mode(throughput::experiment))
+            if (!is_prefix && throughput::experiment == "delta-replay" && throughput::delta::sample(i))
+                throughput::delta::replay(d_x_q8, d_x_sc, B.d_w_out, B.d_s_out, d_act, g1, M, i);
+            else if (!is_prefix && throughput::int8_mode(throughput::experiment))
                 throughput::int8_residual(d_x_q8, d_x_sc, B.d_w_out, B.d_s_out, d_act, g1, M, DIM, i);
             else
 #endif

@@ -336,3 +336,4 @@ inline void replay(DiT& d, const float* latent, float sigma) {
 #include "bench_dit_blocks.h"
 #include "bench_dit_sdpa.h"
 #include "bench_dit_int8.h"
+#include "bench_dit_delta_replay.h"

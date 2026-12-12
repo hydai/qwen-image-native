@@ -458,7 +458,7 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
 #endif
 #ifdef QWEN_METAL_THROUGHPUT_BENCH
     if (steps != 8) throw std::runtime_error("The throughput benchmark requires eight steps.");
-    printf("[throughput] experiment=%s (replay, tiles, rows, gates, blocks, sdpa-sweep, qkv-sweep, "
+    printf("[throughput] experiment=%s (replay, tiles, rows, delta, delta-replay, gates, blocks, sdpa-sweep, qkv-sweep, "
            "attn-steps, i8-sweep, i8-gates, i8-refine, i8-qkv and i8-steps include probe costs)\n",
            throughput::experiment.c_str());
 #endif
