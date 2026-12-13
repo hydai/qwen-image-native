@@ -117,7 +117,7 @@ static void project(const void* x, const float* xs, const void* w, const float* 
         bool wide = op == GatedResidual && k == 12288 && n == 4096 && m > 512 && metal_uses_wide_down();
 #ifdef QWEN_METAL_COMBO_BENCH
         if (op == GatedResidual && k == 4096 && n == 4096 && m == 8664 &&
-            dit_pipeline::current == dit_pipeline::Full4) {
+            dit_pipeline::vector_output(dit_pipeline::current)) {
             groups("out_v4",n/64,(m+63)/64,128,x,xs,w,ws,out,second,m,k);
             return;
         }

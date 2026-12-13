@@ -38,7 +38,7 @@ void record_sdpa(int rows, int keys, int heads, int batches) {
 #endif
 static const char* store_name(Mode m, int i) {
 #ifdef QWEN_METAL_COMBO_BENCH
-    if (i == 1 && m == Full4) return "out_v4";
+    if (i == 1 && vector_output(m)) return "out_v4";
 #endif
     if (i == 2) return gate_kernel(m);
     if (i == 3 && down_kernel(m)) return down_kernel(m);
@@ -51,7 +51,7 @@ void prepare() {
     if (@available(macOS 26.0, *)) {
         auto& c = ctx();
 #ifdef QWEN_METAL_COMBO_BENCH
-        if (!supports_threadgroup(@"rotate_heads",256)) fail(@"Missing head-major quantizer");
+        if (!token_stores && !supports_threadgroup(@"rotate_heads",256)) fail(@"Missing head-major quantizer");
 #endif
         for (int m = 0; m < Count; ++m) {
 #if !defined(QWEN_METAL_STORE_BENCH) && !defined(QWEN_METAL_STRIDE_BENCH) && !defined(QWEN_METAL_KEYS_BENCH)
@@ -195,7 +195,8 @@ void end_image() {
     if (prefix_qkv != 32 || prefix_gate != 31) fail(@"Unexpected fused prefix coverage");
 #ifdef QWEN_METAL_COMBO_BENCH
     if (head_sdpa != head_rotate || token_sdpa != token_rotate ||
-        head_sdpa+token_sdpa != forwards*calls/4 || scalar_down || vector_out != vector_gate)
+        head_sdpa+token_sdpa != forwards*calls/4 || scalar_down ||
+        (token_stores ? (head_sdpa != 0 || vector_gate > vector_out) : vector_out != vector_gate))
         fail(@"Incomplete fused layout coverage");
     if (step == 7 && forwards == (paired ? replay_passes : 8))
         printf("[combo] prefix_qkv=%d prefix_gate=%d token=%d heads=%d rotate_out=%d rotate_heads=%d "

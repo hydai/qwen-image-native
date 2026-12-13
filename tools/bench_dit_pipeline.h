@@ -38,7 +38,7 @@ inline constexpr const char* names[] = {"base", "simd", "cap", "fixed", "all"};
 #endif
 inline std::string experiment;
 inline Mode selected = Base, current = Base;
-inline bool sweep = false, paired = false;
+inline bool sweep = false, shifted = false, paired = false;
 inline int step = 0, samples = 0, forwards = 0;
 #ifdef QWEN_METAL_STRIDE_BENCH
 // Diagnostic runs need both layouts. Fresh launches allocate only the
@@ -49,10 +49,18 @@ inline bool need_dense(bool gate) { return paired || !padded(selected,gate); }
 inline constexpr int rounds = 4;
 inline constexpr int cases = Count + 1; // Include a duplicate default pipeline.
 
-inline void select(const std::string& name) {
+inline void select(std::string name) {
     if (!experiment.empty()) throw std::runtime_error("Select only one pipeline experiment");
     experiment = name;
-    sweep = name == "sweep" || name == "sweep-shift";
+#ifdef QWEN_METAL_COMBO_BENCH
+    // Keep the family prefix in the manifest and use the same replay
+    // schedule and dispatch checks for both groups of five kernels.
+    token_stores = name.rfind("token-",0) == 0;
+    if (token_stores) name.erase(0,6);
+    names = token_stores ? token_names : head_names;
+#endif
+    shifted = name == "sweep-shift";
+    sweep = name == "sweep" || shifted;
     if (sweep) return;
 #ifdef QWEN_METAL_COMBO_BENCH
     if (name == "triplets") { paired = true; return; }
@@ -69,12 +77,14 @@ inline void select(const std::string& name) {
         }
     }
     std::string options;
-    for (auto name : names) options += std::string(name) + ", ";
-    options += "sweep, sweep-shift or ";
 #ifdef QWEN_METAL_COMBO_BENCH
-    options += "triplets";
+    for (auto mode : head_names) options += std::string(mode) + ", ";
+    options += "sweep, sweep-shift, triplets, ";
+    for (auto mode : token_names) options += std::string("token-") + mode + ", ";
+    options += "token-sweep, token-sweep-shift or token-triplets";
 #else
-    options += "steps-<candidate>";
+    for (auto mode : names) options += std::string(mode) + ", ";
+    options += "sweep, sweep-shift or steps-<candidate>";
 #endif
     throw std::runtime_error("Expected --pipeline-experiment " + options);
 }
@@ -85,7 +95,7 @@ void end_image();
 void measure(int block, int round, int slot, int index, double wall_ms);
 
 inline bool sample(int block) {
-    return sweep && block % 8 == (step + (experiment == "sweep-shift" ? 4 : 0)) % 8;
+    return sweep && block % 8 == (step + (shifted ? 4 : 0)) % 8;
 }
 
 // Use an ordinary block to produce the reference. Each replay restores the

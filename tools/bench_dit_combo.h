@@ -1,12 +1,22 @@
 #pragma once
+#include <array>
 #include <cstdint>
 #include <cstring>
 
 namespace dit_pipeline {
-// Use the same fused QKV, prefix and weights in all five configurations.
-enum Mode { Base, Heads, Down4, Combined, Full4, Count };
-inline constexpr const char* names[] = {"base","heads","down4","combined","full4"};
-inline bool head_major(Mode m) { return m == Heads || m == Combined || m == Full4; }
+// Both studies compare a single change, down4, the two together and
+// all three vector stores. Only the first study changes the SDPA layout.
+enum Mode { Base, Single, Down4, Combined, Full4, Count };
+inline constexpr std::array<const char*,Count> head_names = {"base","heads","down4","combined","full4"};
+inline constexpr std::array<const char*,Count> token_names = {"base","out4","down4","resid4","stores4"};
+inline bool token_stores = false;
+inline auto names = head_names;
+inline bool head_major(Mode m) {
+    return !token_stores && (m == Single || m == Combined || m == Full4);
+}
+inline bool vector_output(Mode m) {
+    return m == Full4 || (token_stores && (m == Single || m == Combined));
+}
 inline const char* gate_kernel(Mode m) {
     return m == Full4 ? "guvec4" : "gate_paired_grouped";
 }

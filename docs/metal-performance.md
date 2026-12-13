@@ -42,6 +42,7 @@ All experiments below have M5 Max measurements. A matched M4 run is still open. 
 | [32 · DiT weight row spacing](#experiment-32--dit-weight-row-spacing) | Fixed K views and 256-byte gaps in fused QKV and paired gate/up | Padding won 5/8 fresh PNG pairs but lost 6/8 matched DiT steps and cost 288 MiB. Keep the original layout. |
 | [33 · SDPA key and value alignment](#experiment-33--sdpa-key-and-value-alignment) | Dense K/V, zero mask and masked 32, 64 or 128-row alignment | The 32-row alignment won 3/4 PNG pairs at higher GPU frequencies. All padded SDPA medians were slower in both sweeps. Keep the original layout. |
 | [34 · Head-major attention with fused projection stores](#experiment-34--head-major-attention-with-fused-projection-stores) | Head-major SDPA and four-channel projection stores on the generation prefix | Full4 saved 5.06% in matched DiT time and won 4/6 PNG groups. The median saving was 0.872 s. Keep it experimental. |
+| [35 · Token-major attention with four-channel INT8 stores](#experiment-35--token-major-attention-with-four-channel-int8-stores) | Attention output and MLP down stores, with and without gate/up on the original SDPA graph | Both residuals saved 2.60% in matched DiT time. Each candidate won 3/6 PNG groups and took longer on average. Keep the original stores. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -3052,4 +3053,150 @@ for order in acf fca cfa afc fac caf FM; do
     python3 -B tools/analyze_dit_sustained.py "$out/fresh/$order" --json-out "$out/fresh/$order/summary.json"
 done
 python3 -B tools/bench_dit_combo.py "$out" --json-out "$out/trial.json"
+```
+
+## Experiment 35 · Token-major attention with four-channel INT8 stores
+
+[Experiment 34](#experiment-34--head-major-attention-with-fused-projection-stores) changed the attention layout alongside the projection kernels. Do the two residual stores improve performance on the original token-major graph? How much does changing gate/up add?
+
+**Keep the original stores in generation.** The two residual changes saved 2.60% on the matched trajectory. Adding gate/up reduced that saving to 2.11%. Each candidate won three of six launch-to-PNG comparisons, and both took longer on average.
+
+All five settings use the same M5 Max executable on macOS 26.7.3. They keep the Tokyo seed-42 fixture at 1824×1216, eight steps, W8A8, the latency trial and the fused prefix with 32 QKV and 31 gate/up calls. Every image block uses grouped QKV, one BF16 MPSGraph SDPA call for 32 heads, 8,664 queries, 8,726 keys and the original `rotate_out` quantizer. The candidates reuse [experiment 13](#experiment-13--int8-projection-stores) kernels. Each thread handles four adjacent output channels in the affected epilogue. Weight order, tile dimensions and the number of matrix products stay fixed.
+
+| Case | `--pipeline-experiment` | Four-channel stores |
+| --- | --- | --- |
+| b | `token-base` | None, fused control |
+| o | `token-out4` | Attention output (`out_v4`) |
+| w | `token-down4` | Wide MLP down (`down_v4`) |
+| r | `token-resid4` | Both residual projections |
+| v | `token-stores4` | Both residuals and paired gate/up (`guvec4`) |
+
+### Block replays
+
+Two sweeps sampled all 32 blocks once each, four steps apart. For every sample we restored the residual before each replay, rotated through four orders with a duplicate control, and compared the BF16 Q, K, V, attention, SwiGLU and residual tensors byte for byte. All 1,536 replays matched. Each sweep recorded 1,024 token-major SDPA calls including the normal forwards, 1,024 `rotate_out` calls, 384 each for `out_v4` and `down_v4`, 128 for `guvec4` and zero head-major calls.
+
+Each cell reports the first and shifted sweeps. For each block take the median of four trials per setting and average the two control medians. The table shows medians across blocks. Gap is the absolute difference between controls relative to their average. Positive percentages mean less time. Operator profiling adds synchronization.
+
+| Metric | Base ms | Gap % | o % | w % | r % | v % |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Block wall | 70.853 / 94.379 | 1.54 / 1.45 | +0.75 / -0.23 | +0.61 / +0.75 | +1.50 / +0.23 | +2.12 / +1.75 |
+| SDPA | 26.780 / 37.138 | 1.61 / 2.44 | -0.10 / +0.43 | -0.74 / -0.35 | -0.01 / -0.66 | +0.15 / -1.07 |
+| H256 | 0.208 / 0.251 | 1.18 / 9.02 | +0.08 / -0.47 | +0.21 / -0.74 | +0.10 / +1.68 | +0.38 / +1.51 |
+| Out | 3.387 / 4.581 | 1.63 / 2.70 | +11.61 / +10.72 | -0.28 / -0.15 | +10.78 / +10.89 | +11.25 / +10.67 |
+| Gate/up | 17.326 / 23.417 | 0.93 / 1.12 | -0.08 / -0.24 | -0.07 / -1.10 | -0.09 / -0.75 | +2.10 / +1.41 |
+| Down | 9.706 / 12.739 | 0.82 / 1.00 | +0.40 / -0.46 | +6.99 / +6.41 | +6.38 / +5.81 | +6.71 / +5.96 |
+| QKV + out + gate/up + down | 39.437 / 53.415 | 1.67 / 1.49 | +1.39 / +0.17 | +2.16 / +1.14 | +2.94 / +1.57 | +3.84 / +3.27 |
+
+In both sweeps o beat both controls on the output kernel in all 32 blocks. The corresponding down kernel wins for w were 30 and 29. For total block time r beat both controls in 20 and 13 blocks, while v won in 22 and 20. The following comparisons hold the other store changes fixed. Wins here count direct comparisons within a block.
+
+| Trial / control | Metric | Saved (%) | Wins / 32 |
+| --- | ---: | ---: | ---: |
+| r / o | down | +6.47 / +6.05 | 32 / 28 |
+| r / o | wall | +1.22 / +0.84 | 20 / 18 |
+| r / w | out | +11.08 / +11.49 | 32 / 31 |
+| r / w | attention | +1.81 / +1.33 | 20 / 21 |
+| r / w | wall | +0.45 / +0.44 | 19 / 20 |
+| v / r | gate | +2.05 / +1.53 | 29 / 23 |
+| v / r | mlp | +1.45 / +1.10 | 27 / 25 |
+| v / r | wall | +0.80 / +0.41 | 22 / 18 |
+
+### Matched DiT steps
+
+We supplied the same latent and cached text prefix to b, r and v. After three warm-ups, we ran three cyclic orders per step and reversed direction on alternate steps. Every arm occupies every position once at each step. All 554,496 FP32 velocity elements matched on each comparison. Only b advanced Euler. Each total sums the eight per-step means of three timed forwards. The clock includes GPU completion and excludes warm-ups, output checks and Euler updates.
+
+| Mode | Time (s) | GPU MHz | 10⁹ cycles | Time saved (%) | Wins / 8 | Cycle savings (%) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| base | 27.8775 | 978.2 | 27.1375 | — | — | — |
+| resid4 | 27.1519 | 959.7 | 25.9439 | +2.60 | 6 | +4.40 |
+| stores4 | 27.2883 | 972.9 | 26.4104 | +2.11 | 4 | +2.68 |
+
+Adding gate/up to r changed DiT time by +0.50% and estimated active cycles by +1.80%. It won 4/8 steps on time. Splitting by position and omitting each step in turn gives the following savings.
+
+| Trial / control | First (%) | Middle (%) | Last (%) | Leave one step out (%) |
+| --- | ---: | ---: | ---: | ---: |
+| r / b | +1.01 | +5.01 | +1.82 | +1.95 ~ +3.43 |
+| v / b | +3.94 | -4.07 | +6.36 | +0.40 ~ +2.97 |
+| v / r | +2.96 | -9.55 | +4.62 | -1.74 ~ +0.79 |
+
+The matched trajectory and 18 fresh comparison processes supplied 1,687 system-wide macmon readings at a requested 500 ms interval. The longest interval was 596.7 ms. GPU MHz is weighted by active time. The cycle estimates integrate frequency times active fraction and include any other GPU clients. The range for v relative to b with both endpoints shifted by up to 250 ms was +2.57% to +2.80% saved.
+
+### Launch through PNG
+
+We ran all six launch orders, each followed or preceded by its reverse. Each setting appeared twice in each position. Every image used a new process with shared OS file cache and no application warm-up, profiling or validation. All five MPS upsampling stages and the native VAE bottleneck attention were active. Timing starts before launch and ends at the PNG save marker. Exit includes teardown. Each cell lists b, r and v in that fixed order.
+
+| Order | PNG (s) | DiT (s) | GPU MHz | DiT (10⁹ cycles) |
+| --- | ---: | ---: | ---: | ---: |
+| rvb | 31.011 / 39.072 / 35.270 | 26.234 / 27.551 / 27.792 | 914.6 / 864.4 / 895.6 | 23.882 / 23.549 / 24.740 |
+| bvr | 29.787 / 27.001 / 28.255 | 25.732 / 22.930 / 24.204 | 913.7 / 1035.1 / 973.1 | 23.315 / 23.533 / 23.375 |
+| vbr | 25.457 / 27.942 / 26.604 | 21.755 / 23.668 / 22.910 | 1096.1 / 1023.5 / 1020.1 | 23.622 / 24.062 / 23.241 |
+| rbv | 27.521 / 25.271 / 26.661 | 23.610 / 21.349 / 22.869 | 1010.2 / 1122.2 / 1017.4 | 23.704 / 23.796 / 23.055 |
+| brv | 24.858 / 26.194 / 26.155 | 21.076 / 22.440 / 22.348 | 1128.0 / 1037.9 / 1037.9 | 23.628 / 23.114 / 23.039 |
+| vrb | 27.378 / 26.955 / 24.677 | 23.481 / 22.899 / 20.870 | 1004.7 / 1014.6 / 1116.0 | 23.360 / 23.022 / 23.127 |
+
+Means over six launches per setting
+
+| Mode | Setup (s) | DiT (s) | MHz | 10⁹ cycles | VAE (s) | PNG (s) | Exit (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| base | 1.010 | 23.6478 | 1011.2 | 23.5852 | 2.670 | 27.6685 | 27.700 |
+| resid4 | 2.126 | 23.4727 | 1016.3 | 23.5128 | 2.766 | 28.7393 | 28.775 |
+| stores4 | 1.402 | 23.4991 | 1010.0 | 23.4296 | 2.685 | 27.9373 | 27.967 |
+
+Within each group, subtract the candidate from the control. The percentage divides the average difference by the control mean.
+
+| Trial / control | Metric | Mean saved | Median saved | Saved (%) | Wins / 6 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| r / b | PNG (s) | -1.0708 | -0.4572 | -3.87 | 3 |
+| r / b | DiT (s) | +0.1751 | -0.3671 | +0.74 | 3 |
+| r / b | DiT (10⁹ cycles) | +0.0724 | +0.1200 | +0.31 | 3 |
+| v / b | PNG (s) | -0.2688 | -0.1438 | -0.97 | 3 |
+| v / b | DiT (s) | +0.1487 | -0.2074 | +0.63 | 3 |
+| v / b | DiT (10⁹ cycles) | +0.1556 | +0.3070 | +0.66 | 4 |
+| v / r | PNG (s) | +0.8020 | +0.6884 | +2.79 | 4 |
+| v / r | DiT (s) | -0.0264 | -0.0748 | -0.11 | 3 |
+| v / r | DiT (10⁹ cycles) | +0.0833 | +0.1163 | +0.35 | 4 |
+
+The setup cost of the first group dominates the mean. In rvb, setup took 8.028 s for r, 3.889 s for v and 1.559 s for b. We kept every launch. Dropping just this group would turn the PNG losses into mean savings of 0.327 s for r and 0.529 s for v. Removing any other single group leaves both candidates slower on average. With all six groups, the median pair took 0.457 s longer for r and 0.144 s longer for v.
+
+All three PNG wins for each candidate coincided with a higher active GPU frequency than b. The fresh DiT cycle estimates fell by 0.31% for r and 0.66% for v, well below the matched replay savings. Changing gate/up on top of the two residuals helped that kernel in both sweeps, yet the full DiT time increased by 0.50% in replay and 0.11% in fresh processes.
+
+Keep r for kernel studies. A direct comparison of r and v against their head-major equivalents on the same latents would isolate the layout contribution. The control's mean launch time changed substantially between experiments 34 and 35, so comparing the two separate averages would confound the layout with run conditions.
+
+### Distance to ten seconds
+
+The fastest of 18 launches was vrb position 1 (v) at 24.677 s through PNG, including 20.870 s of DiT. Holding other work at 3.807 s leaves 6.193 s for DiT. That requires 3.37× the throughput and allows at most 24.19 ms per image block across 256 blocks.
+
+On the control, the three affected projections together accounted for 42.84% of block time, averaging the two sweep medians. Even removing their entire cost from the fastest b launch would project to 15.83 s. Halving both SDPA and all four projections on the fastest overall run projects to 14.74 s using the control shares. Treat these as estimates since the profiles include extra waits and clock speeds vary.
+
+Using the [experiment 8](#experiment-8--dit-throughput) counts of 967.5 trillion INT8 and 317.1 trillion BF16 operations, even giving the projections the *entire* DiT budget would require 156.2 TOPS. The best repeated-tile INT8 median in that study was 120.5 TOPS. The BF16 attention products alone would need 51.2 TFLOPS if given the same budget. Neither calculation includes softmax, activation functions or quantization. These are workload estimates. The earlier microbenchmark cannot establish a hardware ceiling.
+
+### Verification and reproduction
+
+All 23 Tokyo PNGs matched the reference, including both production shader-loading paths. A single launch of each took 27.621 s with shader source and 28.902 s with the compiled library. Both r and v matched the Kyoto reference with 157 prefix tokens under Metal API Validation. The clean production executables, Metal source and precompiled library matched `973c88f` byte for byte. All 40 offline tests and three Metal suites passed. The new modes are confined to `bench_dit_combo`. The unprefixed modes still run experiment 34.
+
+Use Bash, Python 3.11 or newer, macmon, the macOS 26 SDK, and the prepared fixtures on M5 Max.
+
+```bash
+set -e
+unset MTL_DEBUG_LAYER
+make -j4 build/bench_dit_combo build/qwen_image_native build/qwen_image_native_metallib
+python3 -B -m unittest discover -s tools -p 'test_*.py'
+out=$(mktemp -d build/dit-combo.XXXXXX)
+args=(--mode generate --width 1824 --height 1216 --steps 8 --metal-latency-trial --dit-fused)
+for mode in stores4 resid4; do
+    MTL_DEBUG_LAYER=1 ./build/bench_dit_combo "${args[@]}" --pipeline-experiment "token-$mode" \
+        --ref-dir build/kyoto-fox-wagasa-semi-realistic --out-png "$out/kyoto-$mode.png"
+    cmp "$out/kyoto-$mode.png" build/kyoto-fox-wagasa-semi-realistic.png
+done
+for mode in sweep sweep-shift; do
+    ./build/bench_dit_combo "${args[@]}" --pipeline-experiment "token-$mode" --ref-dir build/tokyo-1824 \
+        --out-png "$out/$mode.png" --json-out "$out/$mode.json" > "$out/$mode.log" 2>&1
+    python3 -B tools/analyze_dit_pipeline.py --combo "$out/$mode.log" --json-out "$out/$mode-summary.json"
+done
+MTL_DEBUG_LAYER=1 make test-metal
+python3 -B tools/bench_dit_combo.py "$out" --tokens --capture
+for order in rvb bvr vbr rbv brv vrb FM; do
+    python3 -B tools/bench_dit_sustained.py "$out/fresh/$order" --order "$order" --interval 500
+    python3 -B tools/analyze_dit_sustained.py "$out/fresh/$order" --json-out "$out/fresh/$order/summary.json"
+done
+python3 -B tools/bench_dit_combo.py "$out" --tokens --json-out "$out/trial.json"
 ```

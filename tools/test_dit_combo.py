@@ -2,20 +2,23 @@
 from itertools import permutations
 import unittest
 
-from analyze_dit_pipeline import COMBO_ARMS, TRIPLET, blocks, check_pipelines, matched_steps, summarize
-from bench_dit_combo import ORDERS, compare
+from analyze_dit_pipeline import (
+    COMBO_ARMS, TOKEN_ARMS, TOKEN_TRIPLET, TRIPLET, blocks, check_pipelines, matched_steps, summarize,
+)
+from bench_dit_combo import ORDERS, TOKEN_ORDERS, compare
 from bench_dit_sustained import CASES, COMBOS
 from test_dit_pipeline import sweep_records
 
 
-def combo_states():
+def combo_states(tokens=False):
     lines = []
-    for name in ("base", "heads", "down4", "combined", "full4"):
+    modes = ("base", "out4", "down4", "resid4", "stores4") if tokens else ("base", "heads", "down4", "combined", "full4")
+    for name in modes:
         kernels = (
             "qkv_local_grouped",
-            "out_v4" if name == "full4" else "project_int8",
-            "guvec4" if name == "full4" else "gate_paired_grouped",
-            "project_int8_wide_down" if name in ("base", "heads") else "down_v4",
+            "out_v4" if name in ("out4", "resid4", "stores4", "full4") else "project_int8",
+            "guvec4" if name in ("stores4", "full4") else "gate_paired_grouped",
+            "project_int8_wide_down" if name in ("base", "heads", "out4") else "down_v4",
         )
         for i, kernel in enumerate(kernels):
             lines.append(f"[pipeline-state] mode={name} kernel={kernel} simd=32 max=1024 "
@@ -55,6 +58,49 @@ class ComboTests(unittest.TestCase):
         self.assertAlmostEqual(pair["pct"], -600 / 74)
         self.assertEqual(pair["median_saved"], 2)
         self.assertEqual(pair["saved"], -2)
+
+    def test_token_launches(self):
+        self.assertCountEqual(TOKEN_ORDERS, ["".join(p) for p in permutations("brv")])
+        for first, second in zip(TOKEN_ORDERS[::2], TOKEN_ORDERS[1::2]):
+            self.assertEqual(first, second[::-1])
+        for arm, name in zip("bowrv", ("base", "out4", "down4", "resid4", "stores4")):
+            mode = "token-" + name
+            self.assertEqual(CASES[arm], ("bench_dit_combo", "--dit-fused", "--pipeline-experiment", mode))
+            data = (combo_states(True) + "token=256 heads=0 rotate_out=256 rotate_heads=0 "
+                    f"out_v4={256 if arm in 'orv' else 0} guvec4={256 if arm == 'v' else 0} "
+                    f"down_v4={256 if arm in 'wrv' else 0}\n"
+                    f"[pipeline] mode={mode} forwards=8 samples=0 projections=1024\n")
+            check_pipelines(data, mode, combo=True)
+            for bad in ("heads=", "rotate_out=", "out_v4=", "guvec4=", "down_v4=", "kernel=out_v4"):
+                with self.assertRaises(ValueError):
+                    check_pipelines(data.replace(bad, bad + "1", 1), mode, combo=True)
+            with self.assertRaises(ValueError):
+                check_pipelines(data.replace("token-", ""), name, combo=True)
+
+    def test_token_triplets(self):
+        log, elapsed = steps()
+        log = log.replace("combined", "resid4").replace("full4", "stores4")
+        marker = (combo_states(True) + "token=2400 heads=0 rotate_out=2400 rotate_heads=0 "
+                  "out_v4=1600 guvec4=800 down_v4=1600\n"
+                  "[pipeline] mode=token-triplets forwards=75 samples=0 projections=9600\n")
+        check_pipelines(marker + log, "token-triplets", combo=True)
+        result = matched_steps(log, "token-triplets", elapsed)
+        for key, expected in zip(TOKEN_TRIPLET, (0.8, 0.72, 0.64)):
+            self.assertAlmostEqual(result["totals"][key], expected)
+        with self.assertRaises(ValueError):
+            matched_steps(log.replace("resid4", "combined", 1), "token-triplets", elapsed)
+
+    def test_token_sweeps(self):
+        for shift, mode in ((0, "token-sweep"), (4, "token-sweep-shift")):
+            data = (combo_states(True) + "token=1024 heads=0 rotate_out=1024 rotate_heads=0 "
+                    "out_v4=384 guvec4=128 down_v4=384\n" +
+                    f"[pipeline] mode={mode} forwards=8 samples=32 projections=4096\n" +
+                    sweep_records(shift, TOKEN_ARMS).replace("wall=21", "wall=21 rotate=0.5"))
+            check_pipelines(data, mode, combo=True)
+            rows = blocks(data, shift, TOKEN_ARMS)
+            self.assertEqual(summarize(rows, TOKEN_ARMS)["attention"]["reference_ms"], 4.5)
+            with self.assertRaises(ValueError):
+                check_pipelines(data.replace("guvec4=128", "guvec4=384"), mode, combo=True)
 
     def test_launches(self):
         for arm, expected in zip("ahdcf", ("base", "heads", "down4", "combined", "full4")):

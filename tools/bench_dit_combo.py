@@ -1,27 +1,30 @@
 """Measure a fused DiT trajectory and compare all six fresh launch orders on the Tokyo fixture."""
 import argparse
+from itertools import combinations
 import json
 from pathlib import Path
 import re
 from statistics import mean, median
 import time
 
-from analyze_dit_pipeline import TRIPLET, analyze as pipeline
+from analyze_dit_pipeline import TOKEN_TRIPLET, TRIPLET, analyze as pipeline
 from analyze_dit_sustained import analyze as sustained, check_samples, require, window
-from bench_dit_sustained import COMBOS, FILES, PREFIXES, TOKYO, Monitor, digest, timed, write
+from bench_dit_sustained import COMBOS, FILES, PREFIXES, TOKENS, TOKYO, Monitor, digest, timed, write
 
 ORDERS = ("acf", "fca", "cfa", "afc", "fac", "caf")
+TOKEN_ORDERS = ("rvb", "bvr", "vbr", "rbv", "brv", "vrb")
 INTERVAL = 500
 
 
-def capture(folder, bins):
+def capture(folder, bins, tokens=False):
     exe = bins / "bench_dit_combo"
     binary = digest(exe)
     fixture = Path("build/tokyo-1824")
     require(all(digest(fixture / k) == v for k, v in FILES.items()), "Changed Tokyo fixture")
     cmd = [
         exe, "--mode", "generate", "--ref-dir", fixture, "--width", "1824", "--height", "1216",
-        "--steps", "8", "--metal-latency-trial", "--dit-fused", "--pipeline-experiment", "triplets",
+        "--steps", "8", "--metal-latency-trial", "--dit-fused", "--pipeline-experiment",
+        "token-triplets" if tokens else "triplets",
         "--out-png", folder / "steps.png", "--json-out", folder / "steps.json",
     ]
     folder.mkdir(parents=True, exist_ok=False)
@@ -35,9 +38,9 @@ def capture(folder, bins):
     write(folder / "events.json", dict(binary=binary, inputs=FILES, events=events))
 
 
-def matched(folder):
+def matched(folder, tokens=False):
     series = pipeline(folder / "steps.log", combo=True)
-    require(series["mode"] == "triplets", "Expected the matched triplet experiment")
+    require(series["mode"] == ("token-triplets" if tokens else "triplets"), "Expected the matched triplet experiment")
     info = json.loads((folder / "events.json").read_text())
     metadata = json.loads((folder / "steps.json").read_text())
     samples = [json.loads(s) for s in (folder / "samples.jsonl").read_text().splitlines()]
@@ -61,7 +64,7 @@ def matched(folder):
     # A macmon sample covers the preceding interval. Also shift each endpoint
     # by half a period in both directions to check sensitivity to that boundary.
     for step in series["steps"]:
-        for arm in TRIPLET:
+        for arm in (TOKEN_TRIPLET if tokens else TRIPLET):
             passes = [t for t in step["intervals"] if t["slot"] >= 0 and t["mode"] == arm]
             spans = [window(samples, t["start"], t["end"]) for t in passes]
             active = mean(t["seconds"] * t["active"] for t in spans)
@@ -89,10 +92,11 @@ def compare(rows, control, trial, metrics):
     return result
 
 
-def fresh(folder, binary):
+def fresh(folder, binary, tokens=False):
+    cases = TOKENS if tokens else COMBOS
     rows = []
     end = None
-    for order in ORDERS:
+    for order in (TOKEN_ORDERS if tokens else ORDERS):
         path = folder / order
         data = json.loads((path / "runs.json").read_text())
         require(data["order"] == order and data["blocks"] == 1 and data["interval"] == INTERVAL
@@ -103,7 +107,7 @@ def fresh(folder, binary):
         row = dict(order=order, samples=result["samples"], ac=result["ac_all"], max_interval=result["max_interval"])
         for run in result["runs"]:
             d = run["dit"]
-            row[COMBOS[run["case"]]] = dict(
+            row[cases[run["case"]]] = dict(
                 name=run["name"], png=run["png"], wall=run["wall"], setup=run["setup"], te=run["te"],
                 seconds=d["seconds"], mhz=d["mhz"], mcycles=d["mcycles"], vae=run["vae"]["seconds"],
             )
@@ -111,11 +115,11 @@ def fresh(folder, binary):
     return rows
 
 
-def analyze(folder):
-    replay = matched(folder / "matched")
-    runs = fresh(folder / "fresh", replay["binary"])
+def analyze(folder, tokens=False):
+    replay = matched(folder / "matched", tokens)
+    runs = fresh(folder / "fresh", replay["binary"], tokens)
     effects = {}
-    for control, trial in (("base", "combined"), ("base", "full4"), ("combined", "full4")):
+    for control, trial in combinations(TOKEN_TRIPLET if tokens else TRIPLET, 2):
         effects[f"{trial}_vs_{control}"] = dict(
             steps=compare(replay["steps"], control, trial, ("seconds", "mcycles", "early", "late")),
             launches=compare(runs, control, trial, ("setup", "seconds", "mcycles", "vae", "png", "wall")),
@@ -126,16 +130,17 @@ def analyze(folder):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path, help="Directory containing matched and fresh subdirectories")
+    parser.add_argument("--tokens", action="store_true", help="Use token-major SDPA in all three arms")
     parser.add_argument("--capture", action="store_true", help="Record just the matched trajectory")
     parser.add_argument("--bin-dir", type=Path, default=Path("build"))
     parser.add_argument("--json-out", type=Path)
     args = parser.parse_args()
     if args.capture:
-        capture(args.folder / "matched", args.bin_dir)
-        report = matched(args.folder / "matched")
+        capture(args.folder / "matched", args.bin_dir, args.tokens)
+        report = matched(args.folder / "matched", args.tokens)
         print("Matched seconds", report["totals"])
     else:
-        report = analyze(args.folder)
+        report = analyze(args.folder, args.tokens)
         for name, pair in report["effects"].items():
             print(name)
             for group, key in (("steps", "seconds"), ("launches", "seconds"), ("launches", "png")):

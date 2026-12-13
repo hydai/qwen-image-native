@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 from statistics import mean, median
 
-from bench_dit_sustained import COMBOS, KEYS, PIPELINES, STORES, STRIDES, TOKYO, digest, write
+from bench_dit_sustained import COMBOS, KEYS, PIPELINES, STORES, STRIDES, TOKENS, TOKYO, digest, write
 
 MODES = tuple(PIPELINES.values())
 ARMS = (*MODES, "repeat")
@@ -14,7 +14,9 @@ STORE_ARMS = (*STORES.values(), "repeat")
 STRIDE_ARMS = (*STRIDES.values(), "repeat")
 KEY_ARMS = (*KEYS.values(), "repeat")
 COMBO_ARMS = (*COMBOS.values(), "repeat")
+TOKEN_ARMS = (*TOKENS.values(), "repeat")
 TRIPLET = ("base", "combined", "full4")
+TOKEN_TRIPLET = ("base", "resid4", "stores4")
 KERNELS = ("qkv_local_grouped", "project_int8", "gate_paired_grouped", "project_int8_wide_down")
 PROJECTIONS = ("qkv", "out", "gate", "down")
 METRICS = (*PROJECTIONS, "projections", "sdpa", "wall")
@@ -70,30 +72,36 @@ def check_keys(log, target, sweep, steps):
     require(log.splitlines().count(marker) == log.count("[keys]") == 1, "Invalid SDPA pitches or dispatches")
 
 
-def check_combo(log, target, sweep):
+def check_combo(log, target, sweep, tokens=False):
     # Each reference forward has 32 image attention calls. Block replays
     # add four passes per arm on 32 samples, including a duplicate base.
-    if sweep:
-        token, heads, extra, down = 640, 384, 128, 384
-    elif target == "triplets":
-        # 3 warm-ups and 72 timed passes. Each layout gets 25 forwards.
-        token, heads, extra, down = 800, 1600, 800, 1600
+    def count(*modes):
+        if sweep:
+            return len(modes) * 4 * 32 + (8 * 32 + 4 * 32 if "base" in modes else 0)
+        if target == "triplets":
+            # Three warm-ups and 72 timed passes. Each arm gets 25 forwards.
+            arms = TOKEN_TRIPLET if tokens else TRIPLET
+            return sum(m in arms for m in modes) * 25 * 32
+        return int(target in modes) * 8 * 32
+
+    if tokens:
+        token, heads = count(*TOKENS.values()), 0
+        out, gate, down = count("out4", "resid4", "stores4"), count("stores4"), count("down4", "resid4", "stores4")
     else:
-        heads = 256 if target in ("heads", "combined", "full4") else 0
-        token = 256 - heads
-        extra = 256 if target == "full4" else 0
-        down = 256 if target in ("down4", "combined", "full4") else 0
+        token, heads = count("base", "down4"), count("heads", "combined", "full4")
+        out = gate = count("full4")
+        down = count("down4", "combined", "full4")
     marker = (
         f"[combo] prefix_qkv=32 prefix_gate=31 token={token} heads={heads} rotate_out={token} "
-        f"rotate_heads={heads} out_v4={extra} guvec4={extra} down_v4={down}"
+        f"rotate_heads={heads} out_v4={out} guvec4={gate} down_v4={down}"
     )
     require(log.splitlines().count(marker) == log.count("[combo]") == 1, "Invalid fused SDPA or store coverage")
 
 
-def pipeline_arms(stores, stride, keys, combo=False):
+def pipeline_arms(stores, stride, keys, combo=False, tokens=False):
     require(sum((stores, stride, keys, combo)) <= 1, "Conflicting pipeline experiments")
     if combo:
-        return COMBO_ARMS
+        return TOKEN_ARMS if tokens else COMBO_ARMS
     if keys:
         return KEY_ARMS
     if stride:
@@ -102,14 +110,16 @@ def pipeline_arms(stores, stride, keys, combo=False):
 
 
 def check_pipelines(log, mode, stores=False, stride=False, keys=False, combo=False):
-    sweep = mode in ("sweep", "sweep-shift")
-    steps = mode.startswith("steps-")
-    target = mode.removeprefix("steps-")
-    triplets = combo and mode == "triplets"
-    modes = pipeline_arms(stores, stride, keys, combo)[:-1]
+    tokens = combo and mode.startswith("token-")
+    raw = mode.removeprefix("token-") if tokens else mode
+    sweep = raw in ("sweep", "sweep-shift")
+    steps = raw.startswith("steps-")
+    target = raw.removeprefix("steps-")
+    triplets = combo and raw == "triplets"
+    modes = pipeline_arms(stores, stride, keys, combo, tokens)[:-1]
     require(sweep or triplets or (not (combo and steps) and target in modes[int(steps) :]), "Unknown pipeline mode")
     if combo:
-        check_combo(log, target, sweep)
+        check_combo(log, target, sweep, tokens)
     else:
         require("[combo]" not in log, "Unexpected fused layout instrumentation")
     if stores:
@@ -131,11 +141,11 @@ def check_pipelines(log, mode, stores=False, stride=False, keys=False, combo=Fal
     require(len(lines) == log.count("[pipeline-state]") == len(expected) * 4, "Incomplete pipeline states")
     for i, line in enumerate(lines):
         name, kernel = expected[i // 4], KERNELS[i % 4]
-        if name == "full4" and i % 4 == 1:
+        if name in ("full4", "out4", "resid4", "stores4") and i % 4 == 1:
             kernel = "out_v4"
-        if name in ("gate4", "both4", "full4") and i % 4 == 2:
+        if name in ("gate4", "both4", "full4", "stores4") and i % 4 == 2:
             kernel = "guvec4"
-        if name in ("down4", "both4", "down1", "combined", "full4") and i % 4 == 3:
+        if name in ("down4", "both4", "down1", "combined", "full4", "resid4", "stores4") and i % 4 == 3:
             kernel = "tgwide" if name == "down1" else "down_v4"
         if name == "view" and i % 4 in (0, 2):
             kernel = "qkv_view" if i % 4 == 0 else "gate_view"
@@ -168,7 +178,7 @@ def blocks(log, shift, arms=ARMS):
     lines = re.findall(r"^\[pipeline-block\] (.+)$", log, re.M)
     n = len(arms)
     fields_expected = (*PROJECTIONS, "sdpa", "wall")
-    if arms == COMBO_ARMS:
+    if arms in (COMBO_ARMS, TOKEN_ARMS):
         fields_expected += ("rotate",)
     require(len(lines) == 32 * 4 * n, "Missing block records")
     output = []
@@ -192,7 +202,7 @@ def blocks(log, shift, arms=ARMS):
                     "Invalid timing",
                 )
                 row["projections"] = sum(row[k] for k in PROJECTIONS)
-                if arms == COMBO_ARMS:
+                if arms in (COMBO_ARMS, TOKEN_ARMS):
                     row["attention"] = row["sdpa"] + row["rotate"] + row["out"]
                     row["mlp"] = row["gate"] + row["down"]
                 subtotal = row["projections"] + row["sdpa"] + row.get("rotate", 0)
@@ -208,7 +218,7 @@ def blocks(log, shift, arms=ARMS):
 
 def summarize(rows, arms=ARMS):
     summary = {}
-    for metric in METRICS + (("rotate", "attention", "mlp") if arms == COMBO_ARMS else ()):
+    for metric in METRICS + (("rotate", "attention", "mlp") if arms in (COMBO_ARMS, TOKEN_ARMS) else ()):
         data = {arm: [r["ms"][arm][metric] for r in rows] for arm in arms}
         controls = list(zip(data["base"], data["repeat"]))
         ref = [mean(pair) for pair in controls]
@@ -238,8 +248,8 @@ def down_width(rows):
 def matched_steps(log, target, elapsed):
     # In the three-way diagnostic, read the expected order as rotations
     # of a fixed list, independently of the native slot arithmetic.
-    triple = target == "triplets"
-    arms = TRIPLET if triple else ("base", target)
+    triple = target in ("triplets", "token-triplets")
+    arms = TOKEN_TRIPLET if target == "token-triplets" else TRIPLET if triple else ("base", target)
     width = 9 if triple else 4
     warm = len(arms)
     lines = re.findall(
@@ -376,13 +386,15 @@ def analyze(path, stores=False, stride=False, keys=False, combo=False):
             "Expected eight W8A8 image steps with the default quantizer",
         )
     check_pipelines(log, mode, stores, stride, keys, combo)
-    if mode == "triplets":
+    if mode in ("triplets", "token-triplets"):
         return dict(mode=mode, **matched_steps(log, mode, meta["dit_step_ms"]))
     if mode.startswith("steps-"):
         return dict(mode=mode, **matched_steps(log, mode[6:], meta["dit_step_ms"]))
-    require(mode.startswith("sweep"), "Use analyze_dit_sustained.py for fresh processes")
-    arms = pipeline_arms(stores, stride, keys, combo)
-    results = blocks(log, 4 if mode == "sweep-shift" else 0, arms)
+    tokens = combo and mode.startswith("token-")
+    raw = mode.removeprefix("token-") if tokens else mode
+    require(raw.startswith("sweep"), "Use analyze_dit_sustained.py for fresh processes")
+    arms = pipeline_arms(stores, stride, keys, combo, tokens)
+    results = blocks(log, 4 if raw == "sweep-shift" else 0, arms)
     report = dict(mode=mode, blocks=results, summary=summarize(results, arms))
     if keys:
         report["keys_vs_mask"] = keys_vs_mask(results)
@@ -403,14 +415,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
     family = parser.add_mutually_exclusive_group()
-    family.add_argument("--combo", action="store_true", help="Check fused head-major SDPA and INT8 stores")
+    family.add_argument("--combo", action="store_true", help="Check fused SDPA layouts and INT8 stores")
     family.add_argument("--keys", action="store_true", help="Check bench_dit_keys layouts and graph counts")
     family.add_argument("--stride", action="store_true", help="Check bench_dit_stride kernels and prefix coverage")
     family.add_argument("--stores", action="store_true", help="Check bench_dit_stores kernels and prefix coverage")
     parser.add_argument("--json-out", type=Path)
     args = parser.parse_args()
     result = analyze(args.log, args.stores, args.stride, args.keys, args.combo)
-    if result["mode"] == "triplets":
+    if result["mode"] in ("triplets", "token-triplets"):
         for arm, seconds in result["totals"].items():
             wins = "" if arm == "base" else f", {result['wins'][arm]}/8 wins over base"
             print(f"{arm} {seconds:.4f} s{wins}")
