@@ -40,6 +40,7 @@ All experiments below have M5 Max measurements. A matched M4 run is still open. 
 | [30 · Head-major attention and INT8 projection stores](#experiment-30--head-major-attention-and-int8-projection-stores) | Four layouts on the same latent, then two series of fresh launches | Matched DiT time fell 3.97%. The combination won 6/8 PNG pairs. Keep both changes in the benchmark. |
 | [31 · Fused MLP projection stores](#experiment-31--fused-mlp-projection-stores) | Gate/up, down, both and a scalar specialized down control | Down saved 5.62–6.51% in isolation. Four-channel down won 6/8 fresh PNG pairs. Keep it experimental. |
 | [32 · DiT weight row spacing](#experiment-32--dit-weight-row-spacing) | Fixed K views and 256-byte gaps in fused QKV and paired gate/up | Padding won 5/8 fresh PNG pairs but lost 6/8 matched DiT steps and cost 288 MiB. Keep the original layout. |
+| [33 · SDPA key and value alignment](#experiment-33--sdpa-key-and-value-alignment) | Dense K/V, zero mask and masked 32, 64 or 128-row alignment | The 32-row alignment won 3/4 PNG pairs at higher GPU frequencies. All padded SDPA medians were slower in both sweeps. Keep the original layout. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -2738,4 +2739,167 @@ MTL_DEBUG_LAYER=1 ./build/bench_dit_stride --mode generate --ref-dir build/kyoto
 cmp "$out/kyoto.png" build/kyoto-fox-wagasa-semi-realistic.png
 python3 -B tools/bench_dit_sustained.py "$out/production" --order FM --interval 500
 python3 -B tools/analyze_dit_sustained.py "$out/production"
+```
+
+## Experiment 33 · SDPA key and value alignment
+
+[Experiment 12](#experiment-12--attention-layouts-and-qkv-fusion) padded the queries. Can MPSGraph run full BF16 attention faster if each K/V head ends on a multiple of 32, 64 or 128 rows? On the Tokyo seed-42 fixture, each of the 32 heads has 8,664 image queries and 8,726 valid keys (62 text and 8,664 image). All heads keep width 128 and the original key order.
+
+| Launch | `--pipeline-experiment` | Rows per K/V head | Masked rows | Extra K + V |
+| --- | --- | ---: | ---: | ---: |
+| 5 | `base` | 8,726 | No mask | 0 |
+| 6 | `mask` | 8,726 | 0 | 0 |
+| 7 | `keys32` | 8,736 | 10 | 160 KiB |
+| 8 | `keys64` | 8,768 | 42 | 672 KiB |
+| 9 | `keys128` | 8,832 | 106 | 1,696 KiB |
+
+Only `bench_dit_keys` instantiates the aligned QKV kernels. The prefix copy and fused QKV write directly into each head at the selected physical stride. The image offset within a head is always the real prefix length. There is no K/V repack. Each masked graph reuses a BF16 input of shape `[1, 1, 1, physical_rows]` with zero on the valid keys and negative infinity on the tail. The all-zero arm isolates the mask path. The table excludes that additional two-byte-per-row broadcast mask. Graphs are cached separately. Prefix computation, query rows, normalization, RoPE, output transpose, quantization and the entire MLP remain unchanged.
+
+### Matched blocks
+
+On an Apple M5 Max running macOS 26.7.3, the fused 1824×1216 W8A8 trial used all eight steps. Two sweeps visited every layer once each, with the sample step shifted by four in the second sweep. A reference pass provided the expected tensors. The benchmark replayed each sampled block in four rotated and reversed rounds of all five cases plus a duplicate original. Each sweep observed 512 original SDPA encodes and 128 per candidate, including the 256 ordinary image blocks.
+
+The replay filled K/V storage with the finite BF16 bit pattern `0x4141` before each timed block. All 1,536 replays preserved the guard regions and matched all valid K/V elements per head, including the prefix. Q, attention output, SwiGLU and the outgoing residual matched byte for byte. The profiler synchronizes individual operations. Block wall time includes dispatch and waits.
+
+Each cell lists the first and shifted sweep. The control per block is the mean of the two original medians. The gap is their absolute difference divided by that mean. We report medians across 32 blocks. Positive savings favor the candidate. Wins require beating both controls.
+
+| Metric | Mode | Base (ms) | Gap (%) | Saved (%) | Wins / 32 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| SDPA | mask | 26.63 / 36.87 | 1.81 / 1.60 | -0.47 / -0.63 | 5 / 9 |
+| SDPA | keys32 | 26.63 / 36.87 | 1.81 / 1.60 | -0.20 / -0.52 | 11 / 7 |
+| SDPA | keys64 | 26.63 / 36.87 | 1.81 / 1.60 | -0.89 / -0.88 | 7 / 6 |
+| SDPA | keys128 | 26.63 / 36.87 | 1.81 / 1.60 | -1.07 / -1.76 | 6 / 6 |
+| QKV | mask | 7.85 / 14.00 | 0.45 / 4.74 | -0.04 / -1.11 | 13 / 10 |
+| QKV | keys32 | 7.85 / 14.00 | 0.45 / 4.74 | -0.22 / -3.47 | 9 / 9 |
+| QKV | keys64 | 7.85 / 14.00 | 0.45 / 4.74 | +0.01 / +0.75 | 10 / 11 |
+| QKV | keys128 | 7.85 / 14.00 | 0.45 / 4.74 | -0.03 / -2.63 | 10 / 8 |
+| Block wall | mask | 70.76 / 97.34 | 1.23 / 1.91 | -0.35 / -0.41 | 4 / 11 |
+| Block wall | keys32 | 70.76 / 97.34 | 1.23 / 1.91 | -0.54 / -1.56 | 11 / 6 |
+| Block wall | keys64 | 70.76 / 97.34 | 1.23 / 1.91 | -0.60 / -0.38 | 8 / 6 |
+| Block wall | keys128 | 70.76 / 97.34 | 1.23 / 1.91 | -1.05 / -1.81 | 3 / 7 |
+
+Holding the mask path fixed, the following comparisons measure the effect of changing the physical length. Wins compare each candidate directly against the all-zero mask on the same sampled block.
+
+| Against the zero mask | Saved (%) | Wins / 32 |
+| --- | ---: | ---: |
+| keys32 SDPA | +0.53 / +0.13 | 18 / 17 |
+| keys32 Block wall | -0.04 / -0.82 | 16 / 14 |
+| keys64 SDPA | +0.01 / -0.22 | 16 / 16 |
+| keys64 Block wall | +0.31 / +0.25 | 18 / 17 |
+| keys128 SDPA | -0.48 / -1.07 | 13 / 13 |
+| keys128 Block wall | -0.51 / -0.48 | 13 / 14 |
+
+### Whole DiT steps
+
+We selected `keys32` in advance to test the shortest padded layout. We also measured `mask` to isolate the cost of supplying a mask. The initial mask run won seven steps with a frequency advantage, so we added one repeat and a separate set of fresh launches. Each process runs two warm-ups, filling the dense prefix cache on the first. It then runs both settings twice per step on the same latent. The order alternates between ABBA and BAAB, with A the original. The time below sums the two-pass means over eight steps, from the start of image forward through GPU completion. Only the original advances Euler. All 96 timed passes and six warm-ups agreed on every one of the 554,496 FP32 velocity elements at their respective steps.
+
+| Mode | Base (s) | Trial (s) | Saved (%) | Wins / 8 | Base MHz | Trial MHz | Cycle savings (%) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| keys32 | 29.9449 | 29.5950 | +1.17 | 5 | 846.5 | 865.8 | -0.86 |
+| mask | 29.5552 | 28.6028 | +3.22 | 7 | 815.1 | 841.5 | +0.22 |
+| mask-repeat | 30.4067 | 29.6267 | +2.57 | 6 | 825.2 | 849.4 | -0.22 |
+
+The three trajectories and sixteen timed fresh launches produced 1,921 system-wide macmon samples at a requested 500 ms interval. The longest gap was 583.6 ms. We weight frequency by active time and estimate active cycles by integrating frequency times active fraction over each interval. This includes other GPU clients. For keys32, shifting the measurement windows by ±250 ms gave a range of -1.57% to -0.12% in estimated cycle savings, including the original windows.
+
+In 17 of the 18 step wins the trial also had a higher active GPU frequency. For keys32, the trial saved 3.60% of time in ABBA and cost 1.26% in BAAB. Each order covers four different steps, so the split cannot isolate an order effect. The mask trials saved time in both orders. Their estimated total GPU energy increased by 0.94% and 1.79%.
+
+### Fresh launches
+
+We discarded one complete eight-process series because process 3 had a 131 ms gap between elapsed time measured by the parent and the process timer. The analyzer requires a gap below 100 ms. All eight PNGs matched. We kept those records separate and repeated the full order with the same threshold.
+
+In that repeat all eight PNG hashes and process timers passed, but GPU samples during the last DiT pass had a 1.832 s gap. We report the launch timings separately. The original averaged 27.453 s through PNG and keys32 averaged 26.915 s with 2/4 wins. The fastest was the first original at 19.431 s, with 16.185 s in DiT. This gives a more optimistic DiT budget of 6.754 s at fixed overhead. We excluded that series from the tables, paired results and GPU estimates. We did not interpolate missing samples.
+
+After the mask follow-up, the same benchmark executable completed a new set of eight Tokyo processes with continuous telemetry in order `57757557`. Each setting ran first in two pairs. Each adjacent pair includes one original and one `keys32`. Processes shared the OS file cache. Each prepared its own graph. Profiling, warm-up and validation were off. All five VAE MPS upsampling stages and native VAE mid attention were enabled. PNG covers launch through the save marker. Exit includes teardown.
+
+| Run | Setup (s) | DiT (s) | GPU MHz | Billion cycles | VAE (s) | PNG (s) | Exit (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 01-5 | 0.862 | 28.5964 | 819.7 | 23.291 | 2.941 | 32.780 | 32.81 |
+| 02-7 | 0.898 | 25.6992 | 919.9 | 23.510 | 2.894 | 29.889 | 29.92 |
+| 03-7 | 0.901 | 25.8066 | 914.8 | 23.423 | 3.011 | 30.069 | 30.10 |
+| 04-5 | 0.922 | 26.2252 | 900.4 | 23.469 | 3.068 | 30.648 | 30.68 |
+| 05-7 | 1.074 | 27.7945 | 861.7 | 23.772 | 3.085 | 32.498 | 32.54 |
+| 06-5 | 1.370 | 27.4013 | 869.0 | 23.634 | 3.081 | 32.257 | 32.29 |
+| 07-5 | 0.863 | 29.1608 | 816.4 | 23.704 | 3.088 | 33.421 | 33.45 |
+| 08-7 | 0.826 | 28.6956 | 831.1 | 23.720 | 3.128 | 32.942 | 32.97 |
+
+Mask-only follow-up
+
+| Run | Setup (s) | DiT (s) | GPU MHz | Billion cycles | VAE (s) | PNG (s) | Exit (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 01-5 | 1.268 | 28.7043 | 835.9 | 23.875 | 3.285 | 33.639 | 33.68 |
+| 02-6 | 1.021 | 29.7331 | 842.5 | 24.939 | 3.307 | 34.422 | 34.45 |
+| 03-6 | 0.916 | 30.7903 | 817.3 | 25.081 | 2.997 | 35.033 | 35.06 |
+| 04-5 | 0.833 | 25.9697 | 915.0 | 23.557 | 3.046 | 30.164 | 30.19 |
+| 05-6 | 0.859 | 26.0392 | 919.3 | 23.856 | 2.989 | 30.212 | 30.24 |
+| 06-5 | 1.020 | 28.5003 | 845.8 | 23.707 | 3.212 | 33.333 | 33.44 |
+| 07-5 | 2.772 | 27.9377 | 854.5 | 23.643 | 3.170 | 34.442 | 34.47 |
+| 08-6 | 0.835 | 25.3368 | 942.6 | 23.732 | 2.972 | 29.471 | 29.50 |
+
+The mask follow-up ran in order `56656556`, changing only the mask path relative to its own original. We keep the two sets of four adjacent pairs separate. Each saving below is original minus trial.
+
+| Interval | Base | Keys32 | Mean saved | Median saved | Wins / 4 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Setup (s) | 1.0041 | 0.9245 | +0.0795 | +0.0290 | 3 |
+| DiT (s) | 27.8459 | 26.9990 | +0.8470 | +0.4419 | 3 |
+| DiT billion cycles | 23.5246 | 23.6062 | -0.0816 | -0.0769 | 1 |
+| VAE (s) | 3.0444 | 3.0294 | +0.0150 | +0.0216 | 2 |
+| PNG (s) | 32.2766 | 31.3494 | +0.9272 | +0.5290 | 3 |
+| Exit (s) | 32.3075 | 31.3825 | +0.9250 | +0.5300 | 3 |
+
+The mask-only confirmation series used its own controls.
+
+| Interval | Base | Mask | Mean saved | Median saved | Wins / 4 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Setup (s) | 1.4732 | 0.9077 | +0.5656 | +0.2043 | 3 |
+| DiT (s) | 27.7780 | 27.9748 | -0.1969 | +0.7161 | 2 |
+| DiT billion cycles | 23.6957 | 24.4019 | -0.7062 | -0.6062 | 0 |
+| VAE (s) | 3.1783 | 3.0663 | +0.1120 | +0.1239 | 3 |
+| PNG (s) | 32.8943 | 32.2845 | +0.6098 | +1.1689 | 2 |
+| Exit (s) | 32.9450 | 32.3125 | +0.6325 | +1.2150 | 2 |
+
+**Keep the original K/V layout and unmasked SDPA.** The 32-row alignment won three of four fresh PNG pairs and saved 0.927 s (2.87%) on average. In every win it also ran at a higher DiT frequency. Mean frequency rose from 851.4 to 881.8 MHz, while estimated active cycles rose 0.35%. The first pair contributed 2.892 s of the 3.709 s total savings. Both block sweeps put every padded SDPA median behind the original. Against the zero mask alone, keys32 saved just 0.53% and 0.13%, within the 1.81% and 1.60% gaps between duplicate controls.
+
+The zero mask saved 0.610 s through PNG on average but won only two pairs. Setup alone fell by 0.566 s on average, including a 1.936 s drop in the last pair. Mean DiT time increased by 0.197 s. All four pairs used more estimated active cycles. Neither trial provides consistent evidence that SDPA did less work.
+
+For keys32 the first two pairs saved +1.736 s on average through PNG. The last two saved +0.119 s. Omitting each pair in turn placed mean savings between +0.272 and +1.317 s. SDPA accounted for a median 38.38% and 37.74% of profiled control block time in the two sweeps.
+
+The fastest of the sixteen benchmark launches with continuous telemetry (fresh-mask/01-08-6) took 29.471 s through PNG, including 25.3368 s of DiT. Holding the other 4.134 s fixed leaves 5.866 s for DiT to hit 10 s. That requires a 76.8% cut in DiT time. As a sensitivity check, assigning SDPA its mean share from the two profiled sweeps and setting its duration to zero would still leave 19.83 s. The four projections took about 56.67% on the same basis. Halving both SDPA and projection times would give 17.47 s. An equal reduction in both would need to reach about 81.1%. Treat these as rough scenarios because synchronization and operating frequency differ between the sweeps and independent launches.
+
+### Verification and reproduction
+
+All 23 Tokyo PNGs used for the main analysis matched the reference, including two additional production launches with runtime-compiled and precompiled shaders. Under Metal API validation both `keys32` and `keys128` also matched the Kyoto reference. Its 157 text tokens bring the logical key length to 8,821, so both modes use 8,832 physical rows. The default production Metal compiler IR matched the parent after normalizing source paths and the template-local name of the QKV threadgroup array.
+
+Use the prepared fixtures, the macOS 26 SDK or newer, Bash, Python 3.11 or newer and macmon. The replay JSON totals include extra passes and checks. Use only independent launches for time to PNG. The commands below reproduce the retained comparisons. They omit the two series with invalid records.
+
+```bash
+set -e
+unset MTL_DEBUG_LAYER
+make -j4 build/bench_dit_keys build/qwen_image_native build/qwen_image_native_metallib
+python3 -B -m unittest discover -s tools -p 'test_*.py'
+out=$(mktemp -d build/dit-keys.XXXXXX)
+for mode in sweep sweep-shift steps-keys32 steps-mask; do
+    ./build/bench_dit_keys --mode generate --ref-dir build/tokyo-1824 \
+        --width 1824 --height 1216 --steps 8 --metal-latency-trial --dit-fused \
+        --pipeline-experiment "$mode" --json-out "$out/$mode.json" --out-png "$out/$mode.png" \
+        > "$out/$mode.log" 2>&1
+    python3 -B tools/analyze_dit_pipeline.py --keys "$out/$mode.log" --json-out "$out/$mode-summary.json"
+done
+MTL_DEBUG_LAYER=1 make test-metal
+for mode in keys32 keys128; do
+    MTL_DEBUG_LAYER=1 ./build/bench_dit_keys --mode generate --ref-dir build/kyoto-fox-wagasa-semi-realistic \
+        --width 1824 --height 1216 --steps 8 --metal-latency-trial --dit-fused \
+        --pipeline-experiment "$mode" --out-png "$out/kyoto-$mode.png"
+    cmp "$out/kyoto-$mode.png" build/kyoto-fox-wagasa-semi-realistic.png
+done
+python3 -B tools/bench_dit_sustained.py "$out/production" --order FM --interval 500
+python3 -B tools/analyze_dit_sustained.py "$out/production"
+./build/bench_dit_keys --mode generate --ref-dir build/tokyo-1824 \
+    --width 1824 --height 1216 --steps 8 --metal-latency-trial --dit-fused \
+    --pipeline-experiment steps-mask --json-out "$out/repeat.json" --out-png "$out/repeat.png" \
+    > "$out/repeat.log" 2>&1
+python3 -B tools/analyze_dit_pipeline.py --keys "$out/repeat.log"
+python3 -B tools/bench_dit_sustained.py "$out/fresh-mask" --order 56656556 --interval 500
+python3 -B tools/analyze_dit_sustained.py "$out/fresh-mask"
+python3 -B tools/bench_dit_sustained.py "$out/fresh" --order 57757557 --interval 500
+python3 -B tools/analyze_dit_sustained.py "$out/fresh" --json-out "$out/fresh-summary.json"
 ```

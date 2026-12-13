@@ -10,6 +10,9 @@ static constexpr const char* functions[] = {
 static Pipeline states[Count][4];
 static bool active;
 static int calls;
+#ifdef QWEN_METAL_KEYS_BENCH
+#include "bench_dit_keys_runtime.h"
+#endif
 
 #ifdef QWEN_METAL_STRIDE_BENCH
 static int prefix_qkv, prefix_gate, padded_qkv, padded_gate;
@@ -36,14 +39,16 @@ void prepare() {
     if (@available(macOS 26.0, *)) {
         auto& c = ctx();
         for (int m = 0; m < Count; ++m) {
-#if !defined(QWEN_METAL_STORE_BENCH) && !defined(QWEN_METAL_STRIDE_BENCH)
+#if !defined(QWEN_METAL_STORE_BENCH) && !defined(QWEN_METAL_STRIDE_BENCH) && !defined(QWEN_METAL_KEYS_BENCH)
             if (!sweep && m != Base && m != selected) continue;
 #endif
             for (int i = 0; i < 4; ++i) {
-#if defined(QWEN_METAL_STORE_BENCH) || defined(QWEN_METAL_STRIDE_BENCH)
+#if defined(QWEN_METAL_STORE_BENCH) || defined(QWEN_METAL_STRIDE_BENCH) || defined(QWEN_METAL_KEYS_BENCH)
                 // Prepare the same set in every process, including the control.
 #ifdef QWEN_METAL_STRIDE_BENCH
                 NSString* name = @(stride_name(Mode(m),i));
+#elif defined(QWEN_METAL_KEYS_BENCH)
+                NSString* name = @(i == 0 ? qkv_names[m] : functions[i]);
 #else
                 NSString* name = @(store_name(Mode(m),i));
 #endif
@@ -113,6 +118,12 @@ static Pipeline choose(const char* name, Pipeline original) {
 #else
     for (int i = 0; i < 4; ++i) {
         if (strcmp(name,functions[i])) continue;
+#ifdef QWEN_METAL_KEYS_BENCH
+        if (!active) {
+            prefix_qkv += i == 0;
+            prefix_gate += i == 2;
+        }
+#endif
 #ifdef QWEN_METAL_STRIDE_BENCH
         if (i == 0 || i == 2) {
             // The prefix runs once before begin_image. Paired diagnostics
@@ -142,6 +153,9 @@ void end_image() {
         fail(@"Incomplete projection coverage");
     active = false;
     ++forwards;
+#ifdef QWEN_METAL_KEYS_BENCH
+    check_keys();
+#endif
 #ifdef QWEN_METAL_STRIDE_BENCH
     if (prefix_qkv != 32 || prefix_gate != 31) fail(@"Unexpected fused prefix coverage");
     if (step == 7 && forwards == (paired ? 34 : 8))

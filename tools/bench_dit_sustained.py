@@ -28,7 +28,9 @@ PIPELINES = {"D": "base", "I": "simd", "C": "cap", "X": "fixed", "P": "all"}
 LAYOUTS = {"Q": "qkv-fused", "H": "attn-combo", "V": "i8-tuned", "J": "joint-layout"}
 STORES = {"O": "base", "G": "gate4", "W": "down4", "Y": "both4", "K": "down1"}
 STRIDES = {"0": "base", "1": "view", "2": "qkvpad", "3": "gatepad", "4": "bothpad"}
+KEYS = {"5": "base", "6": "mask", "7": "keys32", "8": "keys64", "9": "keys128"}
 CASES = {
+    **{k: ("bench_dit_keys", "--dit-fused", "--pipeline-experiment", v) for k, v in KEYS.items()},
     **{k: ("bench_dit_stride", "--dit-fused", "--pipeline-experiment", v) for k, v in STRIDES.items()},
     **{k: ("bench_dit_stores", "--dit-fused", "--pipeline-experiment", v) for k, v in STORES.items()},
     **{k: ("bench_dit_pipeline", "--dit-fused", "--pipeline-experiment", v) for k, v in PIPELINES.items()},
@@ -234,7 +236,8 @@ def main():
         "L normal TE, R read ahead, S file order, T file order with read-ahead, A adaptive, "
         "D default pipelines, I SIMD multiple, C cap 128, X fixed 128, P all three, "
         "O original MLP stores, G gate4, W down4, Y both4, K down1, "
-        "0 dense weights, 1 dense views, 2 QKV padding, 3 gate/up padding, 4 both padded",
+        "0 dense weights, 1 dense views, 2 QKV padding, 3 gate/up padding, 4 both padded, "
+        "5 dense SDPA, 6 zero mask, 7/8/9 masked K/V aligned to 32/64/128 rows",
     )
     parser.add_argument("--fresh-te", action="store_true", help="Use a fresh APFS TE clone per launch")
     parser.add_argument("--blocks", type=int, default=1)

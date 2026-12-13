@@ -409,8 +409,12 @@ struct QwenImage21DiT {
             }
         }
         realloc_buf(d_q,       (size_t)max_rows * DIM * sizeof(uint16_t));
-        realloc_buf(d_k_full,  (size_t)(S_prefix + M_img) * DIM * sizeof(uint16_t));
-        realloc_buf(d_v_full,  (size_t)(S_prefix + M_img) * DIM * sizeof(uint16_t));
+        int key_rows = S_prefix + M_img;
+#ifdef QWEN_METAL_KEYS_BENCH
+        key_rows = dit_pipeline::pitch(key_rows, dit_pipeline::sweep ? dit_pipeline::Keys128 : dit_pipeline::selected);
+#endif
+        realloc_buf(d_k_full,  (size_t)key_rows * DIM * sizeof(uint16_t));
+        realloc_buf(d_v_full,  (size_t)key_rows * DIM * sizeof(uint16_t));
         realloc_buf(d_attn_o,  (size_t)max_rows * DIM * sizeof(uint16_t));
 #ifdef QWEN_METAL_MLP_BENCH
         realloc_buf(d_swiglu, mlp_scratch_bytes(M_img, S_prefix));
@@ -584,10 +588,14 @@ struct QwenImage21DiT {
         constexpr bool grouped = false;
 #endif
         if (!is_prefix && !grouped) {
+            int pitch = Sk;
+#ifdef QWEN_METAL_KEYS_BENCH
+            pitch = dit_pipeline::pitch(Sk, dit_pipeline::current);
+#endif
             launch_copy_prefix_kv_headmajor(
                 d_pfx_k_cache + (size_t)i * S_prefix * DIM,
                 d_pfx_v_cache + (size_t)i * S_prefix * DIM,
-                d_k_full, d_v_full, HEADS, S_prefix, Sk, st);
+                d_k_full, d_v_full, HEADS, S_prefix, pitch, st);
         }
 
         // 1a. Attn QKV

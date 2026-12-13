@@ -65,7 +65,7 @@ inline ushort attention_bf16(int dot, float xs, float ws) {
 }
 
 template<bool grouped, bool shuffle, int vec = 1, uint panel = 8, bool fixed = false, int heads = 32,
-         int gap = 0, size_t... shape>
+         int kv_alignment = 1, int gap = 0, size_t... shape>
 kernel void attention_qkv(device int8_t* x BUF(0), device const float* xs BUF(1),
                           device int8_t* weights BUF(2), device const float* ws BUF(3),
                           device ushort* q BUF(4), device ushort* key BUF(5), device ushort* val BUF(6),
@@ -97,7 +97,12 @@ kernel void attention_qkv(device int8_t* x BUF(0), device const float* xs BUF(1)
     auto result = tensor<threadgroup int,Shape,tensor_inline>(sums,Shape());
     op.run(a,b,result);
     SYNC;
-    int start = !part ? h * rows : h * keys + keys - rows;
+    // A benchmark may leave masked rows at the end of each K/V head.
+    // The prefix and image still occupy the first "keys" rows.
+    int stride = keys;
+    if constexpr (kv_alignment > 1)
+        stride = ((keys + kv_alignment - 1) / kv_alignment) * kv_alignment;
+    int start = !part ? h * rows : h * stride + keys - rows;
     device ushort* dst = part ? key : q;
     device const float* norm = part ? knorm : qnorm;
     if constexpr (vec == 1) {

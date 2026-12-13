@@ -406,8 +406,19 @@ bool metal_bench_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, u
             MPSShape* qs = @[@(batches), @(heads/batches), @(sq), @(head_dim)];
             MPSShape* ks = @[@(batches), @(heads/batches), @(sk), @(head_dim)];
 #else
+#ifdef QWEN_METAL_KEYS_BENCH
+            if (head_major_output || heads != 32 || head_dim != 128) fail(@"Unexpected SDPA shape");
+            const int logical = sk;
+            const auto mode = dit_pipeline::current;
+            sk = dit_pipeline::pitch(logical,mode);
+            static Graph cache[dit_pipeline::Count]{};
+            static dit_pipeline::KeyMask masks[dit_pipeline::Count]{};
+            auto& [graph, qt, kt, vt, ot] = cache[mode];
+            auto& mask = masks[mode];
+#else
             static Graph cache[2]{};
             auto& [graph, qt, kt, vt, ot] = cache[head_major_output];
+#endif
             MPSShape* qs = @[@1, @(heads), @(sq), @(head_dim)];
             MPSShape* ks = @[@1, @(heads), @(sk), @(head_dim)];
 #endif
@@ -428,14 +439,30 @@ bool metal_bench_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, u
                 qt = [graph placeholderWithShape:qs dataType:MPSDataTypeBFloat16 name:nil];
                 kt = [graph placeholderWithShape:ks dataType:MPSDataTypeBFloat16 name:nil];
                 vt = [graph placeholderWithShape:ks dataType:MPSDataTypeBFloat16 name:nil];
-                auto attn = [graph scaledDotProductAttentionWithQueryTensor:qt keyTensor:kt valueTensor:vt
-                                                                      scale:1.f / std::sqrt(float(head_dim)) name:nil];
+                const float scale = 1.f / std::sqrt(float(head_dim));
+                MPSGraphTensor* attn;
+#ifdef QWEN_METAL_KEYS_BENCH
+                if (mode != dit_pipeline::Base) {
+                    mask.create(graph,logical,sk);
+                    attn = [graph scaledDotProductAttentionWithQueryTensor:qt keyTensor:kt valueTensor:vt
+                                                               maskTensor:mask.tensor scale:scale name:nil];
+                } else
+#endif
+                    attn = [graph scaledDotProductAttentionWithQueryTensor:qt keyTensor:kt valueTensor:vt
+                                                                    scale:scale name:nil];
                 ot = head_major_output ? attn : [graph transposeTensor:attn dimension:1 withDimension:2 name:nil];
             }
             // MPSGraph can commit and continue encoding. Keep the wrapper in
             // the context so subsequent shaders and waits use its current buffer.
+#ifdef QWEN_METAL_KEYS_BENCH
+            NSDictionary* feeds = mode == dit_pipeline::Base ? @{qt: q_data, kt: k_data, vt: v_data}
+                : @{qt: q_data, kt: k_data, vt: v_data, mask.tensor: mask.data};
+            dit_pipeline::record_attention(sq,logical,sk);
+#else
+            auto feeds = @{qt: q_data, kt: k_data, vt: v_data};
+#endif
             [graph encodeToCommandBuffer:c.command_buffer()
-                                   feeds:@{qt: q_data, kt: k_data, vt: v_data}
+                                   feeds:feeds
                         targetOperations:nil
                        resultsDictionary:@{ot: out_data}
                      executionDescriptor:nil];

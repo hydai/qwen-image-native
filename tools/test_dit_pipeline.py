@@ -1,15 +1,17 @@
 """Offline checks for Metal pipeline replay and fresh-process comparisons."""
 import unittest
 
-from bench_dit_sustained import CASES, STORES, STRIDES
+from bench_dit_sustained import CASES, KEYS, STORES, STRIDES
 from analyze_dit_pipeline import (
     ARMS,
+    KEY_ARMS,
     STORE_ARMS,
     STRIDE_ARMS,
     KERNELS,
     blocks,
     check_pipelines,
     down_width,
+    keys_vs_mask,
     matched_steps,
     paired_processes,
     summarize,
@@ -74,6 +76,63 @@ def store_states():
                 f"bytes={16384 if i == 1 else 32768}"
             )
     return "\n".join(rows) + "\n[stores] prefix_qkv=32 prefix_gate=31 "
+
+
+def key_states(counts):
+    rows = []
+    for mode in ("base", "mask", "keys32", "keys64", "keys128"):
+        qkv = KERNELS[0] if mode in ("base", "mask") else "qkv_" + mode
+        for i, kernel in enumerate((qkv, *KERNELS[1:])):
+            rows.append(
+                f"[pipeline-state] mode={mode} kernel={kernel} simd=32 max=1024 required=0x0x0 "
+                f"bytes={16384 if i == 1 else 32768}"
+            )
+    rows.append(
+        "[keys] prefix_qkv=32 prefix_gate=31 logical=8726 "
+        "base=8726/%d mask=8726/%d keys32=8736/%d keys64=8768/%d keys128=8832/%d" % tuple(counts)
+    )
+    return "\n".join(rows) + "\n"
+
+
+class KeyTests(unittest.TestCase):
+    def test_key_sweeps(self):
+        for shift, mode in ((0, "sweep"), (4, "sweep-shift")):
+            log = (
+                key_states([512, 128, 128, 128, 128]) + sweep_records(shift, KEY_ARMS)
+                + f"\n[pipeline] mode={mode} forwards=8 samples=32 projections=4096\n"
+            )
+            check_pipelines(log, mode, keys=True)
+            results = blocks(log, shift, KEY_ARMS)
+            for r in results:
+                r["ms"]["keys32"]["sdpa"] = 2.25
+            self.assertEqual(keys_vs_mask(results)["keys32"]["sdpa"], dict(saving_pct=25.0, wins=32))
+            for old, new in (
+                ("keys32=8736", "keys32=8768"), ("8768/128", "8768/0"), ("base=8726/512", "base=8726/256"),
+                ("qkv_keys64", "qkv_keys32"), ("logical=8726", "logical=8821"), ("[keys]", "[keys] [keys]"),
+            ):
+                with self.assertRaises(ValueError):
+                    check_pipelines(log.replace(old, new, 1), mode, keys=True)
+
+    def test_key_launches_and_steps(self):
+        for i, (tag, mode) in enumerate(KEYS.items()):
+            self.assertEqual(CASES[tag], ("bench_dit_keys", "--dit-fused", "--pipeline-experiment", mode))
+            counts = [0] * 5
+            counts[i] = 256
+            log = key_states(counts) + f"[pipeline] mode={mode} forwards=8 samples=0 projections=1024\n"
+            check_pipelines(log, mode, keys=True)
+            with self.assertRaises(ValueError):
+                check_pipelines(log, mode, stride=True)
+            with self.assertRaises(ValueError):
+                check_pipelines(log, mode, keys=True, stores=True)
+            if i:
+                counts[0] = counts[i] = 544
+                log = (
+                    key_states(counts) + step_records().replace("mode=cap", "mode=" + mode)
+                    + f"\n[pipeline] mode=steps-{mode} forwards=34 samples=0 projections=4352\n"
+                )
+                check_pipelines(log, "steps-" + mode, keys=True)
+                with self.assertRaises(ValueError):
+                    check_pipelines(log.replace("/544", "/512"), "steps-" + mode, keys=True)
 
 
 def stride_states(qkv, gate):

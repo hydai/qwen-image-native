@@ -8,6 +8,8 @@
 
 #ifdef QWEN_METAL_STRIDE_BENCH
 #include "bench_dit_stride.h"
+#elif defined(QWEN_METAL_KEYS_BENCH)
+#include "bench_dit_keys.h"
 #endif
 
 namespace dit_pipeline {
@@ -22,7 +24,7 @@ inline const char* down_kernel(Mode m) {
     if (m == Down4 || m == Both4) return "down_v4";
     return m == Down1 ? "tgwide" : nullptr;
 }
-#elif !defined(QWEN_METAL_STRIDE_BENCH)
+#elif !defined(QWEN_METAL_STRIDE_BENCH) && !defined(QWEN_METAL_KEYS_BENCH)
 // All variants use the production shader source, tile geometry and buffers.
 enum Mode { Base, Simd, Cap, Fixed, All, Count };
 inline constexpr const char* names[] = {"base", "simd", "cap", "fixed", "all"};
@@ -80,6 +82,10 @@ void compare_block(DiT& dit, int block, Run run) {
         {dit.d_q,image,{}}, {dit.d_k_full,kv,{}}, {dit.d_v_full,kv,{}},
         {dit.d_attn_o,image,{}}, {dit.d_swiglu,3*image,{}}, {dit.d_x,image,{}}
     };
+#ifdef QWEN_METAL_KEYS_BENCH
+    const int keys = dit.M_img + dit.S_prefix;
+    auto is_kv = [&](const Output& out) { return out.data == dit.d_k_full || out.data == dit.d_v_full; };
+#endif
     hipDeviceSynchronize();
     std::vector<uint16_t> input(dit.d_x,dit.d_x+image);
     current = Base;
@@ -90,8 +96,16 @@ void compare_block(DiT& dit, int block, Run run) {
         for (int slot = 0; slot < cases; ++slot) {
             const int index = (samples + (r/2)*(cases/2) + (r%2 ? cases-1-slot : slot)) % cases;
             current = index == Count ? Base : Mode(index);
-            for (auto& out : outputs)
+            for (auto& out : outputs) {
+#ifdef QWEN_METAL_KEYS_BENCH
+                if (is_kv(out)) {
+                    // A NaN here can contaminate attention even behind a mask.
+                    memset(out.data,0x41,size_t(pitch(keys,current))*DiT::DIM*sizeof(uint16_t));
+                    continue;
+                }
+#endif
                 if (out.data != dit.d_x) memset(out.data,0xff,out.count*sizeof(uint16_t));
+            }
             memcpy(dit.d_x,input.data(),image*sizeof(uint16_t));
             metal_begin_dit_profile(MetalDiTProfile::Operators);
             GpuTimer timer;
@@ -99,6 +113,13 @@ void compare_block(DiT& dit, int block, Run run) {
             run();
             double elapsed = timer.stop_ms();
             for (auto& out : outputs) {
+#ifdef QWEN_METAL_KEYS_BENCH
+                if (is_kv(out)) {
+                    if (!equal_kv(out.data,out.ref.data(),keys,current))
+                        throw std::runtime_error("Changed K/V elements or padding");
+                    continue;
+                }
+#endif
                 if (memcmp(out.data,out.ref.data(),out.count*sizeof(uint16_t)))
                     throw std::runtime_error("Pipeline replay changed a BF16 tensor");
             }

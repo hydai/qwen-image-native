@@ -6,12 +6,13 @@ from pathlib import Path
 import re
 from statistics import mean, median
 
-from bench_dit_sustained import PIPELINES, STORES, STRIDES, TOKYO, digest, write
+from bench_dit_sustained import KEYS, PIPELINES, STORES, STRIDES, TOKYO, digest, write
 
 MODES = tuple(PIPELINES.values())
 ARMS = (*MODES, "repeat")
 STORE_ARMS = (*STORES.values(), "repeat")
 STRIDE_ARMS = (*STRIDES.values(), "repeat")
+KEY_ARMS = (*KEYS.values(), "repeat")
 KERNELS = ("qkv_local_grouped", "project_int8", "gate_paired_grouped", "project_int8_wide_down")
 PROJECTIONS = ("qkv", "out", "gate", "down")
 METRICS = (*PROJECTIONS, "projections", "sdpa", "wall")
@@ -52,12 +53,35 @@ def check_stride(log, target, sweep, steps):
     require(log.splitlines().count(marker) == log.count("[stride]") == 1, "Invalid weight stride coverage")
 
 
-def check_pipelines(log, mode, stores=False, stride=False):
+def check_keys(log, target, sweep, steps):
+    # Tokyo has 8664 image and 62 text tokens. Each sampled block also
+    # executes an ordinary reference pass as part of the eight forwards.
+    marker = "[keys] prefix_qkv=32 prefix_gate=31 logical=8726"
+    for name, pitch in zip(KEYS.values(), (8726, 8726, 8736, 8768, 8832)):
+        if sweep:
+            count = 32 * 8 + 2 * 32 * 4 if name == "base" else 32 * 4
+        elif steps:
+            count = 17 * 32 if name in ("base", target) else 0
+        else:
+            count = 8 * 32 if name == target else 0
+        marker += f" {name}={pitch}/{count}"
+    require(log.splitlines().count(marker) == log.count("[keys]") == 1, "Invalid SDPA pitches or dispatches")
+
+
+def pipeline_arms(stores, stride, keys):
+    require(sum((stores, stride, keys)) <= 1, "Conflicting pipeline experiments")
+    if keys:
+        return KEY_ARMS
+    if stride:
+        return STRIDE_ARMS
+    return STORE_ARMS if stores else ARMS
+
+
+def check_pipelines(log, mode, stores=False, stride=False, keys=False):
     sweep = mode in ("sweep", "sweep-shift")
     steps = mode.startswith("steps-")
     target = mode.removeprefix("steps-")
-    require(not (stride and stores), "Conflicting projection experiments")
-    modes = STRIDE_ARMS[:-1] if stride else STORE_ARMS[:-1] if stores else MODES
+    modes = pipeline_arms(stores, stride, keys)[:-1]
     require(sweep or target in modes[int(steps) :], "Unknown pipeline mode")
     if stores:
         check_stores(log, target, sweep, steps)
@@ -67,7 +91,11 @@ def check_pipelines(log, mode, stores=False, stride=False):
         check_stride(log, target, sweep, steps)
     else:
         require("[stride]" not in log, "Unexpected weight stride instrumentation")
-    expected = modes if sweep or stores or stride else ("base", target) if target != "base" else ("base",)
+    if keys:
+        check_keys(log, target, sweep, steps)
+    else:
+        require("[keys]" not in log, "Unexpected SDPA key instrumentation")
+    expected = modes if sweep or stores or stride or keys else ("base", target) if target != "base" else ("base",)
     lines = re.findall(r"^\[pipeline-state\] (.+)$", log, re.M)
     require(len(lines) == log.count("[pipeline-state]") == len(expected) * 4, "Incomplete pipeline states")
     for i, line in enumerate(lines):
@@ -82,6 +110,8 @@ def check_pipelines(log, mode, stores=False, stride=False):
             kernel = "qkv_pad"
         if name in ("gatepad", "bothpad") and i % 4 == 2:
             kernel = "gate_pad"
+        if name in ("keys32", "keys64", "keys128") and i % 4 == 0:
+            kernel = f"qkv_{name}"
         maximum = 128 if name in ("cap", "all") else 1024
         shape = "128x1x1" if name in ("fixed", "all") else "0x0x0"
         memory = 16384 if i % 4 == 1 else 32768
@@ -228,7 +258,20 @@ def paired_processes(runs, control="D", modes=PIPELINES):
     )
 
 
-def analyze(path, stores=False, stride=False):
+def keys_vs_mask(results):
+    """Hold the additive mask path fixed while changing the K/V alignment."""
+    out = {}
+    for mode in ("keys32", "keys64", "keys128"):
+        out[mode] = {}
+        for metric in ("sdpa", "qkv", "wall"):
+            pairs = [(r["ms"]["mask"][metric], r["ms"][mode][metric]) for r in results]
+            out[mode][metric] = dict(
+                saving_pct=median(100 * (m - p) / m for m, p in pairs), wins=sum(p < m for m, p in pairs)
+            )
+    return out
+
+
+def analyze(path, stores=False, stride=False, keys=False):
     meta = json.loads(path.with_suffix(".json").read_text())
     mode = meta["pipeline_experiment"]
     log = path.read_text()
@@ -261,7 +304,7 @@ def analyze(path, stores=False, stride=False):
         ),
         "Unexpected fixture or instrumentation",
     )
-    if stores or stride:
+    if stores or stride or keys:
         require(
             meta["backend"] == "metal" and not meta["dit_mlp_row_quant"]
             and meta["fa_variant"] == meta["fa_i4_mode"] == meta["i4_mask"] == 0
@@ -269,13 +312,15 @@ def analyze(path, stores=False, stride=False):
             and "sigmas=9 (steps=8) noise=554496" in log,
             "Expected eight W8A8 image steps with the default quantizer",
         )
-    check_pipelines(log, mode, stores, stride)
+    check_pipelines(log, mode, stores, stride, keys)
     if mode.startswith("steps-"):
         return dict(mode=mode, **matched_steps(log, mode[6:], meta["dit_step_ms"]))
     require(mode.startswith("sweep"), "Use analyze_dit_sustained.py for fresh processes")
-    arms = STRIDE_ARMS if stride else STORE_ARMS if stores else ARMS
+    arms = pipeline_arms(stores, stride, keys)
     results = blocks(log, 4 if mode == "sweep-shift" else 0, arms)
     report = dict(mode=mode, blocks=results, summary=summarize(results, arms))
+    if keys:
+        report["keys_vs_mask"] = keys_vs_mask(results)
     if stores:
         report["down4_vs_down1"] = down_width(results)
     if stride:
@@ -293,11 +338,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
     family = parser.add_mutually_exclusive_group()
+    family.add_argument("--keys", action="store_true", help="Check bench_dit_keys layouts and graph counts")
     family.add_argument("--stride", action="store_true", help="Check bench_dit_stride kernels and prefix coverage")
     family.add_argument("--stores", action="store_true", help="Check bench_dit_stores kernels and prefix coverage")
     parser.add_argument("--json-out", type=Path)
     args = parser.parse_args()
-    result = analyze(args.log, args.stores, args.stride)
+    result = analyze(args.log, args.stores, args.stride, args.keys)
     if "steps" in result:
         print(
             f"Matched eight steps, base {result['base']:.4f} s, {result['mode']} {result['trial']:.4f} s, "
@@ -310,6 +356,9 @@ if __name__ == "__main__":
             print(f"{key:12} {r['reference_ms']:7.3f} {r['control_gap_pct']:6.2f}     {trials}")
         for metric, row in result.get("padding_vs_view", {}).items():
             print(f"bothpad vs view {metric} {row['saving_pct']:+.2f}%, {row['wins']}/32 wins")
+        for name, metrics in result.get("keys_vs_mask", {}).items():
+            row = metrics["sdpa"]
+            print(f"{name} vs mask SDPA {row['saving_pct']:+.2f}%, {row['wins']}/32 wins")
         if width := result.get("down4_vs_down1"):
             print(f"down4 vs down1: median saving {width['saving_pct']:+.2f}%, {width['wins']}/32 wins")
     if args.json_out:

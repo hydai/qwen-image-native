@@ -31,6 +31,12 @@ $(BUILD)/bench_dit_stride.metal: $(METAL_SOURCE) tools/bench_dit_stride.metal
 $(BUILD)/bench_dit_stride: src/main.hip $(wildcard src/qwen_*.hip) src/safetensors.h src/png_writer.h tools/bench_dit_pipeline.h tools/bench_dit_pipeline_runtime.h tools/bench_dit_stride.h $(METAL_DEPS) $(BUILD)/bench_dit_stride.metal
 	$(CXX) $(METAL_FLAGS) -Itools -DQWEN_METAL_PIPELINE_BENCH -DQWEN_METAL_STRIDE_BENCH -x objective-c++ src/main.hip $(METAL_HOST) $(subst $(METAL_SOURCE),$(BUILD)/bench_dit_stride.metal,$(METAL_LIBS)) -o $@
 
+$(BUILD)/bench_dit_keys.metal: $(METAL_SOURCE) tools/bench_dit_keys.metal
+	cat $^ > $@
+
+$(BUILD)/bench_dit_keys: src/main.hip $(wildcard src/qwen_*.hip) src/safetensors.h src/png_writer.h tools/bench_dit_pipeline.h tools/bench_dit_pipeline_runtime.h tools/bench_dit_keys.h tools/bench_dit_keys_runtime.h $(METAL_DEPS) $(BUILD)/bench_dit_keys.metal
+	$(CXX) $(METAL_FLAGS) -Itools -DQWEN_METAL_PIPELINE_BENCH -DQWEN_METAL_KEYS_BENCH -x objective-c++ src/main.hip $(METAL_HOST) $(subst $(METAL_SOURCE),$(BUILD)/bench_dit_keys.metal,$(METAL_LIBS)) -o $@
+
 $(BUILD)/bench_te_load: src/main.hip $(wildcard src/qwen_*.hip) src/safetensors.h src/png_writer.h tools/bench_te_load.h $(METAL_DEPS) | $(BUILD)
 	$(CXX) $(METAL_FLAGS) -Itools -DQWEN_METAL_TE_BENCH -x objective-c++ src/main.hip $(METAL_HOST) $(METAL_LIBS) -o $@
 
