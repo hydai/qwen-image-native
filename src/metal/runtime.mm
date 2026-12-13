@@ -398,11 +398,12 @@ bool metal_bench_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, u
                 MPSGraphTensor *qt, *kt, *vt, *ot;
             };
 #ifdef QWEN_METAL_COMBO_BENCH
-            // One fused generation per process. One graph per output layout.
-            const int batches = head_major_output ? 4 : 1;
-            dit_pipeline::record_sdpa(sq,sk,heads,batches);
-            static Graph cache[2]{};
-            auto& [graph, qt, kt, vt, ot] = cache[head_major_output];
+            // Head-major 1x32 and 4x8 use different graph shapes even though
+            // the shader reads the same contiguous order from both.
+            const int batches = dit_pipeline::graph_batches(dit_pipeline::current);
+            dit_pipeline::record_sdpa(sq,sk,heads,batches,head_major_output);
+            static Graph cache[3]{};
+            auto& [graph, qt, kt, vt, ot] = cache[!head_major_output ? 0 : batches == 1 ? 1 : 2];
             MPSShape* qs = @[@(batches), @(heads/batches), @(sq), @(head_dim)];
             MPSShape* ks = @[@(batches), @(heads/batches), @(sk), @(head_dim)];
 #elif defined(QWEN_METAL_THROUGHPUT_BENCH)

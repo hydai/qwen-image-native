@@ -8,7 +8,8 @@ from statistics import mean, median
 
 from analyze_dit_pipeline import check_pipelines, paired_processes
 from bench_dit_sustained import (
-    CASES, COMBOS, FIELDS, FILES, KEYS, LAYOUTS, PIPELINES, PREFIXES, STORES, STRIDES, TE_CASES, TOKENS, TOKYO, digest, write,
+    CASES, COMBOS, FIELDS, FILES, GRAPHS, KEYS, LAYOUTS, PIPELINES, PREFIXES, STORES, STRIDES, TE_CASES, TOKENS, TOKYO,
+    digest, write,
 )
 
 
@@ -129,8 +130,8 @@ def check_layout(log, case):
 
 def check_generation(meta, log, case, events):
     pipeline = COMBOS.get(case) or KEYS.get(case) or STRIDES.get(case) or STORES.get(case) or PIPELINES.get(case)
-    if case in TOKENS:
-        pipeline = "token-" + TOKENS[case]
+    if case in TOKENS or case in GRAPHS:
+        pipeline = CASES[case][-1]
     fused = case in ("F", "M") or case in TE_CASES or pipeline is not None
     expected = dict(
         width=1824,
@@ -155,11 +156,11 @@ def check_generation(meta, log, case, events):
     if pipeline:
         check_pipelines(
             log, pipeline, stores=case in STORES, stride=case in STRIDES, keys=case in KEYS,
-            combo=case in COMBOS or case in TOKENS,
+            combo=case in COMBOS or case in TOKENS or case in GRAPHS,
         )
     else:
         require(
-            not any(marker in log for marker in ("[pipeline", "[stores]", "[stride]", "[keys]", "[combo]")),
+            not any(marker in log for marker in ("[pipeline", "[stores]", "[stride]", "[keys]", "[combo]", "[layout]")),
             "Unexpected pipeline instrumentation",
         )
     lib = "metallib" if case == "M" else "source"
@@ -433,6 +434,8 @@ def analyze(folder):
         report["paired_combo"] = pairs
     if pairs := paired_processes(results, "b", TOKENS):
         report["paired_tokens"] = pairs
+    if pairs := paired_processes(results, "t", GRAPHS):
+        report["paired_graphs"] = pairs
     return report
 
 
@@ -475,7 +478,7 @@ if __name__ == "__main__":
             print(f"{key:8} {value:+.4f} s, {paired['wins'][key]}/{len(paired['pairs'])} wins")
     for key, control in (
         ("paired_pipeline", "D"), ("paired_layout", "Q"), ("paired_stores", "O"), ("paired_stride", "0"),
-        ("paired_keys", "5"), ("paired_combo", "a"), ("paired_tokens", "b"),
+        ("paired_keys", "5"), ("paired_combo", "a"), ("paired_tokens", "b"), ("paired_graphs", "t"),
     ):
         if key not in report:
             continue

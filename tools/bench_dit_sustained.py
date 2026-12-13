@@ -31,7 +31,9 @@ STRIDES = {"0": "base", "1": "view", "2": "qkvpad", "3": "gatepad", "4": "bothpa
 KEYS = {"5": "base", "6": "mask", "7": "keys32", "8": "keys64", "9": "keys128"}
 COMBOS = {"a": "base", "h": "heads", "d": "down4", "c": "combined", "f": "full4"}
 TOKENS = {"b": "base", "o": "out4", "w": "down4", "r": "resid4", "v": "stores4"}
+GRAPHS = {"t": "base", "m": "tokenall", "n": "headall", "i": "head1", "j": "head4"}
 CASES = {
+    **{k: ("bench_dit_combo", "--dit-fused", "--pipeline-experiment", "layout-" + v) for k, v in GRAPHS.items()},
     **{k: ("bench_dit_combo", "--dit-fused", "--pipeline-experiment", "token-" + v) for k, v in TOKENS.items()},
     **{k: ("bench_dit_combo", "--dit-fused", "--pipeline-experiment", v) for k, v in COMBOS.items()},
     **{k: ("bench_dit_keys", "--dit-fused", "--pipeline-experiment", v) for k, v in KEYS.items()},
@@ -243,7 +245,9 @@ def main():
         "0 dense weights, 1 dense views, 2 QKV padding, 3 gate/up padding, 4 both padded, "
         "5 dense SDPA, 6 zero mask, 7/8/9 masked K/V aligned to 32/64/128 rows, "
         "a fused control, h head-major, d down4, c head-major with down4, f head-major with all vector stores, "
-        "b token-major control, o out4, w down4, r both residuals, v all three stores",
+        "b token-major control, o out4, w down4, r both residuals, v all three stores, "
+        "t two residuals at token-major 1x32, i head-major 1x32, j head-major 4x8, "
+        "m and n add four-channel gate/up to t and j",
     )
     parser.add_argument("--fresh-te", action="store_true", help="Use a fresh APFS TE clone per launch")
     parser.add_argument("--blocks", type=int, default=1)

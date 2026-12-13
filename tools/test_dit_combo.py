@@ -3,9 +3,10 @@ from itertools import permutations
 import unittest
 
 from analyze_dit_pipeline import (
-    COMBO_ARMS, TOKEN_ARMS, TOKEN_TRIPLET, TRIPLET, blocks, check_pipelines, matched_steps, summarize,
+    COMBO_ARMS, GRAPH_ARMS, GRAPH_TRIPLET, TOKEN_ARMS, TOKEN_TRIPLET, TRIPLET,
+    blocks, check_pipelines, matched_steps, summarize,
 )
-from bench_dit_combo import ORDERS, TOKEN_ORDERS, compare
+from bench_dit_combo import GRAPH_ORDERS, ORDERS, TOKEN_ORDERS, compare, study
 from bench_dit_sustained import CASES, COMBOS
 from test_dit_pipeline import sweep_records
 
@@ -24,6 +25,19 @@ def combo_states(tokens=False):
             lines.append(f"[pipeline-state] mode={name} kernel={kernel} simd=32 max=1024 "
                          f"required=0x0x0 bytes={16384 if i == 1 else 32768}")
     return "\n".join(lines) + "\n[combo] prefix_qkv=32 prefix_gate=31 "
+
+
+def graph_states(token, one, four, gate):
+    lines = []
+    for name in ("base", "tokenall", "headall", "head1", "head4"):
+        up = "guvec4" if name in ("tokenall", "headall") else "gate_paired_grouped"
+        for i, kernel in enumerate(("qkv_local_grouped", "out_v4", up, "down_v4")):
+            lines.append(f"[pipeline-state] mode={name} kernel={kernel} simd=32 max=1024 "
+                         f"required=0x0x0 bytes={16384 if i == 1 else 32768}")
+    total = token + one + four
+    return ("\n".join(lines) + f"\n[layout] token1={token} head1={one} head4={four}\n"
+            f"[combo] prefix_qkv=32 prefix_gate=31 token={token} heads={one+four} rotate_out={token} "
+            f"rotate_heads={one+four} out_v4={total} guvec4={gate} down_v4={total}\n")
 
 
 def steps():
@@ -58,6 +72,64 @@ class ComboTests(unittest.TestCase):
         self.assertAlmostEqual(pair["pct"], -600 / 74)
         self.assertEqual(pair["median_saved"], 2)
         self.assertEqual(pair["saved"], -2)
+
+    def test_layout_orders(self):
+        self.assertCountEqual(GRAPH_ORDERS, ["".join(p) for p in permutations("tij")])
+        for first, second in zip(GRAPH_ORDERS[::2], GRAPH_ORDERS[1::2]):
+            self.assertEqual(first, second[::-1])
+        with self.assertRaises(ValueError):
+            study(True, True)
+
+    def test_layout_launches(self):
+        for code, name in zip("tmnij", ("base", "tokenall", "headall", "head1", "head4")):
+            mode = "layout-" + name
+            self.assertEqual(CASES[code], ("bench_dit_combo", "--dit-fused", "--pipeline-experiment", mode))
+            data = (graph_states(*(256 if code in group else 0 for group in ("tm", "i", "jn", "mn"))) +
+                    f"[pipeline] mode={mode} forwards=8 samples=0 projections=1024\n")
+            check_pipelines(data, mode, combo=True)
+            for bad in ("[layout]", "token1=", "head1=", "head4=", "rotate_heads=", "out_v4=", "down_v4=",
+                        "guvec4=", "kernel=guvec4", "kernel=out_v4"):
+                with self.assertRaises(ValueError):
+                    check_pipelines(data.replace(bad, bad + "1", 1), mode, combo=True)
+            if code == "i":
+                with self.assertRaises(ValueError):
+                    check_pipelines(data.replace("head1=256 head4=0", "head1=0 head4=256"), mode, combo=True)
+            with self.assertRaises(ValueError):
+                check_pipelines(data.replace("layout-", "token-"), "token-" + name, combo=True)
+
+    def test_layout_triplets(self):
+        log, elapsed = steps()
+        log = log.replace("combined", "head1").replace("full4", "head4")
+        marker = (graph_states(800, 800, 800, 0) +
+                  "[pipeline] mode=layout-triplets forwards=75 samples=0 projections=9600\n")
+        check_pipelines(marker + log, "layout-triplets", combo=True)
+        result = matched_steps(log, "layout-triplets", elapsed)
+        for key, expected in zip(GRAPH_TRIPLET, (0.8, 0.72, 0.64)):
+            self.assertAlmostEqual(result["totals"][key], expected)
+        with self.assertRaises(ValueError):
+            matched_steps(log.replace("head1", "head4", 1), "layout-triplets", elapsed)
+
+    def test_layout_sweeps(self):
+        for shift, mode in ((0, "layout-sweep"), (4, "layout-sweep-shift")):
+            data = (graph_states(640, 128, 256, 256) +
+                    f"[pipeline] mode={mode} forwards=8 samples=32 projections=4096\n" +
+                    sweep_records(shift, GRAPH_ARMS).replace("wall=21", "wall=21 rotate=0.5"))
+            check_pipelines(data, mode, combo=True)
+            rows = blocks(data, shift, GRAPH_ARMS)
+            stats = summarize(rows, GRAPH_ARMS)
+            self.assertEqual(stats["attention"]["reference_ms"], 4.5)
+            self.assertEqual(stats["sdpa_rotate"]["reference_ms"], 3.5)
+            # The median of sums can differ from the sum of the medians.
+            timings = iter(((1, 1), (2, 2), (3, 1), (3, 0.5)))
+            lines = data.splitlines()
+            for i, line in enumerate(lines):
+                if "block=0 " in line and "mode=base " in line:
+                    sdpa, rotate = next(timings)
+                    lines[i] = line.replace("sdpa=3", f"sdpa={sdpa}").replace("rotate=0.5", f"rotate={rotate}")
+            sample = next(r for r in blocks("\n".join(lines), shift, GRAPH_ARMS) if r["block"] == 0)
+            self.assertEqual(sample["ms"]["base"]["sdpa_rotate"], 3.75)
+            with self.assertRaises(ValueError):
+                check_pipelines(data.replace("guvec4=256", "guvec4=128"), mode, combo=True)
 
     def test_token_launches(self):
         self.assertCountEqual(TOKEN_ORDERS, ["".join(p) for p in permutations("brv")])

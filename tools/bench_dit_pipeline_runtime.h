@@ -29,11 +29,14 @@ static const char* stride_name(Mode m, int i) {
 static int prefix_qkv, prefix_gate, vector_gate, vector_down, scalar_down;
 #ifdef QWEN_METAL_COMBO_BENCH
 static int token_sdpa, head_sdpa, token_rotate, head_rotate, vector_out;
-void record_sdpa(int rows, int keys, int heads, int batches) {
+static int head_one, head_four;
+void record_sdpa(int rows, int keys, int heads, int batches, bool head_output) {
     if (!active || calls%4 != 1 || rows != 8664 || keys <= rows || heads != 32 ||
-        batches != (head_major(current) ? 4 : 1) || token_sdpa+head_sdpa != token_rotate+head_rotate)
+        head_output != head_major(current) || batches != graph_batches(current) ||
+        token_sdpa+head_sdpa != token_rotate+head_rotate)
         fail(@"Unexpected fused attention dispatch");
-    ++(batches == 4 ? head_sdpa : token_sdpa);
+    ++(head_output ? head_sdpa : token_sdpa);
+    if (head_output) ++(batches == 1 ? head_one : head_four);
 }
 #endif
 static const char* store_name(Mode m, int i) {
@@ -51,7 +54,7 @@ void prepare() {
     if (@available(macOS 26.0, *)) {
         auto& c = ctx();
 #ifdef QWEN_METAL_COMBO_BENCH
-        if (!token_stores && !supports_threadgroup(@"rotate_heads",256)) fail(@"Missing head-major quantizer");
+        if (modes != token_modes && !supports_threadgroup(@"rotate_heads",256)) fail(@"Missing head-major quantizer");
 #endif
         for (int m = 0; m < Count; ++m) {
 #if !defined(QWEN_METAL_STORE_BENCH) && !defined(QWEN_METAL_STRIDE_BENCH) && !defined(QWEN_METAL_KEYS_BENCH)
@@ -93,7 +96,7 @@ void prepare() {
                     fail(@"Incompatible projection threadgroup");
                 states[m][i] = p;
                 printf("[pipeline-state] mode=%s kernel=%s simd=%zu max=%zu required=%zux%zux%zu bytes=%zu\n",
-                       names[m],name.UTF8String,size_t(p.threadExecutionWidth),size_t(p.maxTotalThreadsPerThreadgroup),
+                       mode_name(m),name.UTF8String,size_t(p.threadExecutionWidth),size_t(p.maxTotalThreadsPerThreadgroup),
                        size_t(req.width),size_t(req.height),size_t(req.depth),size_t(p.staticThreadgroupMemoryLength));
             }
         }
@@ -196,8 +199,13 @@ void end_image() {
 #ifdef QWEN_METAL_COMBO_BENCH
     if (head_sdpa != head_rotate || token_sdpa != token_rotate ||
         head_sdpa+token_sdpa != forwards*calls/4 || scalar_down ||
-        (token_stores ? (head_sdpa != 0 || vector_gate > vector_out) : vector_out != vector_gate))
+        head_one+head_four != head_sdpa || vector_gate > vector_out ||
+        (modes == head_modes && vector_out != vector_gate) ||
+        (modes == token_modes && head_sdpa != 0) ||
+        (modes == layout_modes && (vector_out != forwards*calls/4 || vector_down != vector_out)))
         fail(@"Incomplete fused layout coverage");
+    if (modes == layout_modes && step == 7 && forwards == (paired ? replay_passes : 8))
+        printf("[layout] token1=%d head1=%d head4=%d\n",token_sdpa,head_one,head_four);
     if (step == 7 && forwards == (paired ? replay_passes : 8))
         printf("[combo] prefix_qkv=%d prefix_gate=%d token=%d heads=%d rotate_out=%d rotate_heads=%d "
                "out_v4=%d guvec4=%d down_v4=%d\n",prefix_qkv,prefix_gate,token_sdpa,head_sdpa,
@@ -231,7 +239,7 @@ void measure(int block, int round, int slot, int index, double wall_ms) {
 #endif
     printf("[pipeline-block] step=%d block=%d round=%d slot=%d mode=%s "
            "qkv=%.6f out=%.6f gate=%.6f down=%.6f sdpa=%.6f wall=%.6f",
-           step+1,block,round,slot,index == Count ? "repeat" : names[index],
+           step+1,block,round,slot,index == Count ? "repeat" : mode_name(index),
            ms("qkv_local_grouped"),ms("attention_out"),ms(gate),
            ms("mlp_down"),ms(sdpa),wall_ms);
 #ifdef QWEN_METAL_COMBO_BENCH

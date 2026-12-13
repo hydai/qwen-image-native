@@ -7,16 +7,27 @@ import re
 from statistics import mean, median
 import time
 
-from analyze_dit_pipeline import TOKEN_TRIPLET, TRIPLET, analyze as pipeline
+from analyze_dit_pipeline import GRAPH_TRIPLET, TOKEN_TRIPLET, TRIPLET, analyze as pipeline
 from analyze_dit_sustained import analyze as sustained, check_samples, require, window
-from bench_dit_sustained import COMBOS, FILES, PREFIXES, TOKENS, TOKYO, Monitor, digest, timed, write
+from bench_dit_sustained import COMBOS, FILES, GRAPHS, PREFIXES, TOKENS, TOKYO, Monitor, digest, timed, write
 
 ORDERS = ("acf", "fca", "cfa", "afc", "fac", "caf")
 TOKEN_ORDERS = ("rvb", "bvr", "vbr", "rbv", "brv", "vrb")
+GRAPH_ORDERS = ("jti", "itj", "tij", "jit", "ijt", "tji")
 INTERVAL = 500
 
 
-def capture(folder, bins, tokens=False):
+def study(tokens, layouts):
+    require(not (tokens and layouts), "Select a single combo study")
+    if layouts:
+        return "layout-triplets", GRAPH_TRIPLET, GRAPH_ORDERS, GRAPHS
+    if tokens:
+        return "token-triplets", TOKEN_TRIPLET, TOKEN_ORDERS, TOKENS
+    return "triplets", TRIPLET, ORDERS, COMBOS
+
+
+def capture(folder, bins, tokens=False, *, layouts=False):
+    mode, _, _, _ = study(tokens, layouts)
     exe = bins / "bench_dit_combo"
     binary = digest(exe)
     fixture = Path("build/tokyo-1824")
@@ -24,7 +35,7 @@ def capture(folder, bins, tokens=False):
     cmd = [
         exe, "--mode", "generate", "--ref-dir", fixture, "--width", "1824", "--height", "1216",
         "--steps", "8", "--metal-latency-trial", "--dit-fused", "--pipeline-experiment",
-        "token-triplets" if tokens else "triplets",
+        mode,
         "--out-png", folder / "steps.png", "--json-out", folder / "steps.json",
     ]
     folder.mkdir(parents=True, exist_ok=False)
@@ -38,9 +49,10 @@ def capture(folder, bins, tokens=False):
     write(folder / "events.json", dict(binary=binary, inputs=FILES, events=events))
 
 
-def matched(folder, tokens=False):
+def matched(folder, tokens=False, *, layouts=False):
+    mode, triplet, _, _ = study(tokens, layouts)
     series = pipeline(folder / "steps.log", combo=True)
-    require(series["mode"] == ("token-triplets" if tokens else "triplets"), "Expected the matched triplet experiment")
+    require(series["mode"] == mode, "Expected the matched triplet experiment")
     info = json.loads((folder / "events.json").read_text())
     metadata = json.loads((folder / "steps.json").read_text())
     samples = [json.loads(s) for s in (folder / "samples.jsonl").read_text().splitlines()]
@@ -64,7 +76,7 @@ def matched(folder, tokens=False):
     # A macmon sample covers the preceding interval. Also shift each endpoint
     # by half a period in both directions to check sensitivity to that boundary.
     for step in series["steps"]:
-        for arm in (TOKEN_TRIPLET if tokens else TRIPLET):
+        for arm in triplet:
             passes = [t for t in step["intervals"] if t["slot"] >= 0 and t["mode"] == arm]
             spans = [window(samples, t["start"], t["end"]) for t in passes]
             active = mean(t["seconds"] * t["active"] for t in spans)
@@ -92,11 +104,11 @@ def compare(rows, control, trial, metrics):
     return result
 
 
-def fresh(folder, binary, tokens=False):
-    cases = TOKENS if tokens else COMBOS
+def fresh(folder, binary, tokens=False, *, layouts=False):
+    _, _, orders, cases = study(tokens, layouts)
     rows = []
     end = None
-    for order in (TOKEN_ORDERS if tokens else ORDERS):
+    for order in orders:
         path = folder / order
         data = json.loads((path / "runs.json").read_text())
         require(data["order"] == order and data["blocks"] == 1 and data["interval"] == INTERVAL
@@ -115,11 +127,12 @@ def fresh(folder, binary, tokens=False):
     return rows
 
 
-def analyze(folder, tokens=False):
-    replay = matched(folder / "matched", tokens)
-    runs = fresh(folder / "fresh", replay["binary"], tokens)
+def analyze(folder, tokens=False, *, layouts=False):
+    _, triplet, _, _ = study(tokens, layouts)
+    replay = matched(folder / "matched", tokens, layouts=layouts)
+    runs = fresh(folder / "fresh", replay["binary"], tokens, layouts=layouts)
     effects = {}
-    for control, trial in combinations(TOKEN_TRIPLET if tokens else TRIPLET, 2):
+    for control, trial in combinations(triplet, 2):
         effects[f"{trial}_vs_{control}"] = dict(
             steps=compare(replay["steps"], control, trial, ("seconds", "mcycles", "early", "late")),
             launches=compare(runs, control, trial, ("setup", "seconds", "mcycles", "vae", "png", "wall")),
@@ -130,17 +143,19 @@ def analyze(folder, tokens=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path, help="Directory containing matched and fresh subdirectories")
-    parser.add_argument("--tokens", action="store_true", help="Use token-major SDPA in all three arms")
+    family = parser.add_mutually_exclusive_group()
+    family.add_argument("--layouts", action="store_true", help="Hold the residual stores fixed and vary SDPA layout")
+    family.add_argument("--tokens", action="store_true", help="Use token-major SDPA in all three arms")
     parser.add_argument("--capture", action="store_true", help="Record just the matched trajectory")
     parser.add_argument("--bin-dir", type=Path, default=Path("build"))
     parser.add_argument("--json-out", type=Path)
     args = parser.parse_args()
     if args.capture:
-        capture(args.folder / "matched", args.bin_dir, args.tokens)
-        report = matched(args.folder / "matched", args.tokens)
+        capture(args.folder / "matched", args.bin_dir, args.tokens, layouts=args.layouts)
+        report = matched(args.folder / "matched", args.tokens, layouts=args.layouts)
         print("Matched seconds", report["totals"])
     else:
-        report = analyze(args.folder, args.tokens)
+        report = analyze(args.folder, args.tokens, layouts=args.layouts)
         for name, pair in report["effects"].items():
             print(name)
             for group, key in (("steps", "seconds"), ("launches", "seconds"), ("launches", "png")):

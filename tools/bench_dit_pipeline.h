@@ -36,6 +36,9 @@ inline const char* down_kernel(Mode m) {
 enum Mode { Base, Simd, Cap, Fixed, All, Count };
 inline constexpr const char* names[] = {"base", "simd", "cap", "fixed", "all"};
 #endif
+#ifndef QWEN_METAL_COMBO_BENCH
+inline const char* mode_name(int i) { return names[i]; }
+#endif
 inline std::string experiment;
 inline Mode selected = Base, current = Base;
 inline bool sweep = false, shifted = false, paired = false;
@@ -53,11 +56,14 @@ inline void select(std::string name) {
     if (!experiment.empty()) throw std::runtime_error("Select only one pipeline experiment");
     experiment = name;
 #ifdef QWEN_METAL_COMBO_BENCH
-    // Keep the family prefix in the manifest and use the same replay
-    // schedule and dispatch checks for both groups of five kernels.
-    token_stores = name.rfind("token-",0) == 0;
-    if (token_stores) name.erase(0,6);
-    names = token_stores ? token_names : head_names;
+    // Keep the complete experiment name in the manifest.
+    if (name.rfind("token-",0) == 0) {
+        modes = token_modes;
+        name.erase(0,6);
+    } else if (name.rfind("layout-",0) == 0) {
+        modes = layout_modes;
+        name.erase(0,7);
+    }
 #endif
     shifted = name == "sweep-shift";
     sweep = name == "sweep" || shifted;
@@ -67,21 +73,26 @@ inline void select(std::string name) {
 #endif
     for (int i = 0; i < Count; ++i) {
 #ifdef QWEN_METAL_COMBO_BENCH
-        if (name == names[i]) {
+        if (name == mode_name(i)) {
 #else
         if (name == names[i] || (i && name == std::string("steps-") + names[i])) {
 #endif
-            paired = name != names[i];
+            paired = name != mode_name(i);
             selected = Mode(i);
             return;
         }
     }
     std::string options;
 #ifdef QWEN_METAL_COMBO_BENCH
-    for (auto mode : head_names) options += std::string(mode) + ", ";
-    options += "sweep, sweep-shift, triplets, ";
-    for (auto mode : token_names) options += std::string("token-") + mode + ", ";
-    options += "token-sweep, token-sweep-shift or token-triplets";
+    auto append = [&](const std::string& prefix, const Variant (&variants)[Count]) {
+        for (auto& mode : variants) options += prefix + mode.name + ", ";
+        options += prefix + "sweep, " + prefix + "sweep-shift, " + prefix + "triplets";
+    };
+    append("",head_modes);
+    options += ", ";
+    append("token-",token_modes);
+    options += " or ";
+    append("layout-",layout_modes);
 #else
     for (auto mode : names) options += std::string(mode) + ", ";
     options += "sweep, sweep-shift or steps-<candidate>";
@@ -197,7 +208,7 @@ void compare_steps(float* velocity, size_t size, Run run) {
         // The first pass can be a candidate. Save the actual control result.
         if (slot == first || !trial) memcpy(ref.data(),velocity,size*sizeof(float));
         printf("[pipeline-step] step=%d slot=%d mode=%s start=%llu end=%llu\n",
-               step+1,slot,names[current],start,end);
+               step+1,slot,mode_name(current),start,end);
     }
     memcpy(velocity,ref.data(),size*sizeof(float));
     fflush(stdout);
