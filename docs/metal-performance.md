@@ -48,6 +48,7 @@ All experiments below have M5 Max measurements. A matched M4 run is still open. 
 | [38 · INT8 MLP tile order](#experiment-38--int8-mlp-tile-order) | Dynamic panels, fixed-height indexing and three alternative 8 × 8 traversals | Fixed indexing saved 1.09% in the initial matched replay but cost 0.296 s through PNG. Morton order beat the original in 2/6 launches. Keep dynamic panels. |
 | [39 · Exact Strassen gate and up projections](#experiment-39--exact-strassen-gate-and-up-projections) | Seven INT8 products with sparse carry correction against the original paired projection | Raw products saved 7.81–11.60% in replay. Full lost all 24 gate pairs and added 8.206 s through PNG on average. Keep the fused gate. |
 | [40 · Strassen products in one threadgroup](#experiment-40--strassen-products-in-one-threadgroup) | Reuse one 32 × 128 or 64 × 128 tile for all seven products and sparse corrections | Saved 1.388 GiB of scratch. The two kernels added 10.319 and 5.364 s through PNG over experiment 39’s stored products. Keep the original fused gate. |
+| [41 · Exact zero skipping in INT8 projections](#experiment-41--exact-zero-skipping-in-int8-projections) | Count zero products and conditional tensor operations on real inputs and controlled masks | Zero operands accounted for 2.56–2.57% of MACs. Neither prompt had a skippable 16-channel segment at the current tile sizes. Keep the dense path. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -3910,4 +3911,120 @@ for order in $orders; do
     python3 -B tools/analyze_dit_sustained.py "$dir" --json-out "$dir/summary.json"
 done
 python3 -B tools/analyze_dit_strassen.py launches "$out/fresh" --json-out "$out/launches.json"
+```
+
+## Experiment 41 · Exact zero skipping in INT8 projections
+
+**Keep the dense INT8 path.** Neither prompt produced a skippable 512-channel segment in the MLP down projection. Even at 16 channels we found no empty segments across any of the four image projections. With unmodified inputs the skip kernel took 2.36% longer in the median matched comparison and won 11 of 24 replay pairs.
+
+### How much work can actually be skipped?
+
+[Experiment 14](#experiment-14--exact-int8-deltas) looked for unchanged codes across steps and positions. Here we test whether a current INT8 activation or weight equals zero. The scan covers the four image projections in all 32 blocks of each of eight steps. The counts exclude the text prefix, attention itself and VAE. Both fixtures use 8,664 image tokens at 1824×1216 on the Apple M5 Max with macOS 26.7.3.
+
+For a product with dimensions M × K and N × K, the dense cost is M × N × K multiply-adds (MACs). For each reduction channel, multiply the number of nonzero activation rows by the number of nonzero weight rows. Sum these products and subtract from the dense count. This counts a product with two zero operands only once.
+
+For a tiled projection, a reduction segment can be omitted when all its activation rows or all its weight rows in the tile are zero. Count a participating tile at its live height, including the final 24 rows. The row tile is 64. The output tile is 64 for attention output and 128 for the other three projections, including the adjacent 64 + 64 gate/up panels. For a reduction segment of length G, multiply the total participating heights on the two sides by each other and by G. We test aligned segments of 1, 16, 128 and 512 channels. The one-channel case measures potential coverage at the current row and column tile sizes. The live kernel uses 512.
+
+Metal counts nonzero codes per channel and row tile. The host checks the first, last and a rotating channel position per tile, checks all reported empty 512-channel segments and reuses static weight statistics across the eight steps. Scan times include synchronization and host checks, so they are excluded from latency comparisons.
+
+| Projection | Tokyo zero inputs | Kyoto zero inputs | Zero weights | Tokyo zero products | Kyoto zero products |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| QKV | 1.3253% | 1.3179% | 1.1957% | 2.5051% | 2.4978% |
+| Attention output | 1.9455% | 1.9468% | 1.3209% | 3.2407% | 3.2420% |
+| MLP gate/up | 1.2258% | 1.2274% | 1.1962% | 2.4073% | 2.4089% |
+| MLP down | 1.4719% | 1.4578% | 1.2795% | 2.7326% | 2.7187% |
+| All | 1.4854% | 1.4776% | 1.2249% | 2.5691% | 2.5650% |
+
+Totals weight each code or MAC by its number of uses, including eight uses of each weight matrix. Each image has 483,750,756,483,072 dense MACs in these projections. Only attention output has any skippable single-channel tile work. This amounts to 747,405,312 MACs on Tokyo and 840,859,648 on Kyoto, or 0.000155% and 0.000174% of the four-projection totals. Neither fixture has a single skippable segment at G = 16, 128 or 512.
+
+### Controlled MLP down replays
+
+The down projection has the longest reduction. It uses 24 segments of 512 channels. For each 64 × 128 tile, a Metal kernel intersects a 24-bit activation mask with a weight mask. Each bit indicates at least one nonzero code in the corresponding operand segment. A zero prefix permits one shorter tensor operation over the remaining suffix. With holes, the kernel accumulates live 512-channel products in INT32. An empty intersection goes straight to the residual with a zero product. All paths scale the integer dot by the activation scale, then the weight scale, before the original gated BF16 residual.
+
+The live trial scans weights once for each of 32 blocks and activations on every one of 256 calls. It retains all activation masks for a coverage check after the final DiT timer. This check is included in process latency. The masks and temporary flags occupy 156,416 bytes. The unmodified image path does not allocate them.
+
+The replay samples blocks 0, 16 and 31 at step 2 for Tokyo seed 42 and Kyoto. It artificially clears the same segments on every activation row, holding scales, weights, gate and initial residual fixed. Only the original projection on unmodified input advances the sampler. For each pattern we warmed up both the dense (A) and skip (B) paths once, then timed four pairs in AB, BA, BA, AB order. Block 16 reversed each pair. Both arms use identical input. The synchronized timings include activation mask preparation for the candidate. Static weight masks are already available after warm-up. Pattern preparation, residual copies and output checks are outside the timers.
+
+Each input contributes one median time per arm over four pairs. Each percentage is the median of six relative changes computed on those input medians. The timing columns report the separate medians across inputs. Wins count individual timed pairs. The mask is a hexadecimal bitset of cleared segments with the low bit denoting the first 512 channels.
+
+| Pattern | Segments cleared | Mask | Dense ms | Skip ms | Change | Skip wins |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| Unchanged | 0 | `000000` | 15.771 | 16.305 | +2.36% | 11/24 |
+| Prefix | 1 | `000001` | 14.553 | 14.217 | -2.01% | 17/24 |
+| Prefix | 3 | `000007` | 15.009 | 13.626 | -9.03% | 24/24 |
+| Prefix | 6 | `00003f` | 14.520 | 11.674 | -19.80% | 24/24 |
+| Prefix | 12 | `000fff` | 13.762 | 7.897 | -42.18% | 24/24 |
+| Prefix | 18 | `03ffff` | 13.624 | 4.881 | -64.69% | 24/24 |
+| Prefix | 21 | `1fffff` | 13.306 | 3.289 | -75.72% | 24/24 |
+| Scattered | 12 | `555555` | 13.099 | 13.590 | +3.78% | 3/24 |
+| Scattered | 18 | `777777` | 12.897 | 7.311 | -44.04% | 24/24 |
+| Scattered | 21 | `7f7f7f` | 12.857 | 4.398 | -65.58% | 24/24 |
+| Prefix | 24 | `ffffff` | 12.843 | 1.728 | -86.57% | 24/24 |
+
+With a single empty leading segment, skipping won 17 of 24 pairs. With three leading segments empty (12.5% of K), it won all 24. Clearing half of K cut time by 42.18% when contiguous at the front but added 3.78% when alternating. The first case needs one tensor operation and the second needs twelve with synchronization and accumulation. The scattered pattern won all 24 pairs at 75% empty. These are sampled patterns on modified operands. Neither fixture naturally skipped any of the 24 segments in MLP down.
+
+### Fresh Tokyo launches
+
+Both cases use the same precompiled benchmark executable. Case `_` runs the production wide down projection. Case `g` enables the mask scan and conditional reduction. We launched two groups in orders `_gg_` and `g__g`, each image in a new process with no model warm-up or file cache reset. Both keep the latency trial, fused QKV and paired gate/up, W8A8, token-major BF16 attention, 1824×1216 and eight steps. The PNG timer ends at the saved-file message. Exit includes process teardown. All deltas are skip minus dense in seconds.
+
+| Order | Dense PNG s | Skip PNG s | PNG Δ s | Dense DiT s | Skip DiT s | DiT Δ s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `_g` | 32.286 | 37.783 | +5.497 | 27.663 | 33.039 | +5.376 |
+| `g_` | 34.083 | 35.764 | +1.681 | 29.792 | 31.209 | +1.417 |
+| `g_` | 31.435 | 32.237 | +0.802 | 27.138 | 28.034 | +0.896 |
+| `_g` | 34.063 | 41.883 | +7.820 | 29.438 | 35.733 | +6.295 |
+| Mean | 32.967 | 36.917 | +3.950 | 28.508 | 32.004 | +3.496 |
+
+The skip path took longer through PNG in all four pairs. Mean PNG time increased by 3.950 s and the median paired increase was 3.589 s. Mean DiT time increased by 3.496 s. Every live mask count agreed with the independent scan, with zero MACs saved.
+
+| Case | Setup s | VAE s | Exit s | DiT MHz | DiT active | DiT Mcycles |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Dense | 0.908 | 3.241 | 33.005 | 831.5 | 99.44% | 23,538.6 |
+| Skip | 1.127 | 3.385 | 36.960 | 747.2 | 99.30% | 23,559.0 |
+
+macmon 0.12.2 sampled every 500 ms on AC power. Mcycles estimate the integral of GPU frequency times active fraction over the DiT interval. The mean changed by +0.09%. Frequency varied between launches. These four pairs cannot isolate the latency of the mask scan alone.
+
+At the dense mean, work outside DiT including startup and PNG took 4.459 s. Holding that time fixed leaves 5.541 s for DiT under a 10 s budget, requiring a 5.14× speedup over 28.508 s. Even if all that DiT time were available for the four dense projections, they would need to sustain 174.6 TOPS, counting a multiply and an add as two operations. Attention and the remaining DiT work also need time.
+
+### Validation and reproduction
+
+The first replay stopped on a BF16 difference during warm-up. An added 536 × 4,096 test exercised the production wide path and reproduced the failure with the initial shader. Disabling floating-point reassociation and explicitly applying the activation scale first passed that test. We rebuilt and restarted the measurements. A separate 207 × 384 test checks the masks and coverage counts, all 79,488 integer dot products against the CPU and the BF16 residual against the dense Metal path. These tests cover empty, alternating, fully populated and partial tiles, including 15- and 24-row tails.
+
+Each of the 264 timed replay pairs matched in all 35,487,744 BF16 residual values. The four scans and replays, eight fresh Tokyo launches and one Kyoto skip launch under Metal API Validation all reproduced their corresponding PNGs byte for byte. The production executables, Metal source and compiled library matched a clean build of `8058802` byte for byte. All three Metal suites, the tile tests and 67 offline tests passed. The updated analyzer reproduced four Strassen replay summaries and 44 process reports covering 140 launches from experiments 34–40.
+
+Use Bash, Python 3.11 or newer, macmon, the macOS 26 SDK and the prepared Tokyo and Kyoto fixtures. The final analysis compares the live count with the independent Tokyo scan and checks that both groups used a single binary.
+
+```bash
+set -euo pipefail
+unset MTL_DEBUG_LAYER
+make -j4 build/bench_dit_zero build/qwen_image_native build/qwen_image_native_metallib build/test_dit_tiles
+./build/test_dit_tiles
+python3 -B -m unittest discover -s tools -p 'test_*.py'
+MTL_DEBUG_LAYER=1 ./build/bench_dit_zero --self-test
+MTL_DEBUG_LAYER=1 make test-metal
+out=$(mktemp -d build/dit-zero.XXXXXX)
+args=(--mode generate --width 1824 --height 1216 --steps 8 --metal-latency-trial --dit-fused)
+for scene in tokyo kyoto; do
+    fixture=build/tokyo-1824
+    if test "$scene" = kyoto; then fixture=build/kyoto-fox-wagasa-semi-realistic; fi
+    for mode in scan replay; do
+        stem=$out/$mode-$scene
+        ./build/bench_dit_zero "${args[@]}" --ref-dir "$fixture" --zero-experiment "$mode" \
+            --out-png "$stem.png" --json-out "$stem.json" > "$stem.log" 2>&1
+        python3 -B tools/analyze_dit_zero.py "$scene" "$stem.log" --json-out "$stem-summary.json"
+    done
+done
+stem=$out/validation-skip
+MTL_DEBUG_LAYER=1 ./build/bench_dit_zero "${args[@]}" --zero-experiment skip \
+    --ref-dir build/kyoto-fox-wagasa-semi-realistic --out-png "$stem.png" --json-out "$stem.json" > "$stem.log" 2>&1
+grep -Fx '[zero] mode=skip visits=1024 down=256 macs=0' "$stem.log"
+grep -F 'Metal API Validation Enabled' "$stem.log"
+grep -F 'Kernel library=metallib,' "$stem.log"
+cmp "$stem.png" build/kyoto-fox-wagasa-semi-realistic.png
+for order in _gg_ g__g; do
+    dir=$out/fresh/$order
+    python3 -B tools/bench_dit_sustained.py "$dir" --order "$order" --interval 500
+    python3 -B tools/analyze_dit_sustained.py "$dir" --json-out "$dir/summary.json"
+done
+python3 -B tools/analyze_dit_zero.py tokyo "$out/scan-tokyo.log" --fresh "$out/fresh" --json-out "$out/launches.json"
 ```

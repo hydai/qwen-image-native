@@ -168,6 +168,13 @@ int RunOptions::run(int argc, char** argv) {
 #endif
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
+#ifdef QWEN_METAL_ZERO_BENCH
+        if (a == "--self-test" && argc == 2) return zero_bench::self_test();
+        if (a == "--zero-experiment") {
+            zero_bench::select(++i < argc ? argv[i] : "");
+            continue;
+        }
+#endif
 #ifdef QWEN_METAL_STRASSEN_BENCH
         if (a == "--self-test" && argc == 2) return strassen::self_test();
         if (a == "--strassen-experiment") {
@@ -416,6 +423,14 @@ int RunOptions::run(int argc, char** argv) {
         throw std::runtime_error("TE load benchmark requires a single unwarmed 1824x1216 eight-step "
                                  "fused trial and a TE experiment. Use --te-only-out without image outputs.");
 #endif
+#ifdef QWEN_METAL_ZERO_BENCH
+    if (zero_bench::experiment.empty() || !dit_fused || warmup || !next_images.empty() ||
+        max_steps != 8 || width != 1824 || height != 1216 || !metal_uses_wide_down() ||
+        mps_up_mask != 31 || mid_attention != MetalVAEAttention::Native ||
+        profile_vae || dit_profile != MetalDiTProfile::Off || fa_variant != 0)
+        throw std::runtime_error("Expected --zero-experiment with one unprofiled "
+                                 "1824x1216 eight-step fused trial without warmup.");
+#endif
 #ifdef QWEN_METAL_STRASSEN_BENCH
     if (strassen::experiment.empty() || !dit_fused || warmup || !next_images.empty() ||
         max_steps != 8 || width != 1824 || height != 1216 || !metal_uses_wide_down() ||
@@ -515,7 +530,7 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
         steps = (int)sigmas.size() - 1;
     }
     auto noise_h = read_bin<float>(ref_dir + "/noise.bin");
-#ifdef QWEN_METAL_STRASSEN_BENCH
+#if defined(QWEN_METAL_STRASSEN_BENCH) || defined(QWEN_METAL_ZERO_BENCH)
     if (steps != 8 || sigmas.size() != 9) throw std::runtime_error("Expected an eight-step schedule");
 #endif
 #ifdef QWEN_METAL_MLP_BENCH
@@ -778,6 +793,9 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
                 if (s == 0) dit_step0_ms = ms;
             }
             dit_total_ms = tot_timer.stop_ms(st);
+#ifdef QWEN_METAL_ZERO_BENCH
+            zero_bench::finish();
+#endif
 #ifdef QWEN_METAL_STRASSEN_BENCH
             strassen::finish();
 #endif
@@ -878,6 +896,9 @@ int RunOptions::run_image(Models& models, bool retain, bool warmup) const {
             fprintf(jf, "{\n");
 #ifdef QWEN_METAL
             fprintf(jf, "  \"dit_fused\": %s,\n", dit_fused ? "true" : "false");
+#ifdef QWEN_METAL_ZERO_BENCH
+            fprintf(jf, "  \"zero_experiment\": \"%s\",\n", zero_bench::experiment.c_str());
+#endif
 #ifdef QWEN_METAL_STRASSEN_BENCH
             fprintf(jf, "  \"strassen_experiment\": \"%s\",\n", strassen::experiment.c_str());
 #endif

@@ -1,7 +1,7 @@
 """Offline checks for the sustained Metal benchmark. No GPU or weights required."""
 import unittest
 
-from analyze_dit_sustained import gate_upload, check_policy, check_samples, check_strassen, paired_qos, window
+from analyze_dit_sustained import gate_upload, check_policy, check_samples, check_strassen, check_zero, paired_qos, window
 from bench_dit_sustained import CASES
 
 
@@ -56,6 +56,23 @@ class TraceTests(unittest.TestCase):
         for lo, hi in [(-1, 0.1), (0.2, 0.2), (0.4, 0.6)]:
             with self.assertRaises(ValueError):
                 window(self.rows, lo, hi)
+
+
+class ZeroTests(unittest.TestCase):
+    def test_zero_launch(self):
+        for case, mode, count in (("_", "base", 0), ("g", "skip", 256)):
+            self.assertEqual(CASES[case], ("bench_dit_zero", "--dit-fused", "--zero-experiment", mode))
+            log = f"[zero] mode={mode} visits=1024 down={count} macs=0\n"
+            meta = dict(zero_experiment=mode)
+            check_zero(meta, log, case)
+            for bad in ("", log * 2, log.replace("1024", "1023"), log.replace("macs=0", "macs=1"),
+                        log.replace(f"down={count}", "down=1"), log + "[zero-pair]", log + "[zero-scan]"):
+                with self.subTest(log=bad), self.assertRaises(ValueError):
+                    check_zero(meta, bad, case)
+            with self.assertRaises(ValueError):
+                check_zero(meta, log, "M")
+            with self.assertRaises(ValueError):
+                check_zero({}, log, case)
 
 
 class StrassenTests(unittest.TestCase):

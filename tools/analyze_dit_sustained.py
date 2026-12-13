@@ -8,7 +8,7 @@ from statistics import mean, median
 
 from analyze_dit_pipeline import check_pipelines, library_ms, paired_processes
 from bench_dit_sustained import (
-    CASES, COMBOS, COMPILED, FIELDS, FILES, GRAPHS, KEYS, LAYOUTS, PIPELINES, PREFIXES, STORES, STRASSEN, STRIDES, TE_CASES, TILES, TOKENS, TOKYO,
+    CASES, COMBOS, COMPILED, FIELDS, FILES, GRAPHS, KEYS, LAYOUTS, PIPELINES, PREFIXES, STORES, STRASSEN, STRIDES, TE_CASES, TILES, TOKENS, TOKYO, ZERO,
     digest, write,
 )
 
@@ -128,6 +128,21 @@ def check_layout(log, case):
     require("[joint]" not in log and "[steps-ms]" not in log, "Replay in process timing")
 
 
+def check_zero(meta, log, case):
+    mode = ZERO.get(case)
+    require(meta.get("zero_experiment") == mode, "Unexpected zero experiment")
+    require("[zero-pair]" not in log and "[zero-scan]" not in log, "Zero diagnostics in process timing")
+    if not mode:
+        require("[zero]" not in log, "Unexpected zero dispatches")
+        return
+    count = 256 if mode == "skip" else 0
+    matches = re.findall(rf"^\[zero\] mode={mode} visits=1024 down={count} macs=([0-9]+)$", log, re.M)
+    require(len(matches) == log.count("[zero]") == 1, "Unexpected zero coverage")
+    skipped = int(matches[0])
+    require(skipped <= count * 8664 * 4096 * 12288 and skipped % (8 * 128 * 512) == 0,
+            "Invalid skipped MAC count")
+
+
 def check_strassen(meta, log, case):
     mode = STRASSEN.get(case)
     require(meta.get("strassen_experiment") == mode, "Unexpected Strassen experiment")
@@ -144,13 +159,14 @@ def check_strassen(meta, log, case):
 
 
 def check_generation(meta, log, case, events):
+    check_zero(meta, log, case)
     check_strassen(meta, log, case)
     pipeline = COMBOS.get(case) or KEYS.get(case) or STRIDES.get(case) or STORES.get(case) or PIPELINES.get(case)
     compiled = case in COMPILED or case in TILES
     combo = compiled or case in COMBOS or case in TOKENS or case in GRAPHS
     if combo:
         pipeline = CASES[case][-1]
-    fused = case in ("F", "M") or case in TE_CASES or case in STRASSEN or pipeline is not None
+    fused = case in ("F", "M") or case in TE_CASES or case in STRASSEN or case in ZERO or pipeline is not None
     expected = dict(
         width=1824,
         height=1216,
@@ -181,8 +197,8 @@ def check_generation(meta, log, case, events):
             not any(marker in log for marker in ("[pipeline", "[stores]", "[stride]", "[keys]", "[combo]", "[layout]", "[tiles]")),
             "Unexpected pipeline instrumentation",
         )
-    lib = "metallib" if case == "M" or compiled or case in STRASSEN else "source"
-    if compiled or case in GRAPHS or case in STRASSEN:
+    lib = "metallib" if case == "M" or compiled or case in STRASSEN or case in ZERO else "source"
+    if compiled or case in GRAPHS or case in STRASSEN or case in ZERO:
         library_ms(log, lib)
     markers = (
         "Apple M5 Max",
@@ -454,6 +470,8 @@ def analyze(folder):
         report["paired_combo"] = pairs
     if pairs := paired_processes(results, "b", TOKENS):
         report["paired_tokens"] = pairs
+    if pairs := paired_processes(results, "_", ZERO):
+        report["paired_zero"] = pairs
     if pairs := paired_processes(results, "E", STRASSEN):
         report["paired_strassen"] = pairs
     if pairs := paired_processes(results, "t", GRAPHS):

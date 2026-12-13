@@ -4,6 +4,9 @@
 #endif
 #include "safetensors.h"
 #include "kernels.h"
+#ifdef QWEN_METAL_ZERO_BENCH
+#include "bench_dit_zero.h"
+#endif
 #ifdef QWEN_METAL_STRASSEN_BENCH
 #include "bench_dit_strassen.h"
 #endif
@@ -626,6 +629,9 @@ struct QwenImage21DiT {
 #ifdef QWEN_METAL_STRIDE_BENCH
             if (dit_pipeline::padded(dit_pipeline::current, false)) qkv_weights = B.stride_qkv;
 #endif
+#ifdef QWEN_METAL_ZERO_BENCH
+            if (!is_prefix) zero_bench::observe(i, 0, d_x_q8, qkv_weights, M);
+#endif
             metal_fused_qkv(d_x_q8, d_x_sc, qkv_weights, B.d_s_qkv, d_q, k_dst, v_dst,
                             B.d_norm_q, B.d_norm_k, rcos, rsin, M, Sk, EPS);
             // The final prefix state has no consumer beyond this layer's K/V.
@@ -690,6 +696,9 @@ struct QwenImage21DiT {
             else
 #endif
             {
+#ifdef QWEN_METAL_ZERO_BENCH
+                if (!is_prefix) zero_bench::observe(i, 1, d_x_q8, B.d_w_out, M);
+#endif
                 launch_gemm_i8_gate_resid(d_x_q8, d_x_sc, B.d_w_out, B.d_s_out, d_act, g1, M, DIM, DIM, st);
             }
         }
@@ -735,6 +744,9 @@ struct QwenImage21DiT {
 #ifdef QWEN_METAL_STRIDE_BENCH
                 if (dit_pipeline::padded(dit_pipeline::current, true)) gate_weights = B.stride_gate;
 #endif
+#ifdef QWEN_METAL_ZERO_BENCH
+                if (!is_prefix) zero_bench::observe(i, 2, d_x_q8, gate_weights, M);
+#endif
 #ifdef QWEN_METAL_STRASSEN_BENCH
                 if (!is_prefix)
                     strassen::project(i, d_x_q8, d_x_sc, gate_weights, B.d_s_gu, d_swiglu, M);
@@ -779,7 +791,12 @@ struct QwenImage21DiT {
             else
 #endif
             {
-                launch_gemm_i8_gate_resid(d_x_q8, d_x_sc, B.d_w_mlp_out, B.d_s_mlp_out, d_act, g2, M, DIM, INTER, st);
+#ifdef QWEN_METAL_ZERO_BENCH
+                if (!is_prefix)
+                    zero_bench::down(i, d_x_q8, d_x_sc, B.d_w_mlp_out, B.d_s_mlp_out, d_act, g2, M);
+                else
+#endif
+                    launch_gemm_i8_gate_resid(d_x_q8, d_x_sc, B.d_w_mlp_out, B.d_s_mlp_out, d_act, g2, M, DIM, INTER, st);
             }
         }
 #ifdef QWEN_METAL_THROUGHPUT_BENCH
