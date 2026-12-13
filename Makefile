@@ -56,7 +56,13 @@ $(BUILD)/bench_dit_keys: src/main.hip $(wildcard src/qwen_*.hip) src/safetensors
 $(BUILD)/bench_te_load: src/main.hip $(wildcard src/qwen_*.hip) src/safetensors.h src/png_writer.h tools/bench_te_load.h $(METAL_DEPS) | $(BUILD)
 	$(CXX) $(METAL_FLAGS) -Itools -DQWEN_METAL_TE_BENCH -x objective-c++ src/main.hip $(METAL_HOST) $(METAL_LIBS) -o $@
 
-$(BUILD)/qwen_kernels.metallib $(BUILD)/bench_dit_combo.metallib: $(BUILD)/%.metallib: $(BUILD)/%.metal
+$(BUILD)/bench_dit_strassen.metal: $(METAL_SOURCE) tools/bench_dit_strassen.metal
+	cat $^ > $@
+
+$(BUILD)/bench_dit_strassen: src/main.hip $(wildcard src/qwen_*.hip) src/safetensors.h src/png_writer.h tools/bench_dit_strassen.h tools/bench_dit_strassen.mm $(METAL_DEPS) $(BUILD)/bench_dit_strassen.metallib
+	$(CXX) $(METAL_FLAGS) -Itools -DQWEN_METAL_STRASSEN_BENCH -DQWEN_PRECOMPILED_METAL -x objective-c++ src/main.hip $(METAL_HOST) tools/bench_dit_strassen.mm $(subst $(METAL_SOURCE),$(BUILD)/bench_dit_strassen.metal,$(METAL_LIBS)) -Wl,-sectcreate,__TEXT,__qwen_metallib,$(BUILD)/bench_dit_strassen.metallib -o $@
+
+$(BUILD)/qwen_kernels.metallib $(BUILD)/bench_dit_combo.metallib $(BUILD)/bench_dit_strassen.metallib: $(BUILD)/%.metallib: $(BUILD)/%.metal
 	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_TENSOR_INT8=1 -fmodules-cache-path=$(BUILD)/metal-modules $< -o $@
 
 $(BUILD)/qwen_image_native_metallib: src/main.hip $(wildcard src/qwen_*.hip) src/safetensors.h src/png_writer.h $(METAL_DEPS) $(BUILD)/qwen_kernels.metallib | $(BUILD)

@@ -46,6 +46,7 @@ All experiments below have M5 Max measurements. A matched M4 run is still open. 
 | [36 · SDPA output order and head grouping](#experiment-36--sdpa-output-order-and-head-grouping) | Token-major 1 × 32, head-major 1 × 32 and head-major 4 × 8 with identical residual projection stores | Head-major 1 × 32 saved 0.932 s through PNG but cost 1.37% in matched DiT replay. Head-major 4 × 8 lost all eight matched steps. Keep token-major. |
 | [37 · Precompiled DiT layouts with duplicate controls](#experiment-37--precompiled-dit-layouts-with-duplicate-controls) | Token-major twice and head-major at 1 × 32 with a compiled library, plus head-major from source | Head-major cost 3.66% in matched DiT and 0.782 s through PNG. Precompilation saved 276 ms on the first Metal timer but won 2/6 PNG comparisons. Keep token-major. |
 | [38 · INT8 MLP tile order](#experiment-38--int8-mlp-tile-order) | Dynamic panels, fixed-height indexing and three alternative 8 × 8 traversals | Fixed indexing saved 1.09% in the initial matched replay but cost 0.296 s through PNG. Morton order beat the original in 2/6 launches. Keep dynamic panels. |
+| [39 · Exact Strassen gate and up projections](#experiment-39--exact-strassen-gate-and-up-projections) | Seven INT8 products with sparse carry correction against the original paired projection | Raw products saved 7.81–11.60% in replay. Full lost all 24 gate pairs and added 8.206 s through PNG on average. Keep the fused gate. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -3656,4 +3657,127 @@ done
 python3 -B tools/bench_dit_combo.py "$out" --tiles --json-out "$out/trial.json"
 python3 -B tools/bench_dit_combo.py "$out/repeat" --tiles --capture
 python3 -B tools/analyze_dit_pipeline.py --combo --metallib "$out/repeat/matched/steps.log"
+```
+
+## Experiment 39 · Exact Strassen gate and up projections
+
+[Experiment 38](#experiment-38--int8-mlp-tile-order) changed tile traversal without changing the number of products. Can one level of Strassen multiplication save time in the largest INT8 projection while preserving every integer dot product?
+
+**Keep the original fused projection.** The seven products saved 7.81–11.60% of raw multiplication time across six inputs. Recombination consumed those savings even when we omitted preparation and carry repair. With exact corrections, the trial took 1.98–2.25× as long per sampled gate and added 8.206 s through PNG on average. Both prompts retained byte-identical output.
+
+### Seven half-size products
+
+The paired projection multiplies an 8,664 × 4,096 activation matrix by the transpose of a 24,576 × 4,096 weight matrix. Splitting each axis in half replaces eight products with seven. Across all 256 image blocks, that reduces the logical gate/up work from 446.54 to 390.72 trillion operations, counting a multiply and an add separately. Gate/up contributes 6/13 of the four INT8 projections, so this removes 5.77% of their original arithmetic before transforms and corrections.
+
+The benchmark keeps the 64-channel gate/up panels, per-row scales, BF16 rounding, prefix and all other operators. For each image block it prepares both operands, computes seven INT8 products with INT32 accumulators, repairs the sums, then combines the products directly into the SwiGLU epilogue. Each group uses four SIMD groups for a 64 × 128 tile. A half-plane ends with 44 live rows.
+
+A sum or difference of two signed bytes needs nine bits. For transformed operands `A = a + 256u` and `B = b + 256v`, the lowercase letters a and b denote signed low bytes and u and v are signed carries. The kernel computes
+
+```text
+A Bᵀ = a bᵀ + 256 (u Bᵀ + a vᵀ)
+```
+
+Using the full transformed B in the first correction includes the double carry once. Each row stores signed one-based indices for nonzero carries, with space for all 2,048 entries. The seven INT32 product planes occupy 1.388 GiB. The transformed bytes, transposes, indices and counts bring reusable scratch to 2.498 GiB. There is no persistent weight transform.
+
+### Matched projections
+
+On Apple M5 Max with macOS 26.7.3, we replayed the second denoising step at blocks 0, 16 and 31 for Tokyo and Kyoto. Each input had a warm-up followed by four pairs in AB, BA, BA, AB order. A uses the original fused gate. B includes both transforms, the seven products, both corrections and the epilogue. Each pair checks all 212,926,464 INT32 dots against a dense product and all 106,463,232 BF16 outputs against A outside the timers. The corrected gate output continues through the sampler.
+
+The table gives four-run medians in milliseconds. Dense and Seven both write raw INT32 products. Partial times Seven and recombination in one submission with the operands already prepared. It omits carry repair and discards the result. It is a cost diagnostic. Only Fused and Full time complete, valid projections.
+
+| Fixture | Block | Fused | Full | Dense | Seven | Partial | Full / fused |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Tokyo | 0 | 25.62 | 53.04 | 25.21 | 23.24 | 28.48 | 2.07× |
+| Tokyo | 16 | 26.38 | 53.41 | 25.31 | 22.64 | 27.67 | 2.02× |
+| Tokyo | 31 | 26.59 | 52.77 | 27.00 | 23.87 | 28.93 | 1.98× |
+| Kyoto | 0 | 28.56 | 64.26 | 31.54 | 28.32 | 36.71 | 2.25× |
+| Kyoto | 16 | 24.63 | 52.40 | 24.99 | 22.51 | 27.87 | 2.13× |
+| Kyoto | 31 | 25.47 | 51.89 | 25.47 | 23.47 | 28.04 | 2.04× |
+
+Seven beat Dense in 24/24 samples and saved 7.81–11.60% across the six block medians. Partial beat Fused in 4/24 samples and lost on all six medians. Full lost all 24 pairs. The raw product savings alone cannot cover the extra writes and recombination in this implementation. Each four-element set of outputs, one per quadrant, reads 4 + 2 + 2 + 4 product values. Together with the seven stores, this gives 19 × 4,332 × 12,288 × 4 bytes per gate and 1.036 TB per image before repairs. Caches can change physical traffic.
+
+The following stage timers synchronize individually. Their medians need not sum to Full. Carry percentages use only the five transformed planes per operand that can overflow.
+
+| Fixture | Block | Prepare (ms) | Fix X (ms) | Fix W (ms) | Combine (ms) | X carries | W carries |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Tokyo | 0 | 9.79 | 6.58 | 9.65 | 4.96 | 0.522% | 0.775% |
+| Tokyo | 16 | 10.09 | 6.57 | 9.31 | 4.90 | 0.597% | 0.766% |
+| Tokyo | 31 | 11.06 | 5.20 | 9.51 | 5.09 | 0.459% | 0.761% |
+| Kyoto | 0 | 11.41 | 10.12 | 14.35 | 5.98 | 0.515% | 0.775% |
+| Kyoto | 16 | 9.73 | 6.46 | 9.20 | 4.98 | 0.585% | 0.766% |
+| Kyoto | 31 | 9.78 | 4.22 | 9.42 | 5.17 | 0.391% | 0.761% |
+
+Each activation carry affects 12,288 columns and each weight carry affects 4,332 rows. Even at these low rates, that is 6.28–7.43 billion signed correction terms per sampled gate. Kyoto block 0 varied the most, with individual Full times of 50.15–84.36 ms.
+
+### Fresh launches
+
+E and Z use the same precompiled benchmark binary. E calls the original fused gate for all 256 image blocks and Z replaces all 256. Each process generates Tokyo seed 42 at 1824×1216 with eight steps, W8A8 weights, BF16 attention, wide down, native VAE mid attention and all five MPS upsampling stages. There is no warm-up or replay. File caches remain available.
+
+We ran EZZE then ZEEZ so each arm occupied each position once across the two sequences. The four pairs are adjacent within those orders. PNG measures launch through the saved-file message. Exit includes teardown. Active frequency and estimated active cycles use 500 ms system-wide macmon samples clipped to the DiT interval.
+
+| Order · position | Case | Setup (s) | DiT (s) | VAE (s) | PNG (s) | Exit (s) | DiT MHz | Estimated DiT cycles (billions) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| EZZE · 1 | E | 1.457 | 39.446 | 3.416 | 44.857 | 44.899 | 633 | 24.69 |
+| EZZE · 2 | Z | 1.062 | 41.017 | 3.771 | 46.186 | 46.225 | 735 | 30.03 |
+| EZZE · 3 | Z | 0.991 | 38.223 | 3.158 | 42.686 | 42.718 | 794 | 30.21 |
+| EZZE · 4 | E | 0.876 | 28.062 | 3.066 | 32.299 | 32.337 | 855 | 23.86 |
+| ZEEZ · 1 | Z | 0.886 | 35.744 | 3.228 | 40.269 | 40.306 | 859 | 30.56 |
+| ZEEZ · 2 | E | 1.032 | 26.048 | 2.820 | 30.224 | 30.262 | 926 | 24.04 |
+| ZEEZ · 3 | E | 0.878 | 26.004 | 3.239 | 30.413 | 30.450 | 927 | 24.00 |
+| ZEEZ · 4 | Z | 0.919 | 36.902 | 3.331 | 41.479 | 41.512 | 825 | 30.31 |
+| FM · 1 | F | 0.860 | 26.402 | 2.837 | 31.031 | 31.067 | 903 | 23.69 |
+| FM · 2 | M | 0.861 | 24.763 | 2.808 | 29.066 | 29.102 | 962 | 23.68 |
+
+The final two launches check the production executable with Metal source (F) and the precompiled library (M) separately. The four adjacent E/Z comparisons give these results.
+
+| Metric | E mean | Z mean | Mean Z − E | Median paired Z − E | Z wins |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| PNG (s) | 34.449 | 42.655 | +8.206 | +10.216 | 0/4 |
+| DiT (s) | 29.890 | 37.971 | +8.081 | +9.928 | 0/4 |
+| Setup (s) | 1.061 | 0.965 | -0.096 | -0.053 | 2/4 |
+| Estimated DiT cycles (billions) | 24.147 | 30.276 | +6.129 | +6.330 | 0/4 |
+
+Z averaged 23.82% longer through PNG. Active GPU frequency varied from 633 to 927 MHz. The first control ran at 633 MHz, compared with 735 MHz for its trial. The PNG gap in that pair was 1.329 s. Estimated DiT active cycles increased 21.6–27.1% across the four pairs. These are estimates from system-wide activity, so other GPU users and frequency transitions can affect them.
+
+### Ten-second budget
+
+The fastest control reached PNG in 29.066 s, including 24.763 s in DiT. Holding the other stages fixed leaves 5.697 s for DiT, or 22.25 ms per image block. Even the entire 5.77% arithmetic reduction across the four projections would fall far short of the required 4.35× DiT throughput. A future seven-product implementation would need to address intermediate storage as well as carry repair.
+
+### Verification and reproduction
+
+All 11 Tokyo images and both Kyoto images in the measured set matched their reference PNGs byte for byte. The full Kyoto run used 157 prefix tokens and replaced all 256 image gates under Metal API Validation. The independent CPU test covers signed extrema, zero, full carry lists, simultaneous carries and partial tiles. The two prompt replays check the dense dots and BF16 results on real layers. The full image launches check gate coverage and final PNGs.
+
+All three Metal suites, the tile traversal test and 57 offline tests passed. A clean build reproduced both production executables, the production Metal source and library, and the experiment 38 binary from `d8ccca1` byte for byte. The updated analyzer reproduced all 37 saved summaries for experiments 34–38, covering 114 launches. The three launch orders passed timing and telemetry checks on the first attempt.
+
+Use Bash, Python 3.11 or newer, macmon, the macOS 26 SDK and the prepared Tokyo and Kyoto fixtures. If a timing or telemetry check fails, keep that trace separately and repeat the entire order once.
+
+```bash
+set -euo pipefail
+unset MTL_DEBUG_LAYER
+make -j4 build/bench_dit_strassen build/qwen_image_native build/qwen_image_native_metallib build/test_dit_tiles
+./build/test_dit_tiles
+python3 -B -m unittest discover -s tools -p 'test_*.py'
+MTL_DEBUG_LAYER=1 ./build/bench_dit_strassen --self-test
+MTL_DEBUG_LAYER=1 make test-metal
+out=$(mktemp -d build/dit-strassen.XXXXXX)
+args=(--mode generate --width 1824 --height 1216 --steps 8 --metal-latency-trial --dit-fused)
+for scene in tokyo kyoto; do
+    fixture=build/tokyo-1824
+    if test "$scene" = kyoto; then fixture=build/kyoto-fox-wagasa-semi-realistic; fi
+    stem=$out/replay-$scene
+    ./build/bench_dit_strassen "${args[@]}" --ref-dir "$fixture" --strassen-experiment replay \
+        --out-png "$stem.png" --json-out "$stem.json" > "$stem.log" 2>&1
+    python3 -B tools/analyze_dit_strassen.py "$scene" "$stem.log" --json-out "$out/$scene-summary.json"
+done
+stem=$out/validation-kyoto
+MTL_DEBUG_LAYER=1 ./build/bench_dit_strassen "${args[@]}" --strassen-experiment full \
+    --ref-dir build/kyoto-fox-wagasa-semi-realistic --out-png "$stem.png" --json-out "$stem.json" > "$stem.log" 2>&1
+grep -Fx '[strassen] mode=full image_gates=256 replaced=256' "$stem.log"
+grep -F 'Metal API Validation Enabled' "$stem.log"
+cmp "$stem.png" build/kyoto-fox-wagasa-semi-realistic.png
+for order in EZZE ZEEZ FM; do
+    dir=$out/fresh/$order
+    python3 -B tools/bench_dit_sustained.py "$dir" --order "$order" --interval 500
+    python3 -B tools/analyze_dit_sustained.py "$dir" --json-out "$dir/summary.json"
+done
 ```

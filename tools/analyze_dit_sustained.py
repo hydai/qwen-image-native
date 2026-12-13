@@ -8,7 +8,7 @@ from statistics import mean, median
 
 from analyze_dit_pipeline import check_pipelines, library_ms, paired_processes
 from bench_dit_sustained import (
-    CASES, COMBOS, COMPILED, FIELDS, FILES, GRAPHS, KEYS, LAYOUTS, PIPELINES, PREFIXES, STORES, STRIDES, TE_CASES, TILES, TOKENS, TOKYO,
+    CASES, COMBOS, COMPILED, FIELDS, FILES, GRAPHS, KEYS, LAYOUTS, PIPELINES, PREFIXES, STORES, STRASSEN, STRIDES, TE_CASES, TILES, TOKENS, TOKYO,
     digest, write,
 )
 
@@ -128,13 +128,29 @@ def check_layout(log, case):
     require("[joint]" not in log and "[steps-ms]" not in log, "Replay in process timing")
 
 
+def check_strassen(meta, log, case):
+    mode = STRASSEN.get(case)
+    require(meta.get("strassen_experiment") == mode, "Unexpected Strassen experiment")
+    if not mode:
+        require("[strassen]" not in log, "Unexpected Strassen dispatches")
+        return
+    expected = 256 if mode == "full" else 0
+    marker = f"[strassen] mode={mode} image_gates=256 replaced={expected}"
+    require(
+        log.count("[strassen]") == 1 and marker in log.splitlines()
+        and not any(tag in log for tag in ("[pair]", "[stage]", "[carry]")),
+        "Missing gate coverage or unexpected Strassen replay",
+    )
+
+
 def check_generation(meta, log, case, events):
+    check_strassen(meta, log, case)
     pipeline = COMBOS.get(case) or KEYS.get(case) or STRIDES.get(case) or STORES.get(case) or PIPELINES.get(case)
     compiled = case in COMPILED or case in TILES
     combo = compiled or case in COMBOS or case in TOKENS or case in GRAPHS
     if combo:
         pipeline = CASES[case][-1]
-    fused = case in ("F", "M") or case in TE_CASES or pipeline is not None
+    fused = case in ("F", "M") or case in TE_CASES or case in STRASSEN or pipeline is not None
     expected = dict(
         width=1824,
         height=1216,
@@ -165,8 +181,8 @@ def check_generation(meta, log, case, events):
             not any(marker in log for marker in ("[pipeline", "[stores]", "[stride]", "[keys]", "[combo]", "[layout]", "[tiles]")),
             "Unexpected pipeline instrumentation",
         )
-    lib = "metallib" if case == "M" or compiled else "source"
-    if compiled or case in GRAPHS:
+    lib = "metallib" if case == "M" or compiled or case in STRASSEN else "source"
+    if compiled or case in GRAPHS or case in STRASSEN:
         library_ms(log, lib)
     markers = (
         "Apple M5 Max",
@@ -438,6 +454,8 @@ def analyze(folder):
         report["paired_combo"] = pairs
     if pairs := paired_processes(results, "b", TOKENS):
         report["paired_tokens"] = pairs
+    if pairs := paired_processes(results, "E", STRASSEN):
+        report["paired_strassen"] = pairs
     if pairs := paired_processes(results, "t", GRAPHS):
         report["paired_graphs"] = pairs
     return report

@@ -1,7 +1,8 @@
 """Offline checks for the sustained Metal benchmark. No GPU or weights required."""
 import unittest
 
-from analyze_dit_sustained import gate_upload, check_policy, check_samples, paired_qos, window
+from analyze_dit_sustained import gate_upload, check_policy, check_samples, check_strassen, paired_qos, window
+from bench_dit_sustained import CASES
 
 
 def reading(t, active, mhz, power):
@@ -55,6 +56,25 @@ class TraceTests(unittest.TestCase):
         for lo, hi in [(-1, 0.1), (0.2, 0.2), (0.4, 0.6)]:
             with self.assertRaises(ValueError):
                 window(self.rows, lo, hi)
+
+
+class StrassenTests(unittest.TestCase):
+    def test_full_and_control_use_same_binary(self):
+        for case, mode, count in (("E", "base", 0), ("Z", "full", 256)):
+            self.assertEqual(CASES[case], ("bench_dit_strassen", "--dit-fused", "--strassen-experiment", mode))
+            log = f"[strassen] mode={mode} image_gates=256 replaced={count}\n"
+            check_strassen(dict(strassen_experiment=mode), log, case)
+
+    def test_incomplete_or_instrumented_launch(self):
+        log = "[strassen] mode=full image_gates=256 replaced=256\n"
+        meta = dict(strassen_experiment="full")
+        for text in ("", log * 2, log.replace("replaced=256", "replaced=25"),
+                     log.replace("image_gates=256", "image_gates=255"), log + "[stage]", log + "[pair]"):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                check_strassen(meta, text, "Z")
+        for changed, case in (({}, "Z"), (meta, "M"), (meta, "E"), (dict(strassen_experiment="replay"), "Z")):
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                check_strassen(changed, log, case)
 
 
 class PolicyTests(unittest.TestCase):

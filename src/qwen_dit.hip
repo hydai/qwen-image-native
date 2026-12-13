@@ -4,6 +4,9 @@
 #endif
 #include "safetensors.h"
 #include "kernels.h"
+#ifdef QWEN_METAL_STRASSEN_BENCH
+#include "bench_dit_strassen.h"
+#endif
 #ifdef QWEN_METAL_PIPELINE_BENCH
 #include "bench_dit_pipeline.h"
 #endif
@@ -732,7 +735,12 @@ struct QwenImage21DiT {
 #ifdef QWEN_METAL_STRIDE_BENCH
                 if (dit_pipeline::padded(dit_pipeline::current, true)) gate_weights = B.stride_gate;
 #endif
-                metal_paired_gate(d_x_q8, d_x_sc, gate_weights, B.d_s_gu, d_swiglu, M);
+#ifdef QWEN_METAL_STRASSEN_BENCH
+                if (!is_prefix)
+                    strassen::project(i, d_x_q8, d_x_sc, gate_weights, B.d_s_gu, d_swiglu, M);
+                else
+#endif
+                    metal_paired_gate(d_x_q8, d_x_sc, gate_weights, B.d_s_gu, d_swiglu, M);
             } else
 #endif
                 launch_gemm_i8_swiglu(d_x_q8, d_x_sc, B.d_w_gu, B.d_s_gu, d_swiglu, M, INTER, DIM, st);
