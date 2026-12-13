@@ -28,8 +28,15 @@ $(BUILD)/bench_dit_stores: src/main.hip $(wildcard src/qwen_*.hip) src/safetenso
 $(BUILD)/bench_dit_combo.metal: $(METAL_SOURCE) tools/bench_dit_sdpa.metal tools/bench_dit_int8.metal
 	cat $^ > $@
 
-$(BUILD)/bench_dit_combo: src/main.hip $(wildcard src/qwen_*.hip) src/safetensors.h src/png_writer.h tools/bench_dit_pipeline.h tools/bench_dit_pipeline_runtime.h tools/bench_dit_combo.h $(METAL_DEPS) $(BUILD)/bench_dit_combo.metal
-	$(CXX) $(METAL_FLAGS) -Itools -DQWEN_METAL_PIPELINE_BENCH -DQWEN_METAL_STORE_BENCH -DQWEN_METAL_COMBO_BENCH -x objective-c++ src/main.hip $(METAL_HOST) $(subst $(METAL_SOURCE),$(BUILD)/bench_dit_combo.metal,$(METAL_LIBS)) -o $@
+COMBO_DEPS = src/main.hip $(wildcard src/qwen_*.hip) src/safetensors.h src/png_writer.h tools/bench_dit_pipeline.h tools/bench_dit_pipeline_runtime.h tools/bench_dit_combo.h $(METAL_DEPS) $(BUILD)/bench_dit_combo.metal
+COMBO_FLAGS = $(METAL_FLAGS) -Itools -DQWEN_METAL_PIPELINE_BENCH -DQWEN_METAL_STORE_BENCH -DQWEN_METAL_COMBO_BENCH
+COMBO_LIBS = $(subst $(METAL_SOURCE),$(BUILD)/bench_dit_combo.metal,$(METAL_LIBS))
+
+$(BUILD)/bench_dit_combo: $(COMBO_DEPS)
+	$(CXX) $(COMBO_FLAGS) -x objective-c++ src/main.hip $(METAL_HOST) $(COMBO_LIBS) -o $@
+
+$(BUILD)/bench_dit_combo_metallib: $(COMBO_DEPS) $(BUILD)/bench_dit_combo.metallib
+	$(CXX) $(COMBO_FLAGS) -DQWEN_PRECOMPILED_METAL -x objective-c++ src/main.hip $(METAL_HOST) $(COMBO_LIBS) -Wl,-sectcreate,__TEXT,__qwen_metallib,$(BUILD)/bench_dit_combo.metallib -o $@
 
 $(BUILD)/bench_dit_stride.metal: $(METAL_SOURCE) tools/bench_dit_stride.metal
 	cat $^ > $@
@@ -46,7 +53,7 @@ $(BUILD)/bench_dit_keys: src/main.hip $(wildcard src/qwen_*.hip) src/safetensors
 $(BUILD)/bench_te_load: src/main.hip $(wildcard src/qwen_*.hip) src/safetensors.h src/png_writer.h tools/bench_te_load.h $(METAL_DEPS) | $(BUILD)
 	$(CXX) $(METAL_FLAGS) -Itools -DQWEN_METAL_TE_BENCH -x objective-c++ src/main.hip $(METAL_HOST) $(METAL_LIBS) -o $@
 
-$(BUILD)/qwen_kernels.metallib: $(METAL_SOURCE)
+$(BUILD)/qwen_kernels.metallib $(BUILD)/bench_dit_combo.metallib: $(BUILD)/%.metallib: $(BUILD)/%.metal
 	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_TENSOR_INT8=1 -fmodules-cache-path=$(BUILD)/metal-modules $< -o $@
 
 $(BUILD)/qwen_image_native_metallib: src/main.hip $(wildcard src/qwen_*.hip) src/safetensors.h src/png_writer.h $(METAL_DEPS) $(BUILD)/qwen_kernels.metallib | $(BUILD)

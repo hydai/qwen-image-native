@@ -69,7 +69,7 @@ inline void select(std::string name) {
     sweep = name == "sweep" || shifted;
     if (sweep) return;
 #ifdef QWEN_METAL_COMBO_BENCH
-    if (name == "triplets") { paired = true; return; }
+    if (name == "triplets" || experiment == "layout-controls") { paired = true; return; }
 #endif
     for (int i = 0; i < Count; ++i) {
 #ifdef QWEN_METAL_COMBO_BENCH
@@ -93,6 +93,7 @@ inline void select(std::string name) {
     append("token-",token_modes);
     options += " or ";
     append("layout-",layout_modes);
+    options += ", layout-controls";
 #else
     for (auto mode : names) options += std::string(mode) + ", ";
     options += "sweep, sweep-shift or steps-<candidate>";
@@ -188,11 +189,16 @@ void compare_steps(float* velocity, size_t size, Run run) {
 #ifdef QWEN_METAL_COMBO_BENCH
     const int first = step ? 0 : -3;
     for (int slot = first; slot < 9; ++slot) {
-        current = triplet_mode(step,slot);
-        const bool trial = current != Base;
+        // For the duplicate control use the same graph and projection
+        // states as Base. Keep its label separate for the noise estimate.
+        const Mode arm = triplet_mode(step,slot);
+        const bool repeat = arm == Trial2 && experiment == "layout-controls";
+        current = repeat ? Base : arm;
+        const bool trial = arm != Base;
 #else
     const int first = step ? 0 : -2;
     for (int slot = first; slot < 4; ++slot) {
+        constexpr bool repeat = false;
         const bool trial = slot < 0 ? slot == -1 : (slot == 1 || slot == 2) != bool(step%2);
         current = trial ? selected : Base;
 #endif
@@ -208,7 +214,7 @@ void compare_steps(float* velocity, size_t size, Run run) {
         // The first pass can be a candidate. Save the actual control result.
         if (slot == first || !trial) memcpy(ref.data(),velocity,size*sizeof(float));
         printf("[pipeline-step] step=%d slot=%d mode=%s start=%llu end=%llu\n",
-               step+1,slot,mode_name(current),start,end);
+               step+1,slot,repeat ? "repeat" : mode_name(current),start,end);
     }
     memcpy(velocity,ref.data(),size*sizeof(float));
     fflush(stdout);

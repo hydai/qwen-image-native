@@ -4,9 +4,11 @@ import unittest
 
 from analyze_dit_pipeline import (
     COMBO_ARMS, GRAPH_ARMS, GRAPH_TRIPLET, TOKEN_ARMS, TOKEN_TRIPLET, TRIPLET,
-    blocks, check_pipelines, matched_steps, summarize,
+    blocks, check_pipelines, library_ms, matched_steps, summarize,
 )
-from bench_dit_combo import GRAPH_ORDERS, ORDERS, TOKEN_ORDERS, compare, study
+from bench_dit_combo import (
+    COMPILED_ORDERS, GRAPH_ORDERS, ORDERS, TOKEN_ORDERS, compare, duplicate_effect, study,
+)
 from bench_dit_sustained import CASES, COMBOS
 from test_dit_pipeline import sweep_records
 
@@ -72,6 +74,63 @@ class ComboTests(unittest.TestCase):
         self.assertAlmostEqual(pair["pct"], -600 / 74)
         self.assertEqual(pair["median_saved"], 2)
         self.assertEqual(pair["saved"], -2)
+
+    def test_compiled_orders(self):
+        mode, triplet, orders, labels = study(False, False, compiled=True)
+        self.assertEqual(mode, "layout-controls")
+        self.assertEqual(triplet, ("base", "head1", "repeat"))
+        self.assertEqual(labels, {"u": "base", "e": "repeat", "k": "head1", "i": "source"})
+        self.assertEqual(orders, COMPILED_ORDERS)
+        self.assertCountEqual([s.replace("i", "") for s in orders], ["".join(p) for p in permutations("uke")])
+        for first, second in zip(orders[::2], orders[1::2]):
+            self.assertEqual(first, second[::-1])
+        for order in orders:
+            self.assertCountEqual(order, "ueki")
+            self.assertEqual(abs(order.index("i") - order.index("k")), 1)
+        for a, b in ("ki", "ue"):
+            self.assertCountEqual([s.index(a) for s in orders], [s.index(b) for s in orders])
+        self.assertEqual(CASES["u"], CASES["e"])
+        self.assertEqual(CASES["u"], ("bench_dit_combo_metallib", *CASES["t"][1:]))
+        self.assertEqual(CASES["k"], ("bench_dit_combo_metallib", *CASES["i"][1:]))
+        with self.assertRaises(ValueError):
+            study(False, True, compiled=True)
+
+    def test_control_replay(self):
+        log, elapsed = steps()
+        log = log.replace("combined", "head1").replace("full4", "repeat")
+        marker = (graph_states(1600, 800, 0, 0) +
+                  "[pipeline] mode=layout-controls forwards=75 samples=0 projections=9600\n")
+        check_pipelines(marker + log, "layout-controls", combo=True)
+        result = matched_steps(log, "layout-controls", elapsed)
+        self.assertAlmostEqual(result["totals"]["repeat"], 0.64)
+        self.assertAlmostEqual(result["totals"]["head1"], 0.72)
+        with self.assertRaises(ValueError):
+            check_pipelines(marker.replace("head4=0", "head4=800") + log, "layout-controls", combo=True)
+        with self.assertRaises(ValueError):
+            matched_steps(log.replace("repeat", "base", 1), "layout-controls", elapsed)
+
+    def test_duplicate_control_gap(self):
+        rows = [dict(base=dict(png=a), repeat=dict(png=b), head1=dict(png=c))
+                for a, b, c in ((31, 33, 29), (30, 36, 32), (28, 26, 28), (27, 27, 31))]
+        result = duplicate_effect(rows, ("png",))["png"]
+        self.assertEqual(result["control_gaps"], [2, 6, 2, 0])
+        self.assertEqual(result["deltas"], [3, 1, -1, -4])
+        self.assertEqual(result["median_gap"], 2)
+        self.assertEqual(result["wins"], 2)
+        self.assertEqual(result["beats_both"], 1)
+        self.assertEqual(result["loses_both"], 1)
+        self.assertEqual(result["beats_gap"], 1)
+        self.assertAlmostEqual(result["pct"], -100 / 119)
+
+    def test_actual_library(self):
+        line = "[Metal] Kernel library=metallib, library and initial pipeline 3.105 ms\n"
+        self.assertEqual(library_ms(line, "metallib"), 3.105)
+        source = line.replace("metallib", "source")
+        for bad in ("", source, line + source, line + line, line.replace("3.105", "nan"), line.replace("3.105", "0")):
+            with self.assertRaises(ValueError):
+                library_ms(bad, "metallib")
+        with self.assertRaises(ValueError):
+            library_ms(line, "source")
 
     def test_layout_orders(self):
         self.assertCountEqual(GRAPH_ORDERS, ["".join(p) for p in permutations("tij")])

@@ -44,6 +44,7 @@ All experiments below have M5 Max measurements. A matched M4 run is still open. 
 | [34 · Head-major attention with fused projection stores](#experiment-34--head-major-attention-with-fused-projection-stores) | Head-major SDPA and four-channel projection stores on the generation prefix | Full4 saved 5.06% in matched DiT time and won 4/6 PNG groups. The median saving was 0.872 s. Keep it experimental. |
 | [35 · Token-major attention with four-channel INT8 stores](#experiment-35--token-major-attention-with-four-channel-int8-stores) | Attention output and MLP down stores, with and without gate/up on the original SDPA graph | Both residuals saved 2.60% in matched DiT time. Each candidate won 3/6 PNG groups and took longer on average. Keep the original stores. |
 | [36 · SDPA output order and head grouping](#experiment-36--sdpa-output-order-and-head-grouping) | Token-major 1 × 32, head-major 1 × 32 and head-major 4 × 8 with identical residual projection stores | Head-major 1 × 32 saved 0.932 s through PNG but cost 1.37% in matched DiT replay. Head-major 4 × 8 lost all eight matched steps. Keep token-major. |
+| [37 · Precompiled DiT layouts with duplicate controls](#experiment-37--precompiled-dit-layouts-with-duplicate-controls) | Token-major twice and head-major at 1 × 32 with a compiled library, plus head-major from source | Head-major cost 3.66% in matched DiT and 0.782 s through PNG. Precompilation saved 276 ms on the first Metal timer but won 2/6 PNG comparisons. Keep token-major. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -3369,4 +3370,145 @@ from bench_dit_sustained import GRAPHS
 runs = [r for order in ("mnnm", "nmmn") for r in analyze(Path(sys.argv[1]) / order)["runs"]]
 print(paired_processes(runs, "m", GRAPHS))
 PY
+```
+
+## Experiment 37 · Precompiled DiT layouts with duplicate controls
+
+[Experiment 36](#experiment-36--sdpa-output-order-and-head-grouping) found a 0.932 s mean advantage for head-major 1 × 32 through PNG and a 1.37% loss in matched DiT. Does the apparent gain survive two identical controls and a precompiled Metal library?
+
+**Keep token-major output and leave production unchanged.** Head-major with the precompiled library averaged 36.736 s through PNG versus 35.954 s for the two token-major controls. It also took 3.66% longer on the same DiT inputs. At fixed head-major layout, precompilation saved 276 ms on library and first pipeline creation but won only two of six PNG comparisons.
+
+### What changed
+
+The new benchmark target `bench_dit_combo_metallib` embeds a library built from the same Metal source as `bench_dit_combo`. It uses the production compiler flags and retains source fallback. The analyzer checks which library actually loaded and rejects fallback in the compiled runs. The initial timer covers library creation and the first pipeline. Other pipeline states and MPSGraph can still be built at runtime.
+
+| Case | Binary | Layout | H256 |
+| --- | --- | --- | --- |
+| u, e | `bench_dit_combo_metallib` | `layout-base`, token-major | `rotate_out` |
+| k | `bench_dit_combo_metallib` | `layout-head1`, head-major | `rotate_heads` |
+| i | `bench_dit_combo` | `layout-head1`, head-major | `rotate_heads` |
+
+We kept the M5 Max, macOS 26.7.3, Tokyo seed 42, 1824×1216, eight steps, W8A8 latency trial, grouped QKV, fused prefix, paired gate/up and four-channel residual stores (`out_v4`, `down_v4`) fixed. Each block used one BF16 MPSGraph SDPA call for all 32 heads, 8,664 queries and 8,726 keys. Only the output order and its H256 reader changed between u and k. Comparing i and k measures the effect of the library build at fixed head-major layout.
+
+### Block replays
+
+We repeated the two six-way sweeps from experiment 36 with the compiled library. The second sweep moves each of the 32 blocks by four denoising steps. All 1,536 replays reproduced the reference BF16 tensors exactly after accounting for the attention permutation.
+
+Each cell shows the first and shifted sweeps. For each block we took the median of four rotations per arm, averaged the two token-major controls and computed the absolute gap between them. Percentages use the control average as denominator. The table gives medians across blocks for the k comparison. Positive savings favor k. Wins count blocks where k beat both controls.
+
+| Metric | Control (ms) | Gap (%) | Saved (%) | Wins / 32 |
+| --- | ---: | ---: | ---: | ---: |
+| SDPA | 34.812 / 35.511 | 1.65 / 3.98 | +0.17 / +1.16 | 10 / 10 |
+| H256 | 0.231 / 0.252 | 3.44 / 6.30 | +10.40 / +5.09 | 28 / 14 |
+| SDPA + H256 | 35.031 / 35.776 | 1.68 / 3.90 | +0.26 / +1.15 | 11 / 10 |
+| All projections | 51.348 / 53.160 | 2.39 / 3.04 | -0.83 / +0.35 | 10 / 10 |
+| Block wall | 91.716 / 108.233 | 1.23 / 7.45 | -0.49 / +2.53 | 10 / 13 |
+
+H256 alone improved in both sweeps, but accounted for about 0.25% of control block time. Through SDPA and H256 together the median savings were smaller than the duplicate gaps in both sweeps. The block wall time changed direction.
+
+### Matched trajectory
+
+The compiled `layout-controls` mode labels a second execution of the base graph as `repeat`. After three warm-ups, we rotated the three labels three times per step and reversed the rotation direction on alternating steps. All 75 forwards used the same input as the corresponding control at that step and agreed on all 554,496 FP32 velocity values. Only the base velocity advanced the trajectory. We counted 1,600 token-major and 800 head-major calls, 2,400 calls to each residual store and zero `guvec4` calls.
+
+| Step | Base (s) | Repeat (s) | Head (s) | Saved (ms) | Gap (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 3.7729 | 3.8559 | 4.1915 | -377.03 | 82.96 |
+| 2 | 4.0680 | 4.0298 | 4.5427 | -493.79 | 38.13 |
+| 3 | 4.6497 | 4.6854 | 4.3787 | +288.81 | 35.71 |
+| 4 | 4.0286 | 3.7211 | 4.6734 | -798.47 | 307.53 |
+| 5 | 3.5462 | 3.6275 | 3.6875 | -100.64 | 81.31 |
+| 6 | 3.7818 | 3.9127 | 3.7143 | +133.00 | 130.87 |
+| 7 | 4.1080 | 4.1859 | 3.9108 | +236.12 | 77.92 |
+| 8 | 3.9204 | 3.8483 | 3.9374 | -53.07 | 72.11 |
+
+Summing the eight per-step means gives 31.8712 s for the duplicate average and 33.0362 s for head-major. Head-major took 3.66% longer overall with 3/8 wins against the average and 3/8 against both. The median paired saving was -76.85 ms per step and the median control gap was 79.62 ms. Estimated active cycles rose 6.00%. The increase changed to 6.15% and 5.94% when shifting the sampling windows by −250 ms and +250 ms.
+
+Using the median of three passes per step instead gives a 4.92% increase in head-major time. Omitting each step in turn leaves an increase of 1.31–5.34%.
+
+### Fresh processes
+
+Each group runs two identical token-major commands (u, e), a compiled head-major launch (k) and a source head-major launch (i). Only the output paths differ between u and e. Each order has its reverse. Dropping i yields all six permutations of u, k and e. Adjacent i and k run first in their pair three times each. In the final four groups each label occupies each absolute position once. We report those groups separately as a sensitivity check.
+
+PNG time starts at process launch and ends at the saved-file marker. Exit also includes cleanup. A single macmon trace per group samples the entire system every 500 ms. GPU cycles are estimates from active time and frequency.
+
+PNG times, savings and the absolute gap between u and e are in seconds. Layout savings subtract k from the mean of u and e. Precompile savings subtract k from i. The last column gives the library and initial pipeline time in milliseconds.
+
+| Order | u PNG | e PNG | k PNG | i PNG | Layout saved | Gap | Precompile saved | i / k (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| uike | 42.197 | 37.932 | 41.797 | 38.372 | -1.733 | 4.264 | -3.425 | 769.988 / 2.102 |
+| ekiu | 35.985 | 38.905 | 34.444 | 37.406 | +3.002 | 2.920 | +2.963 | 481.934 / 1.177 |
+| kieu | 34.474 | 35.031 | 33.464 | 34.676 | +1.288 | 0.558 | +1.212 | 405.139 / 1.104 |
+| ueik | 29.260 | 33.917 | 38.506 | 35.748 | -6.918 | 4.657 | -2.758 | 1.717 / 2.820 |
+| euki | 34.399 | 32.803 | 34.884 | 34.599 | -1.284 | 1.597 | -0.285 | 3.863 / 1.429 |
+| ikue | 39.373 | 37.172 | 37.318 | 32.031 | +0.955 | 2.201 | -5.287 | 7.358 / 3.092 |
+
+Means over six launches per case. The library and first pipeline are timed before model load and buffer preparation (setup). Both contribute to PNG time.
+
+| Case | Library + first pipeline (ms) | Setup (s) | DiT (s) | MHz | 10⁹ cycles | VAE (s) | PNG (s) | Exit (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| u | 1.819 | 2.296 | 29.910 | 835.6 | 24.724 | 3.257 | 35.948 | 35.992 |
+| e | 1.811 | 2.383 | 29.793 | 843.6 | 24.948 | 3.253 | 35.960 | 36.008 |
+| k | 1.954 | 1.668 | 31.122 | 844.1 | 26.173 | 3.428 | 36.736 | 36.787 |
+| i | 278.333 | 1.430 | 29.647 | 834.9 | 24.477 | 3.398 | 35.472 | 35.523 |
+
+Each percentage divides the mean paired saving by the mean reference value. Wins use the reference average for layout and i for precompilation.
+
+| Comparison | Metric | Mean saved | Median saved | Saved (%) | Wins / 6 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Layout | DiT (s) | -1.2703 | -0.4286 | -4.26 | 3 |
+| Layout | DiT (10⁹ cycles) | -1.3369 | -0.8821 | -5.38 | 2 |
+| Layout | PNG (s) | -0.7816 | -0.1646 | -2.17 | 3 |
+| Precompile | Library + first pipeline (ms) | +276.3792 | +204.1505 | +99.30 | 5 |
+| Precompile | Setup (s) | -0.2377 | -0.2543 | -16.62 | 3 |
+| Precompile | DiT (s) | -1.4745 | -1.3824 | -4.97 | 2 |
+| Precompile | PNG (s) | -1.2635 | -1.5219 | -3.56 | 2 |
+
+The token-major controls averaged 35.954 s through PNG. Their median absolute difference within a group was 2.560 s. The head-major launch beat both controls in 2/6 groups and trailed both in 2/6. Its saving over the control average exceeded the absolute control gap in 2/6 groups. These counts describe observed variation. They do not establish a statistical confidence interval.
+
+Omitting one group at a time gave a range of -1.538 to +0.446 s saved through PNG for the layout change and -2.109 to -0.459 s for precompilation. In the four position-balanced groups, layout savings averaged -1.490 s (2/4 wins) and precompilation savings averaged -1.780 s (1/4 wins).
+
+When k ran before i, it saved 1.296 s through PNG on average compared with i. When i ran before k, k took 3.823 s longer. The library and initial pipeline timer fell from 278.333 to 1.954 ms. Model loading and buffer preparation took 0.238 s longer on average. Taken together the two timers saved only 38.7 ms.
+
+The first three source launches took 405–770 ms to create the library and initial pipeline. The last three took 1.7–7.4 ms. We started new processes without flushing system caches. The mean saving on this timer depends on that mix. The 1.2635 s mean loss through PNG also includes a 1.4745 s increase in DiT time. These six pairs give no evidence of a consistent end-to-end benefit from precompiling the benchmark shaders.
+
+### Ten-second budget
+
+The fastest of the 24 launches was ueik position 1 (u) at 29.260 s through PNG. Holding the other 4.312 s fixed leaves 5.688 s for DiT, down from 24.948 s. That requires 4.39× the throughput, or about 22.22 ms per block across 256 blocks.
+
+SDPA and H256 accounted for 38.16% of control block time, averaging the two sweep medians. Removing that entire share of DiT from the fastest token-major control (29.260 s) projects to 19.74 s through PNG. Halving SDPA and all four projections on the fastest of the 24 launches projects to 17.67 s. These are estimates using synchronized block timings at different GPU frequencies.
+
+### Verification and reproduction
+
+All 29 Tokyo PNGs in the accepted set matched the reference byte for byte, including production checks with Metal source (31.728 s) and the precompiled library (32.310 s). Both compiled layouts matched the Kyoto reference with 157 prefix tokens under Metal API Validation. The first matched trace had a sampling gap of 1.832 s, exceeding the 1 s limit. We retained it and its matching PNG, excluded its timings and repeated the complete trajectory with the original thresholds. All six fresh groups passed on the first attempt.
+
+A clean build reproduced the two production executables, Metal source and library from `4504948` byte for byte. All 48 offline tests and three Metal suites passed. The analyzer reproduced the complete reports for experiments 34–36 exactly.
+
+Use Bash, Python 3.11 or newer, macmon, the macOS 26 SDK and both prepared fixtures. For a timing or telemetry rejection, retain that directory and rerun the whole order once with unchanged checks.
+
+```bash
+set -euo pipefail
+unset MTL_DEBUG_LAYER
+make -j4 build/bench_dit_combo build/bench_dit_combo_metallib build/qwen_image_native build/qwen_image_native_metallib
+python3 -B -m unittest discover -s tools -p 'test_*.py'
+out=$(mktemp -d build/dit-combo.XXXXXX)
+args=(--mode generate --width 1824 --height 1216 --steps 8 --metal-latency-trial --dit-fused)
+for mode in head1 base; do
+    MTL_DEBUG_LAYER=1 ./build/bench_dit_combo_metallib "${args[@]}" --pipeline-experiment "layout-$mode" \
+        --ref-dir build/kyoto-fox-wagasa-semi-realistic --out-png "$out/kyoto-$mode.png" \
+        --json-out "$out/kyoto-$mode.json" > "$out/kyoto-$mode.log" 2>&1
+    grep -F 'Kernel library=metallib,' "$out/kyoto-$mode.log"
+    cmp "$out/kyoto-$mode.png" build/kyoto-fox-wagasa-semi-realistic.png
+done
+for mode in sweep sweep-shift; do
+    ./build/bench_dit_combo_metallib "${args[@]}" --pipeline-experiment "layout-$mode" --ref-dir build/tokyo-1824 \
+        --out-png "$out/$mode.png" --json-out "$out/$mode.json" > "$out/$mode.log" 2>&1
+    python3 -B tools/analyze_dit_pipeline.py --combo --metallib "$out/$mode.log" --json-out "$out/$mode-summary.json"
+done
+MTL_DEBUG_LAYER=1 make test-metal
+python3 -B tools/bench_dit_combo.py "$out" --compiled --capture
+for order in uike ekiu kieu ueik euki ikue FM; do
+    python3 -B tools/bench_dit_sustained.py "$out/fresh/$order" --order "$order" --interval 500
+    python3 -B tools/analyze_dit_sustained.py "$out/fresh/$order" --json-out "$out/fresh/$order/summary.json"
+done
+python3 -B tools/bench_dit_combo.py "$out" --compiled --json-out "$out/trial.json"
 ```

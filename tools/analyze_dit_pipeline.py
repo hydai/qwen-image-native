@@ -20,7 +20,11 @@ COMBO_FAMILIES = (COMBO_ARMS, TOKEN_ARMS, GRAPH_ARMS)
 TRIPLET = ("base", "combined", "full4")
 TOKEN_TRIPLET = ("base", "resid4", "stores4")
 GRAPH_TRIPLET = ("base", "head1", "head4")
-TRIPLETS = {"triplets": TRIPLET, "token-triplets": TOKEN_TRIPLET, "layout-triplets": GRAPH_TRIPLET}
+CONTROL_TRIPLET = ("base", "head1", "repeat")
+TRIPLETS = {
+    "triplets": TRIPLET, "token-triplets": TOKEN_TRIPLET, "layout-triplets": GRAPH_TRIPLET,
+    "layout-controls": CONTROL_TRIPLET,
+}
 KERNELS = ("qkv_local_grouped", "project_int8", "gate_paired_grouped", "project_int8_wide_down")
 PROJECTIONS = ("qkv", "out", "gate", "down")
 METRICS = (*PROJECTIONS, "projections", "sdpa", "wall")
@@ -29,6 +33,18 @@ METRICS = (*PROJECTIONS, "projections", "sdpa", "wall")
 def require(ok, message):
     if not ok:
         raise ValueError(message)
+
+
+def library_ms(log, expected):
+    """Check the path that actually loaded, including source fallback."""
+    lines = re.findall(
+        r"^\[Metal\] Kernel library=(\w+), library and initial pipeline ([\d.]+) ms$", log, re.M
+    )
+    require(len(lines) == log.count("Kernel library=") == 1 and lines[0][0] == expected,
+            f"Expected one {expected} library")
+    value = float(lines[0][1])
+    require(math.isfinite(value) and value > 0, "Invalid Metal setup time")
+    return value
 
 
 def check_stores(log, target, sweep, steps):
@@ -88,7 +104,10 @@ def check_combo(log, mode, target, arms, sweep):
         return int(target in modes) * 8 * 32
 
     if arms == GRAPH_ARMS:
-        token, one, four = count("base", "tokenall"), count("head1"), count("head4", "headall")
+        token = count("base", "tokenall")
+        if mode == "layout-controls":
+            token += count("repeat")
+        one, four = count("head1"), count("head4", "headall")
         heads = one + four
         out = down = token + heads
         gate = count("tokenall", "headall")
@@ -129,7 +148,7 @@ def check_pipelines(log, mode, stores=False, stride=False, keys=False, combo=Fal
     sweep = raw in ("sweep", "sweep-shift")
     steps = raw.startswith("steps-")
     target = raw.removeprefix("steps-")
-    triplets = combo and raw == "triplets"
+    triplets = combo and mode in TRIPLETS
     modes = arms[:-1]
     require(sweep or triplets or (not (combo and steps) and target in modes[int(steps) :]), "Unknown pipeline mode")
     if combo:
@@ -371,7 +390,7 @@ def keys_vs_mask(results):
     return out
 
 
-def analyze(path, stores=False, stride=False, keys=False, combo=False):
+def analyze(path, stores=False, stride=False, keys=False, combo=False, metallib=False):
     meta = json.loads(path.with_suffix(".json").read_text())
     mode = meta["pipeline_experiment"]
     log = path.read_text()
@@ -412,6 +431,10 @@ def analyze(path, stores=False, stride=False, keys=False, combo=False):
             and "sigmas=9 (steps=8) noise=554496" in log,
             "Expected eight W8A8 image steps with the default quantizer",
         )
+    if metallib:
+        require(combo, "The precompiled replay requires --combo")
+    if combo:
+        library_ms(log, "metallib" if metallib else "source")
     arms = check_pipelines(log, mode, stores, stride, keys, combo)
     if mode in TRIPLETS:
         return dict(mode=mode, **matched_steps(log, mode, meta["dit_step_ms"]))
@@ -443,9 +466,10 @@ if __name__ == "__main__":
     family.add_argument("--keys", action="store_true", help="Check bench_dit_keys layouts and graph counts")
     family.add_argument("--stride", action="store_true", help="Check bench_dit_stride kernels and prefix coverage")
     family.add_argument("--stores", action="store_true", help="Check bench_dit_stores kernels and prefix coverage")
+    parser.add_argument("--metallib", action="store_true", help="Require the precompiled combo library")
     parser.add_argument("--json-out", type=Path)
     args = parser.parse_args()
-    result = analyze(args.log, args.stores, args.stride, args.keys, args.combo)
+    result = analyze(args.log, args.stores, args.stride, args.keys, args.combo, args.metallib)
     if result["mode"] in TRIPLETS:
         for arm, seconds in result["totals"].items():
             wins = "" if arm == "base" else f", {result['wins'][arm]}/8 wins over base"

@@ -32,7 +32,11 @@ KEYS = {"5": "base", "6": "mask", "7": "keys32", "8": "keys64", "9": "keys128"}
 COMBOS = {"a": "base", "h": "heads", "d": "down4", "c": "combined", "f": "full4"}
 TOKENS = {"b": "base", "o": "out4", "w": "down4", "r": "resid4", "v": "stores4"}
 GRAPHS = {"t": "base", "m": "tokenall", "n": "headall", "i": "head1", "j": "head4"}
+# u and e are the same invocation with separate output files.
+COMPILED = {"u": "base", "k": "head1", "e": "base"}
 CASES = {
+    **{k: ("bench_dit_combo_metallib", "--dit-fused", "--pipeline-experiment", "layout-" + v)
+       for k, v in COMPILED.items()},
     **{k: ("bench_dit_combo", "--dit-fused", "--pipeline-experiment", "layout-" + v) for k, v in GRAPHS.items()},
     **{k: ("bench_dit_combo", "--dit-fused", "--pipeline-experiment", "token-" + v) for k, v in TOKENS.items()},
     **{k: ("bench_dit_combo", "--dit-fused", "--pipeline-experiment", v) for k, v in COMBOS.items()},
@@ -247,7 +251,8 @@ def main():
         "a fused control, h head-major, d down4, c head-major with down4, f head-major with all vector stores, "
         "b token-major control, o out4, w down4, r both residuals, v all three stores, "
         "t two residuals at token-major 1x32, i head-major 1x32, j head-major 4x8, "
-        "m and n add four-channel gate/up to t and j",
+        "m and n add four-channel gate/up to t and j, "
+        "u and e duplicate token-major controls with metallib, k head-major 1x32 with metallib",
     )
     parser.add_argument("--fresh-te", action="store_true", help="Use a fresh APFS TE clone per launch")
     parser.add_argument("--blocks", type=int, default=1)

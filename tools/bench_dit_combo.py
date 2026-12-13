@@ -1,4 +1,4 @@
-"""Measure a fused DiT trajectory and compare all six fresh launch orders on the Tokyo fixture."""
+"""Measure a fused DiT trajectory and six balanced launch groups on the Tokyo fixture."""
 import argparse
 from itertools import combinations
 import json
@@ -7,18 +7,26 @@ import re
 from statistics import mean, median
 import time
 
-from analyze_dit_pipeline import GRAPH_TRIPLET, TOKEN_TRIPLET, TRIPLET, analyze as pipeline
+from analyze_dit_pipeline import (
+    CONTROL_TRIPLET, GRAPH_TRIPLET, TOKEN_TRIPLET, TRIPLET, analyze as pipeline, library_ms,
+)
 from analyze_dit_sustained import analyze as sustained, check_samples, require, window
 from bench_dit_sustained import COMBOS, FILES, GRAPHS, PREFIXES, TOKENS, TOKYO, Monitor, digest, timed, write
 
 ORDERS = ("acf", "fca", "cfa", "afc", "fac", "caf")
 TOKEN_ORDERS = ("rvb", "bvr", "vbr", "rbv", "brv", "vrb")
 GRAPH_ORDERS = ("jti", "itj", "tij", "jit", "ijt", "tji")
+# The compiled controls u and e use identical arguments. Removing i gives
+# all six permutations of u, k, e. The source/compiled head pair is adjacent.
+COMPILED_ORDERS = ("uike", "ekiu", "kieu", "ueik", "euki", "ikue")
+COMPILED_LABELS = {"u": "base", "k": "head1", "e": "repeat", "i": "source"}
 INTERVAL = 500
 
 
-def study(tokens, layouts):
-    require(not (tokens and layouts), "Select a single combo study")
+def study(tokens, layouts, compiled=False):
+    require(sum((tokens, layouts, compiled)) <= 1, "Select a single combo study")
+    if compiled:
+        return "layout-controls", CONTROL_TRIPLET, COMPILED_ORDERS, COMPILED_LABELS
     if layouts:
         return "layout-triplets", GRAPH_TRIPLET, GRAPH_ORDERS, GRAPHS
     if tokens:
@@ -26,9 +34,9 @@ def study(tokens, layouts):
     return "triplets", TRIPLET, ORDERS, COMBOS
 
 
-def capture(folder, bins, tokens=False, *, layouts=False):
-    mode, _, _, _ = study(tokens, layouts)
-    exe = bins / "bench_dit_combo"
+def capture(folder, bins, tokens=False, *, layouts=False, compiled=False):
+    mode, _, _, _ = study(tokens, layouts, compiled)
+    exe = bins / ("bench_dit_combo_metallib" if compiled else "bench_dit_combo")
     binary = digest(exe)
     fixture = Path("build/tokyo-1824")
     require(all(digest(fixture / k) == v for k, v in FILES.items()), "Changed Tokyo fixture")
@@ -49,9 +57,9 @@ def capture(folder, bins, tokens=False, *, layouts=False):
     write(folder / "events.json", dict(binary=binary, inputs=FILES, events=events))
 
 
-def matched(folder, tokens=False, *, layouts=False):
-    mode, triplet, _, _ = study(tokens, layouts)
-    series = pipeline(folder / "steps.log", combo=True)
+def matched(folder, tokens=False, *, layouts=False, compiled=False):
+    mode, triplet, _, _ = study(tokens, layouts, compiled)
+    series = pipeline(folder / "steps.log", combo=True, metallib=compiled)
     require(series["mode"] == mode, "Expected the matched triplet experiment")
     info = json.loads((folder / "events.json").read_text())
     metadata = json.loads((folder / "steps.json").read_text())
@@ -92,7 +100,7 @@ def matched(folder, tokens=False, *, layouts=False):
 
 
 def compare(rows, control, trial, metrics):
-    """Pair by step or by three consecutive launches. Positive savings favor the trial."""
+    """Pair by step or launch group. Positive savings favor the trial."""
     result = {}
     for key in metrics:
         a, b = ([row[name][key] for row in rows] for name in (control, trial))
@@ -104,15 +112,39 @@ def compare(rows, control, trial, metrics):
     return result
 
 
-def fresh(folder, binary, tokens=False, *, layouts=False):
-    _, _, orders, cases = study(tokens, layouts)
+def duplicate_effect(rows, metrics):
+    """Compare head1 against both identical controls within each step or launch group."""
+    pairs = []
+    for row in rows:
+        control = {k: mean((row["base"][k], row["repeat"][k])) for k in metrics}
+        pairs.append(dict(control=control, trial=row["head1"]))
+    effects = compare(pairs, "control", "trial", metrics)
+    for key, effect in effects.items():
+        values = [(r["base"][key], r["repeat"][key], r["head1"][key]) for r in rows]
+        gaps = [abs(a - b) for a, b, _ in values]
+        effect.update(
+            control_gaps=gaps, median_gap=median(gaps),
+            beats_both=sum(c < min(a, b) for a, b, c in values),
+            loses_both=sum(c > max(a, b) for a, b, c in values),
+            beats_gap=sum(d > gap for d, gap in zip(effect["deltas"], gaps)),
+        )
+    return effects
+
+
+def fresh(folder, binary, tokens=False, *, layouts=False, compiled=False):
+    _, _, orders, cases = study(tokens, layouts, compiled)
     rows = []
     end = None
+    binaries = {"bench_dit_combo_metallib" if compiled else "bench_dit_combo": binary}
     for order in orders:
         path = folder / order
         data = json.loads((path / "runs.json").read_text())
+        if compiled and order == orders[0]:
+            source = data["binaries"].get("bench_dit_combo")
+            require(source and source != binary, "Expected distinct source and metallib builds")
+            binaries["bench_dit_combo"] = source
         require(data["order"] == order and data["blocks"] == 1 and data["interval"] == INTERVAL
-                and data["binaries"] == {"bench_dit_combo": binary}, "Unexpected order, block count or binary")
+                and data["binaries"] == binaries, "Unexpected order, block count or binary")
         result = sustained(path)
         require(end is None or end <= result["runs"][0]["process"]["start"], "Overlapping or reordered groups")
         end = result["runs"][-1]["process"]["end"]
@@ -123,14 +155,28 @@ def fresh(folder, binary, tokens=False, *, layouts=False):
                 name=run["name"], png=run["png"], wall=run["wall"], setup=run["setup"], te=run["te"],
                 seconds=d["seconds"], mhz=d["mhz"], mcycles=d["mcycles"], vae=run["vae"]["seconds"],
             )
+            if compiled:
+                log = (path / (run["name"] + ".log")).read_text()
+                lib = "source" if run["case"] == "i" else "metallib"
+                row[cases[run["case"]]]["library_ms"] = library_ms(log, lib)
         rows.append(row)
     return rows
 
 
-def analyze(folder, tokens=False, *, layouts=False):
-    _, triplet, _, _ = study(tokens, layouts)
-    replay = matched(folder / "matched", tokens, layouts=layouts)
-    runs = fresh(folder / "fresh", replay["binary"], tokens, layouts=layouts)
+def analyze(folder, tokens=False, *, layouts=False, compiled=False):
+    _, triplet, _, _ = study(tokens, layouts, compiled)
+    replay = matched(folder / "matched", tokens, layouts=layouts, compiled=compiled)
+    runs = fresh(folder / "fresh", replay["binary"], tokens, layouts=layouts, compiled=compiled)
+    if compiled:
+        metrics = ("library_ms", "setup", "seconds", "mcycles", "vae", "png", "wall")
+        effects = dict(
+            layout=dict(
+                steps=duplicate_effect(replay["steps"], ("seconds", "mcycles", "early", "late")),
+                launches=duplicate_effect(runs, metrics),
+            ),
+            precompile=dict(launches=compare(runs, "source", "head1", metrics)),
+        )
+        return dict(matched=replay, groups=runs, effects=effects)
     effects = {}
     for control, trial in combinations(triplet, 2):
         effects[f"{trial}_vs_{control}"] = dict(
@@ -144,23 +190,32 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path, help="Directory containing matched and fresh subdirectories")
     family = parser.add_mutually_exclusive_group()
+    family.add_argument("--compiled", action="store_true", help="Compare precompiled layouts with duplicate controls")
     family.add_argument("--layouts", action="store_true", help="Hold the residual stores fixed and vary SDPA layout")
     family.add_argument("--tokens", action="store_true", help="Use token-major SDPA in all three arms")
     parser.add_argument("--capture", action="store_true", help="Record just the matched trajectory")
     parser.add_argument("--bin-dir", type=Path, default=Path("build"))
     parser.add_argument("--json-out", type=Path)
     args = parser.parse_args()
+    selection = dict(tokens=args.tokens, layouts=args.layouts, compiled=args.compiled)
     if args.capture:
-        capture(args.folder / "matched", args.bin_dir, args.tokens, layouts=args.layouts)
-        report = matched(args.folder / "matched", args.tokens, layouts=args.layouts)
+        capture(args.folder / "matched", args.bin_dir, **selection)
+        report = matched(args.folder / "matched", **selection)
         print("Matched seconds", report["totals"])
     else:
-        report = analyze(args.folder, args.tokens, layouts=args.layouts)
+        report = analyze(args.folder, **selection)
         for name, pair in report["effects"].items():
             print(name)
             for group, key in (("steps", "seconds"), ("launches", "seconds"), ("launches", "png")):
+                if group not in pair:
+                    continue
                 stat = pair[group][key]
                 print(f"  {group} {key} mean saving {stat['saved']:+.4f} s, {stat['pct']:+.2f}%, "
                       f"{stat['wins']}/{len(stat['deltas'])} wins")
+                if "beats_both" in stat:
+                    print(f"    median control gap {stat['median_gap']:.4f} s, beat both {stat['beats_both']} times")
+        if args.compiled:
+            init = report["effects"]["precompile"]["launches"]["library_ms"]
+            print(f"  Mean saving in library and initial pipeline {init['saved']:+.3f} ms")
     if args.json_out:
         write(args.json_out, report)
