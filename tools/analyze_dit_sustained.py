@@ -134,11 +134,11 @@ def check_strassen(meta, log, case):
     if not mode:
         require("[strassen]" not in log, "Unexpected Strassen dispatches")
         return
-    expected = 256 if mode == "full" else 0
+    expected = 0 if mode == "base" else 256
     marker = f"[strassen] mode={mode} image_gates=256 replaced={expected}"
     require(
         log.count("[strassen]") == 1 and marker in log.splitlines()
-        and not any(tag in log for tag in ("[pair]", "[stage]", "[carry]")),
+        and not any(tag in log for tag in ("[pair]", "[stage]", "[carry]", "[local-")),
         "Missing gate coverage or unexpected Strassen replay",
     )
 

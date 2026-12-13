@@ -60,10 +60,12 @@ class TraceTests(unittest.TestCase):
 
 class StrassenTests(unittest.TestCase):
     def test_full_and_control_use_same_binary(self):
-        for case, mode, count in (("E", "base", 0), ("Z", "full", 256)):
+        for case, mode, count in (("E", "base", 0), ("Z", "full", 256), ("x", "local32", 256), ("y", "local64", 256)):
             self.assertEqual(CASES[case], ("bench_dit_strassen", "--dit-fused", "--strassen-experiment", mode))
             log = f"[strassen] mode={mode} image_gates=256 replaced={count}\n"
             check_strassen(dict(strassen_experiment=mode), log, case)
+            with self.assertRaises(ValueError):
+                check_strassen(dict(strassen_experiment=mode), log + "[local-gate]", case)
 
     def test_incomplete_or_instrumented_launch(self):
         log = "[strassen] mode=full image_gates=256 replaced=256\n"

@@ -11,7 +11,7 @@ constexpr int rows = 8664, channels = 12288, k = 4096;
 
 template<class T> struct Buffer {
     T* const data;
-    explicit Buffer(size_t elements) : data(static_cast<T*>(metal_alloc(elements * sizeof(T)))) {}
+    explicit Buffer(size_t elements) : data(elements ? static_cast<T*>(metal_alloc(elements * sizeof(T))) : nullptr) {}
     ~Buffer() { hipFree(data); }
     Buffer(const Buffer&) = delete;
     Buffer& operator=(const Buffer&) = delete;
@@ -49,7 +49,8 @@ struct Scratch {
     Side a, b;
     Buffer<int32_t> products;
 
-    Scratch(int m, int n) : m(m), n(n), a(m), b(n), products(7 * m * n) {
+    Scratch(int m, int n, bool materialize = true)
+        : m(m), n(n), a(m), b(n), products(materialize ? 7 * m * n : 0) {
         if (m % 4 || n % 128) throw std::runtime_error("Unaligned Strassen planes");
     }
     void prepare(const int8_t* x, const int8_t* w) {
@@ -77,6 +78,30 @@ struct Scratch {
         repair_x();
         repair_w();
         gate(xs, ws, dst);
+    }
+    // The local kernels consume prepared operands and write directly to BF16.
+    // Only the untimed check binds a full dense reference and two counters.
+    void local(int bm, bool repair, const float* xs, const float* ws, uint16_t* dst,
+               const int32_t* dense = nullptr, uint32_t* counters = nullptr) const {
+        const char* name = bm == 32 ? (repair ? "sk_local32" : "sk_partial32")
+                                    : (repair ? "sk_local64" : "sk_partial64");
+        metal::dispatch(name, MTLSizeMake(n / 128, (m + bm - 1) / bm, 1),
+                        MTLSizeMake(bm * 4, 1, 1), true, a.low.data, b.low.data,
+                        a.transpose.data, b.transpose.data, a.list.data, b.list.data,
+                        a.counts.data, b.counts.data, xs, ws, dst, m, n,
+                        int(dense != nullptr), dense, counters);
+    }
+    void check_local(int bm, const int32_t* dense, const float* xs, const float* ws,
+                     const uint16_t* ref, uint16_t* dst) const {
+        Buffer<uint32_t> counts(2);
+        hipMemset(dst, 0xff, 2 * m * n * sizeof(uint16_t));
+        counts.data[0] = counts.data[1] = 0;
+        local(bm, true, xs, ws, dst, dense, counts.data);
+        hipDeviceSynchronize();
+        if (counts.data[0] != uint32_t(4 * m * n) || counts.data[1])
+            throw std::runtime_error("Incorrect local INT32 coverage or values for tile " + std::to_string(bm));
+        if (memcmp(dst, ref, 2 * m * n * sizeof(uint16_t)))
+            throw std::runtime_error("Mismatched local BF16 gate for tile " + std::to_string(bm));
     }
     void check(const int32_t* dense) const {
         Buffer<uint32_t> errors(1);
@@ -155,6 +180,69 @@ void replay(Scratch& s, int block, const int8_t* x, const float* xs,
     }
 }
 
+// All four exact paths see the same image input and take each position
+// once. Timed partials use prepared bytes without carries and never escape.
+void replay_local(Scratch& s, int block, const int8_t* x, const float* xs,
+                  const int8_t* w, const float* ws, uint16_t* dst) {
+    constexpr size_t bytes = rows * channels * sizeof(uint16_t);
+    Buffer<int32_t> dense(rows * channels * 2);
+    Buffer<uint16_t> ref(rows * channels), low_ref(rows * channels);
+    metal_paired_gate(x, xs, w, ws, ref.data, rows);
+    dots(x, w, dense.data, rows, channels * 2, k, 1);
+    s.prepare(x, w);
+    s.multiply();
+    s.gate(xs, ws, low_ref.data);
+    for (int bm : {32, 64})
+        s.check_local(bm, dense.data, xs, ws, ref.data, dst);
+    printf("[local-check] block=%d tiles=32,64 int32=%d bf16=%d\n",
+           block, 2 * rows * channels, rows * channels);
+
+    auto run = [&](int arm, bool partial) {
+        hipMemset(dst, 0xff, bytes);
+        float ms = measure([&] {
+            if (arm == 0) {
+                metal_paired_gate(x, xs, w, ws, dst, rows);
+            } else if (arm == 1) {
+                if (partial) {
+                    s.multiply();
+                    s.gate(xs, ws, dst);
+                } else {
+                    s.run(x, xs, w, ws, dst);
+                }
+            } else {
+                if (!partial) s.prepare(x, w);
+                s.local(arm == 2 ? 32 : 64, !partial, xs, ws, dst);
+            }
+        });
+        if (memcmp(dst, partial ? low_ref.data : ref.data, bytes))
+            throw std::runtime_error("Local replay mismatch for arm " + std::to_string(arm));
+        if (!partial && arm == 1) s.check(dense.data);
+        return ms;
+    };
+    for (int i = 1; i <= 3; ++i) run(i, true);
+    for (int i = 0; i <= 3; ++i) run(i, false);
+    for (int i = 0; i < 3; ++i) {
+        float ms[4];
+        for (int j = 0; j < 3; ++j) {
+            int arm = 1 + (i + j) % 3;
+            ms[arm] = run(arm, true);
+        }
+        printf("[local-low] block=%d round=%d planes=%.4f local32=%.4f local64=%.4f\n",
+               block, i, ms[1], ms[2], ms[3]);
+    }
+    for (const char* order : {"0132", "1203", "2310", "3021"}) {
+        float ms[4];
+        for (int j = 0; j < 4; ++j) {
+            int arm = order[j] - '0';
+            ms[arm] = run(arm, false);
+        }
+        printf("[local-gate] block=%d order=%s fused=%.4f planes=%.4f local32=%.4f local64=%.4f\n",
+               block, order, ms[0], ms[1], ms[2], ms[3]);
+    }
+    // Advance the sampler with a checked local output.
+    run(3, false);
+}
+
 int calls = 0, replaced = 0;
 std::unique_ptr<Scratch>& scratch() {
     static std::unique_ptr<Scratch> state;
@@ -163,8 +251,9 @@ std::unique_ptr<Scratch>& scratch() {
 } // namespace
 
 void select(const char* mode) {
-    if (!experiment.empty() || (strcmp(mode, "base") && strcmp(mode, "full") && strcmp(mode, "replay")))
-        throw std::runtime_error("Expected a single --strassen-experiment base|full|replay");
+    if (!experiment.empty() || (strcmp(mode, "base") && strcmp(mode, "full") && strcmp(mode, "replay") &&
+        strcmp(mode, "local32") && strcmp(mode, "local64") && strcmp(mode, "local-replay")))
+        throw std::runtime_error("Expected a single --strassen-experiment base|full|replay|local32|local64|local-replay");
     experiment = mode;
 }
 
@@ -173,11 +262,20 @@ void project(int block, const int8_t* x, const float* xs, const int8_t* w, const
     if (count != rows || block != calls % 32) throw std::runtime_error("Unexpected image gate");
     int step = calls++ / 32;
     bool sample = step == 1 && (block == 0 || block == 16 || block == 31);
-    if (experiment == "full" || (experiment == "replay" && sample)) {
+    bool local = experiment == "local32" || experiment == "local64";
+    if (local || experiment == "full" || ((experiment == "replay" || experiment == "local-replay") && sample)) {
         auto& s = scratch();
-        if (!s) s = std::make_unique<Scratch>(rows / 2, channels);
-        if (experiment == "replay") replay(*s, block, x, xs, w, ws, dst);
-        else s->run(x, xs, w, ws, dst);
+        if (!s) s = std::make_unique<Scratch>(rows / 2, channels, !local);
+        if (local) {
+            s->prepare(x, w);
+            s->local(experiment == "local32" ? 32 : 64, true, xs, ws, dst);
+        } else if (experiment == "local-replay") {
+            replay_local(*s, block, x, xs, w, ws, dst);
+        } else if (experiment == "replay") {
+            replay(*s, block, x, xs, w, ws, dst);
+        } else {
+            s->run(x, xs, w, ws, dst);
+        }
         ++replaced;
     } else {
         metal_paired_gate(x, xs, w, ws, dst, rows);
@@ -186,7 +284,8 @@ void project(int block, const int8_t* x, const float* xs, const int8_t* w, const
 
 void finish() {
     scratch().reset();
-    if (calls != 256 || replaced != (experiment == "full" ? 256 : experiment == "replay" ? 3 : 0))
+    bool sampled = experiment == "replay" || experiment == "local-replay";
+    if (calls != 256 || replaced != (experiment == "base" ? 0 : sampled ? 3 : 256))
         throw std::runtime_error("Incomplete Strassen run");
     printf("[strassen] mode=%s image_gates=%d replaced=%d\n", experiment.c_str(), calls, replaced);
 }
@@ -218,7 +317,15 @@ int self_test() {
     s.repair_x();
     s.repair_w();
     s.check(dense.data);
+    Buffer<float> xs(m), ws(n);
+    Buffer<uint16_t> ref(m * n / 2), test(m * n / 2);
+    for (int i = 0; i < m; ++i) xs.data[i] = (i + 1) * 1.e-5f;
+    for (int i = 0; i < n; ++i) ws.data[i] = (i + 1) * 2.e-6f;
+    s.gate(xs.data, ws.data, ref.data);
+    for (int bm : {32, 64})
+        s.check_local(bm, dense.data, xs.data, ws.data, ref.data, test.data);
     puts("PASS Strassen INT32 CPU reference (136 x 256 x 4096)");
+    puts("PASS local32 and local64 INT32 coverage and BF16 paired gates");
     return 0;
 }
 } // namespace strassen

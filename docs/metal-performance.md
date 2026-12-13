@@ -47,6 +47,7 @@ All experiments below have M5 Max measurements. A matched M4 run is still open. 
 | [37 · Precompiled DiT layouts with duplicate controls](#experiment-37--precompiled-dit-layouts-with-duplicate-controls) | Token-major twice and head-major at 1 × 32 with a compiled library, plus head-major from source | Head-major cost 3.66% in matched DiT and 0.782 s through PNG. Precompilation saved 276 ms on the first Metal timer but won 2/6 PNG comparisons. Keep token-major. |
 | [38 · INT8 MLP tile order](#experiment-38--int8-mlp-tile-order) | Dynamic panels, fixed-height indexing and three alternative 8 × 8 traversals | Fixed indexing saved 1.09% in the initial matched replay but cost 0.296 s through PNG. Morton order beat the original in 2/6 launches. Keep dynamic panels. |
 | [39 · Exact Strassen gate and up projections](#experiment-39--exact-strassen-gate-and-up-projections) | Seven INT8 products with sparse carry correction against the original paired projection | Raw products saved 7.81–11.60% in replay. Full lost all 24 gate pairs and added 8.206 s through PNG on average. Keep the fused gate. |
+| [40 · Strassen products in one threadgroup](#experiment-40--strassen-products-in-one-threadgroup) | Reuse one 32 × 128 or 64 × 128 tile for all seven products and sparse corrections | Saved 1.388 GiB of scratch. The two kernels added 10.319 and 5.364 s through PNG over experiment 39’s stored products. Keep the original fused gate. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -3780,4 +3781,133 @@ for order in EZZE ZEEZ FM; do
     python3 -B tools/bench_dit_sustained.py "$dir" --order "$order" --interval 500
     python3 -B tools/analyze_dit_sustained.py "$dir" --json-out "$dir/summary.json"
 done
+```
+
+## Experiment 40 · Strassen products in one threadgroup
+
+[Experiment 39](#experiment-39--exact-strassen-gate-and-up-projections) wrote seven INT32 product planes and read them back for recombination. Can we remove those buffers and keep the exact same gate, up and SwiGLU results?
+
+**Keep the original fused gate.** Reusing a product tile saved 55.6% of the explicit Strassen scratch. With exact carry repair, both local versions lost all 24 matched gate comparisons against the original and also increased mean PNG time over the previous Strassen implementation.
+
+### Local accumulation
+
+All four cases use the same precompiled benchmark executable, 1824×1216, eight steps, W8A8 weights, token-major BF16 attention and the fused prefix. The only change to generation is how the image gate/up projection runs. The benchmark checks that each launch visits all 32 blocks in each of the eight steps.
+
+| Case | Mode | Computation | Product tile | Threads | Explicit product scratch per group |
+| --- | --- | --- | --- | ---: | ---: |
+| E | `base` | Original paired gate | 64 × 128 | 128 | 32 KiB |
+| Z | `full` | Seven planes with separate repair and combination | 64 × 128 | 128 | 32 KiB |
+| x | `local32` | One group owns all four quadrants of the tile | 32 × 128 | 128 | 16 KiB |
+| y | `local64` | Same schedule with twice as many rows and threads | 64 × 128 | 256 | 32 KiB |
+
+Both local kernels reuse one threadgroup tile for all seven products, using the same transformed bytes and sparse carry lists as Z. In the usual one-based Strassen numbering, P3 and P5 finish the upper right quadrant, then P2 and P4 finish the lower left. P1 contributes to both remaining diagonal sums. P6 finishes the lower right and P7 the upper left. Each lane processes four rows with four gate/up pairs per row. The last half-plane tile has 12 live rows for x and 44 for y.
+
+For each product, the group corrects weight carries by column within the shared tile. Lanes apply activation carries as they read the tile by row. Both corrections use the same integer identity as in experiment 39. There are 19 explicit threadgroup barriers in the seven-product kernel, including five after weight correction. A completed pair goes through the original activation-first rescaling, SwiGLU and BF16 rounding.
+
+Both local paths avoid allocating 7 × 4,332 × 12,288 × 4 bytes for product planes. Explicit reusable Strassen buffers fall from 2.498 GiB to 1.110 GiB. This also removes the seven product stores and twelve corresponding reads per set of four quadrant outputs, or 1.036 TB of logical accesses per image. These counts exclude repairs and compiler-managed storage. They do not measure physical memory traffic or peak process memory.
+
+### Replays on identical inputs
+
+The Apple M5 Max ran macOS 26.7.3. We sampled blocks 0, 16 and 31 of the second step for Tokyo seed 42 and Kyoto. At each input both local kernels first checked all 212,926,464 INT32 results against a dense matrix product and all 106,463,232 BF16 values against E. After warm-up, four timed rounds used the orders EZyx, ZxyE, xyEZ and yExZ. Each case occupied every position once and each ordered pair of adjacent cases occurred once. Each timed output started with a byte fill of 0xff and was compared with E after synchronization. The fill and checks were outside the timing interval. A checked local64 result advanced the sampler in the replay.
+
+A separate diagnostic used the same transformed low bytes without operand preparation or carry correction in the timed region. It rotated Z, x and y through all three positions. Every local diagnostic result matched Z with corrections disabled. These outputs were discarded.
+
+For each input the table reports the median of four complete timings or three diagnostic timings in milliseconds. Low marks the diagnostic. The full and low-byte measurements ran separately.
+
+| Fixture · block | E | Z | x | y | Low Z | Low x | Low y |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Tokyo · 0 | 32.96 | 77.37 | 100.60 | 99.36 | 32.95 | 29.87 | 31.67 |
+| Tokyo · 16 | 34.02 | 71.81 | 101.30 | 101.91 | 36.65 | 35.35 | 34.40 |
+| Tokyo · 31 | 28.06 | 58.79 | 82.21 | 78.90 | 33.19 | 30.79 | 31.08 |
+| Kyoto · 0 | 26.34 | 57.23 | 81.81 | 81.51 | 27.41 | 25.93 | 24.56 |
+| Kyoto · 16 | 26.67 | 61.39 | 86.15 | 82.51 | 28.53 | 25.63 | 25.94 |
+| Kyoto · 31 | 34.83 | 84.47 | 91.00 | 114.58 | 28.45 | 26.53 | 25.61 |
+
+Relative to Z, x and y reduced diagnostic time by 7.00% and 7.70%, respectively, taking the median of the six per-input percentage changes. All six input medians improved for both sizes. In the complete gate the direction reversed on every input. The median increase over Z was 40.07% for x and 35.02% for y. In the 24 individual rounds, x beat Z once and y never did. Neither beat E.
+
+The low-byte diagnostics for x and y were only 2.73% and 3.31% faster than the complete E gate by the same median measure. That comparison gives an indication of the time left for preparation and repair. It does not establish a speedup for a valid image. Preparation is identical across all three Strassen paths. The complete measurements include the cost of doing sparse repairs while the same group holds several live sums. This experiment cannot separate the costs of those gathers, synchronization and register pressure.
+
+### Fresh launches
+
+All four modes generated Tokyo seed 42 in new processes with no warm-up. File caches could persist. Each row is one complete sequence. Cells give seconds from launch until the program reported the saved PNG, with the columns in a fixed order for comparison.
+
+| Order | E (s) | Z (s) | x (s) | y (s) |
+| --- | ---: | ---: | ---: | ---: |
+| EZyx | 36.525 | 48.010 | 55.856 | 56.049 |
+| ZxEy | 34.077 | 42.579 | 53.576 | 49.848 |
+| xyZE | 36.245 | 52.321 | 62.078 | 58.457 |
+| yExZ | 56.345 | 53.817 | 66.494 | 53.831 |
+
+These are arithmetic means of four launches per case. Exit includes teardown. The frequency and cycle estimates use system-wide macmon samples at 500 ms clipped to the DiT interval.
+
+| Case | Setup (s) | DiT (s) | VAE (s) | PNG (s) | Exit (s) | DiT MHz | Estimated DiT cycles (billions) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| E | 3.391 | 33.131 | 3.835 | 40.798 | 40.843 | 799 | 26.275 |
+| Z | 1.206 | 43.874 | 3.694 | 49.182 | 49.227 | 764 | 33.232 |
+| x | 1.655 | 54.031 | 3.424 | 59.501 | 59.540 | 729 | 39.193 |
+| y | 1.458 | 48.648 | 3.982 | 54.546 | 54.597 | 793 | 38.420 |
+
+For each pair, subtract the control in the same sequence from the trial. The cycle change divides the mean difference by the mean control. Wins count sequences in which the trial saved time through PNG.
+
+| Trial − control | Mean PNG (s) | Median PNG (s) | PNG wins | Mean DiT (s) | DiT cycle change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Z − E | +8.384 | +9.994 | 1/4 | +10.743 | +26.48% |
+| x − E | +18.703 | +19.415 | 0/4 | +20.899 | +49.16% |
+| y − E | +13.748 | +17.647 | 1/4 | +15.517 | +46.22% |
+| x − Z | +10.319 | +10.377 | 0/4 | +10.156 | +17.94% |
+| y − Z | +5.364 | +6.702 | 0/4 | +4.774 | +15.61% |
+| y − x | -4.955 | -3.675 | 3/4 | -5.382 | -1.97% |
+
+The 32-row kernel increased mean PNG time by 20.98% over Z. The 64-row kernel increased it by 10.91%. Their DiT stages alone added 10.156 and 4.774 s, respectively. Mean active GPU frequency during DiT ranged from 683 to 869 MHz across launches. Both kernels increased estimated active cycles relative to Z in all four sequences, by 17.94% and 15.61% on average. System-wide samples can include activity from other processes.
+
+The last E launch spent 10.390 s in setup, compared with 1.526 s for y in that sequence. Here y reached PNG 2.514 s sooner than E despite spending 6.907 s longer in DiT. We retained the entire sequence. Omitting one sequence at a time left mean PNG penalties of 16.326 to 21.554 s for x and 10.927 to 19.169 s for y against E. Against Z the penalties were 9.533 to 11.144 s and 4.473 to 7.148 s.
+
+The first sequence completed in the intended order. We caught two transposed case labels in the pending schedule before the second sequence launched. The remaining sequences used the validated rotations. No out-of-order launches were included or discarded.
+
+### Ten-second budget
+
+The fastest launch in this run was ZxEy position 3 (E) at 34.077 s through PNG, with 29.319 s in DiT. Holding other costs fixed leaves 5.242 s for DiT. That would require 5.59× the measured DiT throughput. One level of Strassen on gate/up removes at most 5.77% of the four projections’ multiplication work before accounting for overhead.
+
+### Verification and reproduction
+
+All 17 Tokyo and three Kyoto outputs in the measured set matched the reference PNGs byte for byte. The two Kyoto validation launches used 157 prefix tokens and replaced all 256 image gates under Metal API Validation. A CPU reference test checked both kernels with positive and negative extremes, full carry lists, simultaneous carries, zeros and partial tiles. All three Metal suites, the tile traversal test and 61 offline tests passed.
+
+The production executables, Metal source and compiled library all matched the clean build of `8b4e526` byte for byte. The updated analyzer reproduced the two experiment 39 replay summaries and 40 fresh-process reports from experiments 34–39 covering 124 launches.
+
+Use Bash, Python 3.11 or newer, macmon, the macOS 26 SDK and the prepared Tokyo and Kyoto fixtures. The launch orders below are derived from the replay rotations. The final analyzer checks coverage, order, binary identity, telemetry and PNG hashes across the four sequences.
+
+```bash
+set -euo pipefail
+unset MTL_DEBUG_LAYER
+make -j4 build/bench_dit_strassen build/qwen_image_native build/qwen_image_native_metallib build/test_dit_tiles
+./build/test_dit_tiles
+python3 -B -m unittest discover -s tools -p 'test_*.py'
+MTL_DEBUG_LAYER=1 ./build/bench_dit_strassen --self-test
+MTL_DEBUG_LAYER=1 make test-metal
+out=$(mktemp -d build/dit-strassen-local.XXXXXX)
+args=(--mode generate --width 1824 --height 1216 --steps 8 --metal-latency-trial --dit-fused)
+for scene in tokyo kyoto; do
+    fixture=build/tokyo-1824
+    if test "$scene" = kyoto; then fixture=build/kyoto-fox-wagasa-semi-realistic; fi
+    stem=$out/replay-$scene
+    ./build/bench_dit_strassen "${args[@]}" --ref-dir "$fixture" --strassen-experiment local-replay \
+        --out-png "$stem.png" --json-out "$stem.json" > "$stem.log" 2>&1
+    python3 -B tools/analyze_dit_strassen.py "$scene" "$stem.log" --local --json-out "$out/$scene-summary.json"
+done
+for mode in local32 local64; do
+    stem=$out/validation-$mode
+    MTL_DEBUG_LAYER=1 ./build/bench_dit_strassen "${args[@]}" --strassen-experiment "$mode" \
+        --ref-dir build/kyoto-fox-wagasa-semi-realistic --out-png "$stem.png" --json-out "$stem.json" > "$stem.log" 2>&1
+    grep -Fx "[strassen] mode=$mode image_gates=256 replaced=256" "$stem.log"
+    grep -F 'Metal API Validation Enabled' "$stem.log"
+    grep -F 'Kernel library=metallib,' "$stem.log"
+    cmp "$stem.png" build/kyoto-fox-wagasa-semi-realistic.png
+done
+orders=$(PYTHONPATH=tools python3 -B -c 'from analyze_dit_strassen import ORDERS; print(*ORDERS)')
+for order in $orders; do
+    dir=$out/fresh/$order
+    python3 -B tools/bench_dit_sustained.py "$dir" --order "$order" --interval 500
+    python3 -B tools/analyze_dit_sustained.py "$dir" --json-out "$dir/summary.json"
+done
+python3 -B tools/analyze_dit_strassen.py launches "$out/fresh" --json-out "$out/launches.json"
 ```
