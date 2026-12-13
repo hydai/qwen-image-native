@@ -41,6 +41,7 @@ All experiments below have M5 Max measurements. A matched M4 run is still open. 
 | [31 · Fused MLP projection stores](#experiment-31--fused-mlp-projection-stores) | Gate/up, down, both and a scalar specialized down control | Down saved 5.62–6.51% in isolation. Four-channel down won 6/8 fresh PNG pairs. Keep it experimental. |
 | [32 · DiT weight row spacing](#experiment-32--dit-weight-row-spacing) | Fixed K views and 256-byte gaps in fused QKV and paired gate/up | Padding won 5/8 fresh PNG pairs but lost 6/8 matched DiT steps and cost 288 MiB. Keep the original layout. |
 | [33 · SDPA key and value alignment](#experiment-33--sdpa-key-and-value-alignment) | Dense K/V, zero mask and masked 32, 64 or 128-row alignment | The 32-row alignment won 3/4 PNG pairs at higher GPU frequencies. All padded SDPA medians were slower in both sweeps. Keep the original layout. |
+| [34 · Head-major attention with fused projection stores](#experiment-34--head-major-attention-with-fused-projection-stores) | Head-major SDPA and four-channel projection stores on the generation prefix | Full4 saved 5.06% in matched DiT time and won 4/6 PNG groups. The median saving was 0.872 s. Keep it experimental. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -2902,4 +2903,153 @@ python3 -B tools/bench_dit_sustained.py "$out/fresh-mask" --order 56656556 --int
 python3 -B tools/analyze_dit_sustained.py "$out/fresh-mask"
 python3 -B tools/bench_dit_sustained.py "$out/fresh" --order 57757557 --interval 500
 python3 -B tools/analyze_dit_sustained.py "$out/fresh" --json-out "$out/fresh-summary.json"
+```
+
+## Experiment 34 · Head-major attention with fused projection stores
+
+[Experiment 30](#experiment-30--head-major-attention-and-int8-projection-stores) used the throughput harness, which runs the entire last text block. [Experiment 31](#experiment-31--fused-mlp-projection-stores) measured MLP stores against the regular fused prefix. How much does the head-major layout add to the down projection change on that prefix? Does also changing the attention output and gate/up stores help?
+
+The separate `bench_dit_combo` executable reuses the existing Metal shaders. On Apple M5 Max and macOS 26.7.3, every arm ran the Tokyo seed-42 W8A8 fixture at 1824×1216 with eight steps, the latency trial, grouped fused QKV, a wide down projection and paired gate/up. All arms use the original fused prefix with 32 QKV and 31 gate/up calls, stopping after K/V in its last layer. There is one BF16 MPSGraph SDPA call for all 32 heads per image block. All 8,664 queries and 8,726 keys remain. Both attention quantizers emit token-major INT8 and an FP32 scale per token.
+
+| Case | `--pipeline-experiment` | SDPA output and H256 input | Specialized four-channel stores |
+| --- | --- | --- | --- |
+| a | `base` | Token-major, 1 × 32 heads | None |
+| h | `heads` | Head-major, 4 × 8 heads | None |
+| d | `down4` | Token-major, 1 × 32 heads | MLP down |
+| c | `combined` | Head-major, 4 × 8 heads | MLP down |
+| f | `full4` | Head-major, 4 × 8 heads | Attention output, gate/up and down |
+
+The primary comparison is c against a. Comparing f with c holds the SDPA layout and down kernel fixed. The runtime checks the SDPA and H256 counts, the selected kernels and encoder order. The original and specialized kernels use the same weights. Each fresh process prepares the same set of pipelines and builds its selected graph.
+
+### Matched blocks
+
+Each sweep sampled all 32 layers, four at each step. The second sweep shifted each layer by four steps. At each sample the benchmark restored the input and ran four rotated and reversed rounds of five settings plus a duplicate control. All 1,536 replays matched the reference BF16 Q, K and V including the prefix, the attention output, SwiGLU and residual. The check accounts for the permutation of 128-channel heads without transposing the timed result.
+
+Each entry lists the first and shifted sweeps. Each control is the mean of the two original four-pass medians on the same block. The gap is their absolute difference divided by that mean. A win requires beating both originals. We report medians over the 32 sampled blocks. Positive values are savings. Operator profiling synchronizes each dispatch, and block wall time includes those waits.
+
+| Metric | Base ms | Gap % | h % | d % | c % | f % |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Block wall | 103.560 / 107.827 | 1.99 / 1.93 | -0.28 / -0.34 | +0.84 / +0.85 | +0.87 / +1.42 | +2.55 / +3.35 |
+| SDPA | 39.214 / 41.303 | 2.82 / 2.88 | -0.63 / +0.57 | -0.40 / +0.39 | -0.20 / +1.09 | +0.47 / +2.70 |
+| H256 | 0.234 / 0.262 | 2.39 / 6.38 | +8.75 / +3.99 | +0.69 / +0.49 | +9.00 / +3.77 | +8.83 / +5.64 |
+| Out | 4.983 / 5.234 | 2.04 / 2.81 | -0.76 / -0.95 | -0.11 / -0.52 | -0.36 / +0.40 | +11.14 / +10.84 |
+| Gate/up | 25.834 / 27.215 | 0.83 / 1.37 | -0.24 / -0.29 | -0.35 / +0.15 | -0.18 / +0.06 | +2.01 / +1.64 |
+| Down | 14.131 / 14.793 | 1.06 / 2.62 | -0.24 / -0.41 | +6.93 / +6.36 | +7.26 / +6.65 | +8.08 / +6.31 |
+| QKV + out + gate/up + down | 60.241 / 62.064 | 1.62 / 2.69 | +0.11 / -0.03 | +1.00 / +1.56 | +0.91 / +1.52 | +3.28 / +3.23 |
+
+The next table compares the two candidates directly with the intervening settings. The attention subtotal sums SDPA, H256 and the output projection per replay. The MLP subtotal sums gate/up and down. Wins compare the two four-pass medians directly.
+
+| Trial / control | Metric | Saved (%) | Wins / 32 |
+| --- | ---: | ---: | ---: |
+| c / h | down | +7.68 / +6.90 | 30 / 28 |
+| c / h | wall | +1.53 / +2.48 | 26 / 22 |
+| c / d | sdpa | +1.10 / +0.25 | 20 / 17 |
+| c / d | rotate | +7.93 / +5.17 | 26 / 21 |
+| c / d | attention | +0.98 / +0.54 | 20 / 20 |
+| c / d | wall | +0.09 / +0.38 | 16 / 20 |
+| f / c | out | +11.15 / +10.73 | 32 / 32 |
+| f / c | gate | +2.90 / +1.66 | 29 / 23 |
+| f / c | attention | +1.13 / +1.24 | 20 / 22 |
+| f / c | mlp | +2.01 / +1.29 | 29 / 22 |
+| f / c | wall | +0.97 / +0.70 | 21 / 19 |
+
+Adding head-major SDPA to down4 saved 0.09% and 0.38% in median block wall time, both within the duplicate-control gaps. Adding down4 to head-major SDPA saved 1.53% and 2.48%. For f against c the attention output projection won all 64 direct comparisons. Its 11.15% and 10.73% savings translated to 0.97% and 0.70% for a whole block.
+
+### Matched DiT steps
+
+The three-way trajectory warmed a, c and f once. At each step the same latent went through all three settings in three cyclic orders. Each arm occupied each position once at that step. The first step used acf, cfa and fac. The next used caf, fca and afc. The starting arm cycles and the direction alternates. Only a advanced Euler. All 72 timed forwards and three warm-ups agreed on all 554,496 FP32 velocity elements for their step. The timing covers the image forward pass through GPU completion. It excludes the prefix, warm-up, checks, Euler, VAE and PNG. Sum each arm's three-pass means over eight steps.
+
+| Mode | Time (s) | GPU MHz | 10⁹ cycles | Time saved (%) | Wins / 8 | Cycle savings (%) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| base | 35.3967 | 740.5 | 26.0629 | — | — | — |
+| combined | 34.9719 | 733.6 | 25.5249 | +1.20 | 6 | +2.06 |
+| full4 | 33.6060 | 742.9 | 24.9121 | +5.06 | 6 | +4.42 |
+
+For f against c the trajectory saved 3.91% of elapsed time and 2.40% of estimated active cycles. Grouping by the position within each three-pass run gives the following time savings. The last column omits one entire step at a time from the aggregate.
+
+| Trial / control | First (%) | Middle (%) | Last (%) | Leave one step out (%) |
+| --- | ---: | ---: | ---: | ---: |
+| c / a | +3.13 | +1.70 | -1.23 | +0.61 ~ +2.26 |
+| f / a | +4.94 | +3.22 | +6.96 | +3.66 ~ +6.06 |
+| f / c | +1.87 | +1.55 | +8.10 | +3.06 ~ +4.98 |
+
+The trajectory and 18 timed processes supplied 2,179 system-wide macmon readings at a requested interval of 500 ms. The longest interval was 609.5 ms. We weight GPU frequency by active time and integrate frequency times active fraction over each window. Other GPU clients can contribute to these estimates. Moving all replay windows by ±250 ms gave a range of 4.35% to 4.54% in estimated cycle savings for f against a, including the unshifted estimate.
+
+### Fresh processes
+
+We ran all six orders of a, c and f, alternating each order with its reverse. One group is three consecutive fresh processes under one macmon trace. Each setting appears twice in each position. All processes shared the OS file cache, with no application warm-up, profiling or validation. The native VAE mid attention and all five MPS upsampling stages were enabled. PNG time runs from launch to the save marker. Exit includes teardown.
+
+All 18 launches passed the timing and telemetry checks on the first attempt. Each cell below lists a, c and f in that fixed order.
+
+| Order | PNG (s) | DiT (s) | GPU MHz | DiT (10⁹ cycles) |
+| --- | ---: | ---: | ---: | ---: |
+| acf | 52.145 / 45.618 / 37.202 | 36.310 / 39.024 / 31.877 | 695.6 / 768.3 / 774.6 | 25.196 / 29.921 / 24.494 |
+| fca | 34.965 / 36.254 / 36.282 | 30.601 / 31.790 / 31.814 | 782.8 / 752.0 / 763.2 | 23.829 / 23.787 / 24.206 |
+| cfa | 38.479 / 42.106 / 42.609 | 33.686 / 35.498 / 35.536 | 759.6 / 702.9 / 749.1 | 25.488 / 24.893 / 26.617 |
+| afc | 42.768 / 37.975 / 35.319 | 36.623 / 31.817 / 30.142 | 742.6 / 741.3 / 805.2 | 27.175 / 23.422 / 23.713 |
+| fac | 36.413 / 32.172 / 35.454 | 31.303 / 27.481 / 30.043 | 757.7 / 855.7 / 775.9 | 23.581 / 23.312 / 23.101 |
+| caf | 32.805 / 32.391 / 32.020 | 28.367 / 28.187 / 27.783 | 839.3 / 831.6 / 839.4 | 23.700 / 23.272 / 23.189 |
+
+Means across six launches per setting
+
+| Mode | Setup (s) | DiT (s) | MHz | 10⁹ cycles | VAE (s) | PNG (s) | Exit (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| base | 2.621 | 32.8148 | 762.9 | 24.8284 | 3.590 | 39.5957 | 39.633 |
+| combined | 1.599 | 32.2995 | 775.3 | 24.7677 | 3.449 | 37.7526 | 37.782 |
+| full4 | 1.414 | 31.1992 | 784.5 | 24.2202 | 3.455 | 36.4811 | 36.520 |
+
+Compare within each group. Each difference below is the control time or cycle count minus the candidate's. A positive difference favors the candidate.
+
+| Trial / control | Metric | Mean saved | Median saved | Saved (%) | Wins / 6 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| c / a | PNG (s) | +1.8431 | +2.3274 | +4.65 | 4 |
+| c / a | DiT (s) | +0.5152 | -0.5048 | +1.57 | 3 |
+| c / a | DiT (10⁹ cycles) | +0.0608 | +0.3488 | +0.24 | 5 |
+| f / a | PNG (s) | +3.1146 | +0.8721 | +7.87 | 4 |
+| f / a | DiT (s) | +1.6156 | +0.9220 | +4.92 | 4 |
+| f / a | DiT (10⁹ cycles) | +0.6082 | +0.4957 | +2.45 | 4 |
+| f / c | PNG (s) | +1.2715 | +0.1716 | +3.37 | 3 |
+| f / c | DiT (s) | +1.1003 | +0.1901 | +3.41 | 3 |
+| f / c | DiT (10⁹ cycles) | +0.5475 | -0.1043 | +2.21 | 3 |
+
+For the primary comparison, c saved 1.20% in matched time. It saved 1.843 s through PNG on average, but setup alone fell by 1.022 s. Its DiT time improved in only three of six independent groups. Estimated active cycles fell by just 0.24% in those launches.
+
+**Keep full4 as the leading benchmark candidate.** It saved 5.06% in matched DiT time and 4.42% in estimated active cycles. All three positions favored f over a. The six independent comparisons also favored f on average, by 4.92% in DiT time and 2.45% in estimated cycles. Mean active GPU frequency rose from 762.9 to 784.5 MHz. All four PNG wins for f over a coincided with higher frequency. The extra stores in f beat c in five matched steps, but only three of the six fresh comparisons.
+
+The 7.87% average saving through PNG is sensitive to setup and order. The first a spent 9.6825 s preparing the model and buffers, compared with 1.348 s on f in that group. The other five groups averaged 0.749 s saved through PNG and 1.052 s in DiT. Leaving out each group in turn gave 0.749–4.564 s saved through PNG. In the three groups where a ran before f the average saving was 7.726 s. When f ran before a it took 1.496 s longer on average. Keeping all six groups gives a median saving of 0.872 s. The observed mean of 3.115 s includes fluctuations outside the modified kernels.
+
+Keep the generation defaults unchanged. To isolate the most repeatable projection improvement, compare the four-channel attention output and down stores on the original token-major graph with and without the gate/up change. This would test whether those savings carry over without changing the attention layout.
+
+The fastest of the 18 launches was caf position 3 (full4) at 32.020 s through PNG, including 27.7828 s for DiT. At a fixed 4.237 s for everything else, reaching 10 s would require a DiT time of 5.763 s, or 4.82 times the throughput. SDPA and the four projections accounted for about 37.64% and 57.86% of block time, averaging the median control shares of both sweeps. Applying these shares to that launch and halving both costs would give about 18.75 s. This is an estimate because the operator profiles include extra waits and run at different frequencies.
+
+### Verification and reproduction
+
+All 23 Tokyo outputs matched the reference PNG, including both production shader-loading paths. On the Kyoto fixture with 157 prefix tokens, c and f under Metal API Validation matched the Kyoto PNG. A clean build produced the same production executables, Metal source and precompiled library as `3b73ca9`.
+
+Use the prepared fixtures on M5 Max with the macOS 26 SDK, Bash, Python 3.11 or newer and macmon. Only the independent generations measure single-image latency.
+
+```bash
+set -e
+unset MTL_DEBUG_LAYER
+make -j4 build/bench_dit_combo build/qwen_image_native build/qwen_image_native_metallib
+python3 -B -m unittest discover -s tools -p 'test_*.py'
+out=$(mktemp -d build/dit-combo.XXXXXX)
+args=(--mode generate --width 1824 --height 1216 --steps 8 --metal-latency-trial --dit-fused)
+for mode in full4 combined; do
+    MTL_DEBUG_LAYER=1 ./build/bench_dit_combo "${args[@]}" --pipeline-experiment "$mode" \
+        --ref-dir build/kyoto-fox-wagasa-semi-realistic --out-png "$out/kyoto-$mode.png"
+    cmp "$out/kyoto-$mode.png" build/kyoto-fox-wagasa-semi-realistic.png
+done
+for mode in sweep sweep-shift; do
+    ./build/bench_dit_combo "${args[@]}" --pipeline-experiment "$mode" --ref-dir build/tokyo-1824 \
+        --out-png "$out/$mode.png" --json-out "$out/$mode.json" > "$out/$mode.log" 2>&1
+    python3 -B tools/analyze_dit_pipeline.py --combo "$out/$mode.log" --json-out "$out/$mode-summary.json"
+done
+MTL_DEBUG_LAYER=1 make test-metal
+python3 -B tools/bench_dit_combo.py "$out" --capture
+for order in acf fca cfa afc fac caf FM; do
+    python3 -B tools/bench_dit_sustained.py "$out/fresh/$order" --order "$order" --interval 500
+    python3 -B tools/analyze_dit_sustained.py "$out/fresh/$order" --json-out "$out/fresh/$order/summary.json"
+done
+python3 -B tools/bench_dit_combo.py "$out" --json-out "$out/trial.json"
 ```

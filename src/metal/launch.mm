@@ -38,6 +38,12 @@ static void quantize(const void* x, const float* w, const float* smooth, void* q
             return;
         }
 #endif
+#ifdef QWEN_METAL_COMBO_BENCH
+        if (kind == BF16 && k == 4096 && rows == 8664 && dit_pipeline::head_major(dit_pipeline::current)) {
+            groups("rotate_heads",rows,1,256,x,q,scales,rows);
+            return;
+        }
+#endif
         groups(kind == AdaLN ? "rotate_ada" : k == 4096 ? "rotate_out" : "rotate_mlp",
                rows, 1, k / 16, x, w, q, scales, eps);
         return;
@@ -109,6 +115,13 @@ static void project(const void* x, const float* xs, const void* w, const float* 
 #endif
         // Prefix length is at most 512. Only change the long image-token MLP down projection.
         bool wide = op == GatedResidual && k == 12288 && n == 4096 && m > 512 && metal_uses_wide_down();
+#ifdef QWEN_METAL_COMBO_BENCH
+        if (op == GatedResidual && k == 4096 && n == 4096 && m == 8664 &&
+            dit_pipeline::current == dit_pipeline::Full4) {
+            groups("out_v4",n/64,(m+63)/64,128,x,xs,w,ws,out,second,m,k);
+            return;
+        }
+#endif
 #ifdef QWEN_METAL_STORE_BENCH
         if (wide && m == 8664) {
             if (auto kernel = dit_pipeline::down_kernel(dit_pipeline::current)) {
@@ -189,6 +202,13 @@ void launch_fa_te_gqa_causal_f32(const float* q, const float* k, const float* v,
 }
 void launch_fa_dit_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out, int sq,
                         int sk, int h, int d, bool causal, int variant, bool major, hipStream_t) {
+#ifdef QWEN_METAL_COMBO_BENCH
+    if (major && !causal && d == 128 && sq == 8664) {
+        if (!metal_try_sdpa(q,k,v,out,sq,sk,h,dit_pipeline::head_major(dit_pipeline::current)))
+            throw std::runtime_error("Missing image SDPA graph");
+        return;
+    }
+#endif
     if (major && !causal && d == 128 && sq >= 32 && metal_try_sdpa(q, k, v, out, sq, sk, h))
         return;
     groups("attention", sq, h, 32, q, k, v, out, sq, sk, h, h, int(causal), int(major), 0);

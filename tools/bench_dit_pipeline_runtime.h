@@ -27,7 +27,19 @@ static const char* stride_name(Mode m, int i) {
 
 #ifdef QWEN_METAL_STORE_BENCH
 static int prefix_qkv, prefix_gate, vector_gate, vector_down, scalar_down;
+#ifdef QWEN_METAL_COMBO_BENCH
+static int token_sdpa, head_sdpa, token_rotate, head_rotate, vector_out;
+void record_sdpa(int rows, int keys, int heads, int batches) {
+    if (!active || calls%4 != 1 || rows != 8664 || keys <= rows || heads != 32 ||
+        batches != (head_major(current) ? 4 : 1) || token_sdpa+head_sdpa != token_rotate+head_rotate)
+        fail(@"Unexpected fused attention dispatch");
+    ++(batches == 4 ? head_sdpa : token_sdpa);
+}
+#endif
 static const char* store_name(Mode m, int i) {
+#ifdef QWEN_METAL_COMBO_BENCH
+    if (i == 1 && m == Full4) return "out_v4";
+#endif
     if (i == 2) return gate_kernel(m);
     if (i == 3 && down_kernel(m)) return down_kernel(m);
     return functions[i];
@@ -38,6 +50,9 @@ void prepare() {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
     if (@available(macOS 26.0, *)) {
         auto& c = ctx();
+#ifdef QWEN_METAL_COMBO_BENCH
+        if (!supports_threadgroup(@"rotate_heads",256)) fail(@"Missing head-major quantizer");
+#endif
         for (int m = 0; m < Count; ++m) {
 #if !defined(QWEN_METAL_STORE_BENCH) && !defined(QWEN_METAL_STRIDE_BENCH) && !defined(QWEN_METAL_KEYS_BENCH)
             if (!sweep && m != Base && m != selected) continue;
@@ -98,6 +113,20 @@ void begin_image() {
 static Pipeline choose(const char* name, Pipeline original) {
 #ifdef QWEN_METAL_STORE_BENCH
     const bool gate = !strcmp(name,"guvec4"), down = !strcmp(name,"down_v4"), scalar = !strcmp(name,"tgwide");
+#ifdef QWEN_METAL_COMBO_BENCH
+    const bool out4 = !strcmp(name,"out_v4");
+    if (out4 && !active) fail(@"Vector output store outside image blocks");
+    if (active && (!strcmp(name,"rotate_heads") || !strcmp(name,"rotate_out"))) {
+        const bool head = !strcmp(name,"rotate_heads");
+        if (head != head_major(current) || calls%4 != 1 ||
+            token_sdpa+head_sdpa != token_rotate+head_rotate+1)
+            fail(@"Wrong attention quantizer");
+        ++(head ? head_rotate : token_rotate);
+    }
+    vector_out += out4;
+#else
+    constexpr bool out4 = false;
+#endif
     if (!active) {
         if (gate || down || scalar) fail(@"Store experiment outside image blocks");
         prefix_qkv += !strcmp(name,functions[0]);
@@ -105,11 +134,11 @@ static Pipeline choose(const char* name, Pipeline original) {
         return original;
     }
     // Observe the actual encoder, including projection order and pipeline identity.
-    if (gate || down || scalar || !strcmp(name,functions[0]) || !strcmp(name,functions[1]) ||
+    if (out4 || gate || down || scalar || !strcmp(name,functions[0]) || !strcmp(name,functions[1]) ||
         !strcmp(name,functions[2]) || !strcmp(name,functions[3])) {
         int i = calls++ % 4;
         if (strcmp(name,store_name(current,i)) || original != states[current][i])
-            fail(@"Unexpected MLP store dispatch");
+            fail(@"Unexpected projection store dispatch");
         vector_gate += gate;
         vector_down += down;
         scalar_down += scalar;
@@ -164,9 +193,19 @@ void end_image() {
 #endif
 #ifdef QWEN_METAL_STORE_BENCH
     if (prefix_qkv != 32 || prefix_gate != 31) fail(@"Unexpected fused prefix coverage");
+#ifdef QWEN_METAL_COMBO_BENCH
+    if (head_sdpa != head_rotate || token_sdpa != token_rotate ||
+        head_sdpa+token_sdpa != forwards*calls/4 || scalar_down || vector_out != vector_gate)
+        fail(@"Incomplete fused layout coverage");
+    if (step == 7 && forwards == (paired ? replay_passes : 8))
+        printf("[combo] prefix_qkv=%d prefix_gate=%d token=%d heads=%d rotate_out=%d rotate_heads=%d "
+               "out_v4=%d guvec4=%d down_v4=%d\n",prefix_qkv,prefix_gate,token_sdpa,head_sdpa,
+               token_rotate,head_rotate,vector_out,vector_gate,vector_down);
+#else
     if (step == 7 && forwards == (paired ? 34 : 8))
         printf("[stores] prefix_qkv=%d prefix_gate=%d guvec4=%d down_v4=%d tgwide=%d\n",
                prefix_qkv,prefix_gate,vector_gate,vector_down,scalar_down);
+#endif
 #endif
 }
 
@@ -185,10 +224,18 @@ void measure(int block, int round, int slot, int index, double wall_ms) {
 #else
     const char* gate = functions[2];
 #endif
+    const char* sdpa = "attention_sdpa";
+#ifdef QWEN_METAL_COMBO_BENCH
+    if (head_major(current)) sdpa = "attention_sdpa_head_major";
+#endif
     printf("[pipeline-block] step=%d block=%d round=%d slot=%d mode=%s "
-           "qkv=%.6f out=%.6f gate=%.6f down=%.6f sdpa=%.6f wall=%.6f\n",
+           "qkv=%.6f out=%.6f gate=%.6f down=%.6f sdpa=%.6f wall=%.6f",
            step+1,block,round,slot,index == Count ? "repeat" : names[index],
            ms("qkv_local_grouped"),ms("attention_out"),ms(gate),
-           ms("mlp_down"),ms("attention_sdpa"),wall_ms);
+           ms("mlp_down"),ms(sdpa),wall_ms);
+#ifdef QWEN_METAL_COMBO_BENCH
+    printf(" rotate=%.6f",ms(head_major(current) ? "rotate_heads" : "rotate_out"));
+#endif
+    putchar('\n');
 }
 } // namespace dit_pipeline

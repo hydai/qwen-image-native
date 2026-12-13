@@ -8,7 +8,7 @@ from statistics import mean, median
 
 from analyze_dit_pipeline import check_pipelines, paired_processes
 from bench_dit_sustained import (
-    CASES, FIELDS, FILES, KEYS, LAYOUTS, PIPELINES, PREFIXES, STORES, STRIDES, TE_CASES, TOKYO, digest, write,
+    CASES, COMBOS, FIELDS, FILES, KEYS, LAYOUTS, PIPELINES, PREFIXES, STORES, STRIDES, TE_CASES, TOKYO, digest, write,
 )
 
 
@@ -128,7 +128,7 @@ def check_layout(log, case):
 
 
 def check_generation(meta, log, case, events):
-    pipeline = KEYS.get(case) or STRIDES.get(case) or STORES.get(case) or PIPELINES.get(case)
+    pipeline = COMBOS.get(case) or KEYS.get(case) or STRIDES.get(case) or STORES.get(case) or PIPELINES.get(case)
     fused = case in ("F", "M") or case in TE_CASES or pipeline is not None
     expected = dict(
         width=1824,
@@ -151,10 +151,12 @@ def check_generation(meta, log, case, events):
     require(meta.get("dit_experiment") == mode, "Unexpected experiment")
     require(meta.get("pipeline_experiment") == pipeline, "Unexpected pipeline experiment")
     if pipeline:
-        check_pipelines(log, pipeline, stores=case in STORES, stride=case in STRIDES, keys=case in KEYS)
+        check_pipelines(
+            log, pipeline, stores=case in STORES, stride=case in STRIDES, keys=case in KEYS, combo=case in COMBOS
+        )
     else:
         require(
-            not any(marker in log for marker in ("[pipeline", "[stores]", "[stride]", "[keys]")),
+            not any(marker in log for marker in ("[pipeline", "[stores]", "[stride]", "[keys]", "[combo]")),
             "Unexpected pipeline instrumentation",
         )
     lib = "metallib" if case == "M" else "source"
@@ -424,6 +426,8 @@ def analyze(folder):
         report["paired_stride"] = pairs
     if pairs := paired_processes(results, "5", KEYS):
         report["paired_keys"] = pairs
+    if pairs := paired_processes(results, "a", COMBOS):
+        report["paired_combo"] = pairs
     return report
 
 
@@ -466,7 +470,7 @@ if __name__ == "__main__":
             print(f"{key:8} {value:+.4f} s, {paired['wins'][key]}/{len(paired['pairs'])} wins")
     for key, control in (
         ("paired_pipeline", "D"), ("paired_layout", "Q"), ("paired_stores", "O"), ("paired_stride", "0"),
-        ("paired_keys", "5"),
+        ("paired_keys", "5"), ("paired_combo", "a"),
     ):
         if key not in report:
             continue

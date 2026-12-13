@@ -397,7 +397,15 @@ bool metal_bench_sdpa(const uint16_t* q, const uint16_t* k, const uint16_t* v, u
                 MPSGraph* graph;
                 MPSGraphTensor *qt, *kt, *vt, *ot;
             };
-#ifdef QWEN_METAL_THROUGHPUT_BENCH
+#ifdef QWEN_METAL_COMBO_BENCH
+            // One fused generation per process. One graph per output layout.
+            const int batches = head_major_output ? 4 : 1;
+            dit_pipeline::record_sdpa(sq,sk,heads,batches);
+            static Graph cache[2]{};
+            auto& [graph, qt, kt, vt, ot] = cache[head_major_output];
+            MPSShape* qs = @[@(batches), @(heads/batches), @(sq), @(head_dim)];
+            MPSShape* ks = @[@(batches), @(heads/batches), @(sk), @(head_dim)];
+#elif defined(QWEN_METAL_THROUGHPUT_BENCH)
             // A single graph call always processes all heads. Retain a graph
             // per layout so rotation cannot trigger recompilation every pass.
             using Key = std::tuple<int,int,int,int,int,bool>;

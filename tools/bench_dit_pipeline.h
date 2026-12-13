@@ -6,14 +6,21 @@
 #include <string>
 #include <vector>
 
-#ifdef QWEN_METAL_STRIDE_BENCH
+#ifdef QWEN_METAL_COMBO_BENCH
+#include "bench_dit_combo.h"
+#elif defined(QWEN_METAL_STRIDE_BENCH)
 #include "bench_dit_stride.h"
 #elif defined(QWEN_METAL_KEYS_BENCH)
 #include "bench_dit_keys.h"
 #endif
 
 namespace dit_pipeline {
-#ifdef QWEN_METAL_STORE_BENCH
+#ifdef QWEN_METAL_COMBO_BENCH
+inline constexpr int replay_passes = 3 + 8*9;
+#else
+inline constexpr int replay_passes = 34;
+#endif
+#if defined(QWEN_METAL_STORE_BENCH) && !defined(QWEN_METAL_COMBO_BENCH)
 // Same tile geometry and weights. Only image MLP projections can change.
 enum Mode { Base, Gate4, Down4, Both4, Down1, Count };
 inline constexpr const char* names[] = {"base", "gate4", "down4", "both4", "down1"};
@@ -24,7 +31,7 @@ inline const char* down_kernel(Mode m) {
     if (m == Down4 || m == Both4) return "down_v4";
     return m == Down1 ? "tgwide" : nullptr;
 }
-#elif !defined(QWEN_METAL_STRIDE_BENCH) && !defined(QWEN_METAL_KEYS_BENCH)
+#elif !defined(QWEN_METAL_STRIDE_BENCH) && !defined(QWEN_METAL_KEYS_BENCH) && !defined(QWEN_METAL_COMBO_BENCH)
 // All variants use the production shader source, tile geometry and buffers.
 enum Mode { Base, Simd, Cap, Fixed, All, Count };
 inline constexpr const char* names[] = {"base", "simd", "cap", "fixed", "all"};
@@ -47,8 +54,15 @@ inline void select(const std::string& name) {
     experiment = name;
     sweep = name == "sweep" || name == "sweep-shift";
     if (sweep) return;
+#ifdef QWEN_METAL_COMBO_BENCH
+    if (name == "triplets") { paired = true; return; }
+#endif
     for (int i = 0; i < Count; ++i) {
+#ifdef QWEN_METAL_COMBO_BENCH
+        if (name == names[i]) {
+#else
         if (name == names[i] || (i && name == std::string("steps-") + names[i])) {
+#endif
             paired = name != names[i];
             selected = Mode(i);
             return;
@@ -56,7 +70,13 @@ inline void select(const std::string& name) {
     }
     std::string options;
     for (auto name : names) options += std::string(name) + ", ";
-    throw std::runtime_error("Expected --pipeline-experiment " + options + "sweep, sweep-shift or steps-<candidate>");
+    options += "sweep, sweep-shift or ";
+#ifdef QWEN_METAL_COMBO_BENCH
+    options += "triplets";
+#else
+    options += "steps-<candidate>";
+#endif
+    throw std::runtime_error("Expected --pipeline-experiment " + options);
 }
 
 void prepare();
@@ -120,6 +140,13 @@ void compare_block(DiT& dit, int block, Run run) {
                     continue;
                 }
 #endif
+#ifdef QWEN_METAL_COMBO_BENCH
+                if (out.data == dit.d_attn_o && head_major(current)) {
+                    if (!equal_heads(out.data,out.ref.data(),dit.M_img))
+                        throw std::runtime_error("Head-major attention differs from token-major output");
+                    continue;
+                }
+#endif
                 if (memcmp(out.data,out.ref.data(),out.count*sizeof(uint16_t)))
                     throw std::runtime_error("Pipeline replay changed a BF16 tensor");
             }
@@ -132,15 +159,22 @@ void compare_block(DiT& dit, int block, Run run) {
     fflush(stdout);
 }
 
-// Time both orders at every step with the cached text prefix. Only the
+// Time all selected arms at every step with the cached text prefix. Only the
 // reference velocity advances Euler, after every FP32 element has matched.
 template<class Run>
 void compare_steps(float* velocity, size_t size, Run run) {
     std::vector<float> ref(size);
+#ifdef QWEN_METAL_COMBO_BENCH
+    const int first = step ? 0 : -3;
+    for (int slot = first; slot < 9; ++slot) {
+        current = triplet_mode(step,slot);
+        const bool trial = current != Base;
+#else
     const int first = step ? 0 : -2;
     for (int slot = first; slot < 4; ++slot) {
         const bool trial = slot < 0 ? slot == -1 : (slot == 1 || slot == 2) != bool(step%2);
         current = trial ? selected : Base;
+#endif
         hipDeviceSynchronize();
         memset(velocity,0xff,size*sizeof(float));
         auto start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -160,7 +194,7 @@ void compare_steps(float* velocity, size_t size, Run run) {
 }
 
 inline void finish() {
-    if (forwards != (paired ? 34 : 8) || samples != (sweep ? 32 : 0))
+    if (forwards != (paired ? replay_passes : 8) || samples != (sweep ? 32 : 0))
         throw std::runtime_error("Incomplete pipeline experiment");
     printf("[pipeline] mode=%s forwards=%d samples=%d projections=%d\n",
            experiment.c_str(),forwards,samples,4*(32*forwards + samples*cases*rounds));
