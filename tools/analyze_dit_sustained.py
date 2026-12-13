@@ -8,7 +8,7 @@ from statistics import mean, median
 
 from analyze_dit_pipeline import check_pipelines, library_ms, paired_processes
 from bench_dit_sustained import (
-    CASES, COMBOS, COMPILED, FIELDS, FILES, GRAPHS, KEYS, LAYOUTS, PIPELINES, PREFIXES, STORES, STRIDES, TE_CASES, TOKENS, TOKYO,
+    CASES, COMBOS, COMPILED, FIELDS, FILES, GRAPHS, KEYS, LAYOUTS, PIPELINES, PREFIXES, STORES, STRIDES, TE_CASES, TILES, TOKENS, TOKYO,
     digest, write,
 )
 
@@ -130,7 +130,9 @@ def check_layout(log, case):
 
 def check_generation(meta, log, case, events):
     pipeline = COMBOS.get(case) or KEYS.get(case) or STRIDES.get(case) or STORES.get(case) or PIPELINES.get(case)
-    if case in TOKENS or case in GRAPHS or case in COMPILED:
+    compiled = case in COMPILED or case in TILES
+    combo = compiled or case in COMBOS or case in TOKENS or case in GRAPHS
+    if combo:
         pipeline = CASES[case][-1]
     fused = case in ("F", "M") or case in TE_CASES or pipeline is not None
     expected = dict(
@@ -156,15 +158,15 @@ def check_generation(meta, log, case, events):
     if pipeline:
         check_pipelines(
             log, pipeline, stores=case in STORES, stride=case in STRIDES, keys=case in KEYS,
-            combo=case in COMBOS or case in TOKENS or case in GRAPHS or case in COMPILED,
+            combo=combo,
         )
     else:
         require(
-            not any(marker in log for marker in ("[pipeline", "[stores]", "[stride]", "[keys]", "[combo]", "[layout]")),
+            not any(marker in log for marker in ("[pipeline", "[stores]", "[stride]", "[keys]", "[combo]", "[layout]", "[tiles]")),
             "Unexpected pipeline instrumentation",
         )
-    lib = "metallib" if case == "M" or case in COMPILED else "source"
-    if case in COMPILED or case in GRAPHS:
+    lib = "metallib" if case == "M" or compiled else "source"
+    if compiled or case in GRAPHS:
         library_ms(log, lib)
     markers = (
         "Apple M5 Max",

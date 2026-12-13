@@ -60,6 +60,9 @@ inline void select(std::string name) {
     if (name.rfind("token-",0) == 0) {
         modes = token_modes;
         name.erase(0,6);
+    } else if (name.rfind("tile-",0) == 0) {
+        modes = tile_modes;
+        name.erase(0,5);
     } else if (name.rfind("layout-",0) == 0) {
         modes = layout_modes;
         name.erase(0,7);
@@ -91,9 +94,10 @@ inline void select(std::string name) {
     append("",head_modes);
     options += ", ";
     append("token-",token_modes);
-    options += " or ";
+    options += ", ";
     append("layout-",layout_modes);
-    options += ", layout-controls";
+    options += ", layout-controls or ";
+    append("tile-",tile_modes);
 #else
     for (auto mode : names) options += std::string(mode) + ", ";
     options += "sweep, sweep-shift or steps-<candidate>";

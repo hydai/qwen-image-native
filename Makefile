@@ -25,8 +25,11 @@ $(BUILD)/bench_dit_stores.metal: $(METAL_SOURCE) tools/bench_dit_int8.metal
 $(BUILD)/bench_dit_stores: src/main.hip $(wildcard src/qwen_*.hip) src/safetensors.h src/png_writer.h tools/bench_dit_pipeline.h tools/bench_dit_pipeline_runtime.h $(METAL_DEPS) $(BUILD)/bench_dit_stores.metal
 	$(CXX) $(METAL_FLAGS) -Itools -DQWEN_METAL_PIPELINE_BENCH -DQWEN_METAL_STORE_BENCH -x objective-c++ src/main.hip $(METAL_HOST) $(subst $(METAL_SOURCE),$(BUILD)/bench_dit_stores.metal,$(METAL_LIBS)) -o $@
 
-$(BUILD)/bench_dit_combo.metal: $(METAL_SOURCE) tools/bench_dit_sdpa.metal tools/bench_dit_int8.metal
+$(BUILD)/bench_dit_combo.metal: $(METAL_SOURCE) tools/bench_dit_sdpa.metal tools/bench_dit_int8.metal tools/bench_dit_tiles.metal
 	cat $^ > $@
+
+$(BUILD)/test_dit_tiles: tools/test_dit_tiles.cpp tools/bench_dit_tiles.metal | $(BUILD)
+	$(CXX) -std=c++17 -O2 -Wall -Wextra $< -o $@
 
 COMBO_DEPS = src/main.hip $(wildcard src/qwen_*.hip) src/safetensors.h src/png_writer.h tools/bench_dit_pipeline.h tools/bench_dit_pipeline_runtime.h tools/bench_dit_combo.h $(METAL_DEPS) $(BUILD)/bench_dit_combo.metal
 COMBO_FLAGS = $(METAL_FLAGS) -Itools -DQWEN_METAL_PIPELINE_BENCH -DQWEN_METAL_STORE_BENCH -DQWEN_METAL_COMBO_BENCH

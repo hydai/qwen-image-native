@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 from statistics import mean, median
 
-from bench_dit_sustained import COMBOS, GRAPHS, KEYS, PIPELINES, STORES, STRIDES, TOKENS, TOKYO, digest, write
+from bench_dit_sustained import COMBOS, GRAPHS, KEYS, PIPELINES, STORES, STRIDES, TILES, TOKENS, TOKYO, digest, write
 
 MODES = tuple(PIPELINES.values())
 ARMS = (*MODES, "repeat")
@@ -16,14 +16,17 @@ KEY_ARMS = (*KEYS.values(), "repeat")
 COMBO_ARMS = (*COMBOS.values(), "repeat")
 TOKEN_ARMS = (*TOKENS.values(), "repeat")
 GRAPH_ARMS = (*GRAPHS.values(), "repeat")
-COMBO_FAMILIES = (COMBO_ARMS, TOKEN_ARMS, GRAPH_ARMS)
+TILE_ARMS = (*TILES.values(), "repeat")
+COMBO_FAMILIES = (COMBO_ARMS, TOKEN_ARMS, GRAPH_ARMS, TILE_ARMS)
 TRIPLET = ("base", "combined", "full4")
 TOKEN_TRIPLET = ("base", "resid4", "stores4")
 GRAPH_TRIPLET = ("base", "head1", "head4")
+TILE_TRIPLET = ("base", "panel8", "mortonM")
 CONTROL_TRIPLET = ("base", "head1", "repeat")
 TRIPLETS = {
     "triplets": TRIPLET, "token-triplets": TOKEN_TRIPLET, "layout-triplets": GRAPH_TRIPLET,
     "layout-controls": CONTROL_TRIPLET,
+    "tile-triplets": TILE_TRIPLET,
 }
 KERNELS = ("qkv_local_grouped", "project_int8", "gate_paired_grouped", "project_int8_wide_down")
 PROJECTIONS = ("qkv", "out", "gate", "down")
@@ -103,7 +106,14 @@ def check_combo(log, mode, target, arms, sweep):
             return sum(m in TRIPLETS[mode] for m in modes) * 25 * 32
         return int(target in modes) * 8 * 32
 
-    if arms == GRAPH_ARMS:
+    if arms == TILE_ARMS:
+        pairs = {arm: count(arm) for arm in arms[:-1]}
+        marker = "[tiles] " + " ".join(f"{name}={n}" for name, n in pairs.items())
+        require(log.splitlines().count(marker) == log.count("[tiles]") == 1, "Invalid MLP tile coverage")
+        token, heads = sum(pairs.values()), 0
+        out = token
+        gate = down = pairs["base"]
+    elif arms == GRAPH_ARMS:
         token = count("base", "tokenall")
         if mode == "layout-controls":
             token += count("repeat")
@@ -133,6 +143,8 @@ def check_pipelines(log, mode, stores=False, stride=False, keys=False, combo=Fal
     if combo:
         if mode.startswith("layout-"):
             arms, raw = GRAPH_ARMS, mode.removeprefix("layout-")
+        elif mode.startswith("tile-"):
+            arms, raw = TILE_ARMS, mode.removeprefix("tile-")
         elif mode.startswith("token-"):
             arms, raw = TOKEN_ARMS, mode.removeprefix("token-")
         else:
@@ -143,6 +155,8 @@ def check_pipelines(log, mode, stores=False, stride=False, keys=False, combo=Fal
         arms = STRIDE_ARMS
     else:
         arms = STORE_ARMS if stores else ARMS
+    if arms != TILE_ARMS:
+        require("[tiles]" not in log, "Unexpected MLP tile instrumentation")
     if arms != GRAPH_ARMS:
         require("[layout]" not in log, "Unexpected SDPA graph counts")
     sweep = raw in ("sweep", "sweep-shift")
@@ -174,7 +188,10 @@ def check_pipelines(log, mode, stores=False, stride=False, keys=False, combo=Fal
     require(len(lines) == log.count("[pipeline-state]") == len(expected) * 4, "Incomplete pipeline states")
     for i, line in enumerate(lines):
         name, kernel = expected[i // 4], KERNELS[i % 4]
-        if arms == GRAPH_ARMS:
+        if arms == TILE_ARMS:
+            gate, down = ("guvec4", "down_v4") if name == "base" else (f"gate_{name}", f"down_{name}")
+            kernel = ("qkv_local_grouped", "out_v4", gate, down)[i % 4]
+        elif arms == GRAPH_ARMS:
             gate = "guvec4" if name in ("tokenall", "headall") else "gate_paired_grouped"
             kernel = ("qkv_local_grouped", "out_v4", gate, "down_v4")[i % 4]
         elif name in ("full4", "out4", "resid4", "stores4") and i % 4 == 1:
@@ -377,17 +394,27 @@ def paired_processes(runs, control="D", modes=PIPELINES):
     )
 
 
-def keys_vs_mask(results):
-    """Hold the additive mask path fixed while changing the K/V alignment."""
+def compare_block_modes(results, control, modes, metrics):
+    """Compare block medians against a single arm with the same specialization."""
     out = {}
-    for mode in ("keys32", "keys64", "keys128"):
+    for mode in modes:
         out[mode] = {}
-        for metric in ("sdpa", "qkv", "wall"):
-            pairs = [(r["ms"]["mask"][metric], r["ms"][mode][metric]) for r in results]
+        for metric in metrics:
+            pairs = [(r["ms"][control][metric], r["ms"][mode][metric]) for r in results]
             out[mode][metric] = dict(
-                saving_pct=median(100 * (m - p) / m for m, p in pairs), wins=sum(p < m for m, p in pairs)
+                saving_pct=median(100 * (a - b) / a for a, b in pairs), wins=sum(b < a for a, b in pairs)
             )
     return out
+
+
+def keys_vs_mask(results):
+    """Hold the additive mask path fixed while changing the K/V alignment."""
+    return compare_block_modes(results, "mask", ("keys32", "keys64", "keys128"), ("sdpa", "qkv", "wall"))
+
+
+def tiles_vs_panel(results):
+    """Hold the fixed panel height constant to isolate the effect of traversal."""
+    return compare_block_modes(results, "panel8", ("row8", "mortonN", "mortonM"), ("gate", "down", "mlp", "wall"))
 
 
 def analyze(path, stores=False, stride=False, keys=False, combo=False, metallib=False):
@@ -443,6 +470,8 @@ def analyze(path, stores=False, stride=False, keys=False, combo=False, metallib=
     require(mode.endswith(("sweep", "sweep-shift")), "Use analyze_dit_sustained.py for fresh processes")
     results = blocks(log, 4 if mode.endswith("sweep-shift") else 0, arms)
     report = dict(mode=mode, blocks=results, summary=summarize(results, arms))
+    if arms == TILE_ARMS:
+        report["tiles_vs_panel"] = tiles_vs_panel(results)
     if keys:
         report["keys_vs_mask"] = keys_vs_mask(results)
     if stores:
@@ -489,6 +518,9 @@ if __name__ == "__main__":
         for name, metrics in result.get("keys_vs_mask", {}).items():
             row = metrics["sdpa"]
             print(f"{name} vs mask SDPA {row['saving_pct']:+.2f}%, {row['wins']}/32 wins")
+        for name, metrics in result.get("tiles_vs_panel", {}).items():
+            row = metrics["mlp"]
+            print(f"{name} vs panel8 MLP {row['saving_pct']:+.2f}%, {row['wins']}/32 wins")
         if width := result.get("down4_vs_down1"):
             print(f"down4 vs down1: median saving {width['saving_pct']:+.2f}%, {width['wins']}/32 wins")
     if args.json_out:

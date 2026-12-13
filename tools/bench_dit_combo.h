@@ -35,15 +35,31 @@ inline constexpr Variant layout_modes[Count] = {
     {"head1",    Output::Head1, true, false, true},
     {"head4",    Output::Head4, true, false, true}
 };
+// The tile experiment changes only the traversal of the two MLP grids.
+inline constexpr Variant tile_modes[Count] = {
+    {"base",    Output::Token, true, true, true},
+    {"row8",    Output::Token, true, true, true},
+    {"mortonN", Output::Token, true, true, true},
+    {"panel8",  Output::Token, true, true, true},
+    {"mortonM", Output::Token, true, true, true}
+};
 inline const Variant* modes = head_modes;
 inline const char* mode_name(int i) { return modes[i].name; }
 inline bool head_major(Mode m) { return modes[m].output != Output::Token; }
 inline int graph_batches(Mode m) { return modes[m].output == Output::Head4 ? 4 : 1; }
 inline bool vector_output(Mode m) { return modes[m].out4; }
 inline const char* gate_kernel(Mode m) {
+    if (modes == tile_modes) {
+        constexpr const char* kernels[] = {"guvec4", "gate_row8", "gate_mortonN", "gate_panel8", "gate_mortonM"};
+        return kernels[m];
+    }
     return modes[m].gate4 ? "guvec4" : "gate_paired_grouped";
 }
 inline const char* down_kernel(Mode m) {
+    if (modes == tile_modes) {
+        constexpr const char* kernels[] = {"down_v4", "down_row8", "down_mortonN", "down_panel8", "down_mortonM"};
+        return kernels[m];
+    }
     return modes[m].down4 ? "down_v4" : nullptr;
 }
 

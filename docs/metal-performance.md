@@ -45,6 +45,7 @@ All experiments below have M5 Max measurements. A matched M4 run is still open. 
 | [35 · Token-major attention with four-channel INT8 stores](#experiment-35--token-major-attention-with-four-channel-int8-stores) | Attention output and MLP down stores, with and without gate/up on the original SDPA graph | Both residuals saved 2.60% in matched DiT time. Each candidate won 3/6 PNG groups and took longer on average. Keep the original stores. |
 | [36 · SDPA output order and head grouping](#experiment-36--sdpa-output-order-and-head-grouping) | Token-major 1 × 32, head-major 1 × 32 and head-major 4 × 8 with identical residual projection stores | Head-major 1 × 32 saved 0.932 s through PNG but cost 1.37% in matched DiT replay. Head-major 4 × 8 lost all eight matched steps. Keep token-major. |
 | [37 · Precompiled DiT layouts with duplicate controls](#experiment-37--precompiled-dit-layouts-with-duplicate-controls) | Token-major twice and head-major at 1 × 32 with a compiled library, plus head-major from source | Head-major cost 3.66% in matched DiT and 0.782 s through PNG. Precompilation saved 276 ms on the first Metal timer but won 2/6 PNG comparisons. Keep token-major. |
+| [38 · INT8 MLP tile order](#experiment-38--int8-mlp-tile-order) | Dynamic panels, fixed-height indexing and three alternative 8 × 8 traversals | Fixed indexing saved 1.09% in the initial matched replay but cost 0.296 s through PNG. Morton order beat the original in 2/6 launches. Keep dynamic panels. |
 
 Earlier work established the control. It already covers the Metal 4 INT8 tensor path and warm-up policy, native and MPSGraph VAE upsampling convolutions, projection tiles and weight layouts, query/head splitting, deferred command-buffer waits and paired gate/up. At `124df27`, the wide-down control averaged 31.22 s over five fresh processes. [Metal backend and warm-up](../README.md#macos-with-apple-silicon) · [VAE convolution](../README.md#vae-convolution-experiment) · [DiT projections and command buffers](../README.md#dit-operator-and-command-buffer-experiments)
 
@@ -3511,4 +3512,148 @@ for order in uike ekiu kieu ueik euki ikue FM; do
     python3 -B tools/analyze_dit_sustained.py "$out/fresh/$order" --json-out "$out/fresh/$order/summary.json"
 done
 python3 -B tools/bench_dit_combo.py "$out" --compiled --json-out "$out/trial.json"
+```
+
+## Experiment 38 · INT8 MLP tile order
+
+[Experiment 13](#experiment-13--int8-projection-stores) varied panel height and output vector width. Here we keep the four-channel stores from [experiment 35](#experiment-35--token-major-attention-with-four-channel-int8-stores) and change which output tile each Metal threadgroup computes. Can nearby groups share more of the input and weight data?
+
+**Keep the original dynamic panels.** Fixed-height addressing won all eight steps of the initial matched replay, but saved only 1.09% in total and took 0.296 s longer through PNG on average. Morton order won just two of six PNG comparisons against the original. Neither change consistently reduced the two projection times across both block sweeps.
+
+### Fixed and interleaved coordinates
+
+Both MLP projections compute 64 × 128 output tiles with INT8 inputs, four SIMD groups and 32 KiB of INT32 scratch per threadgroup. Gate/up computes 64 pairs per tile at depth 4,096. Down computes 128 output channels at depth 12,288. The 8,664 image rows span 136 token tiles (M). Gate/up has 192 channel tiles (N) and down has 32. All three counts are divisible by eight. The last token tile contains 24 valid rows, so the existing row bounds checks still apply.
+
+A group of 64 consecutive linear IDs covers an 8 × 8 region. The table lists the axes selected by the low six bits of the ID, least significant bit first. These are assignments to threadgroups. Hardware decides their execution order.
+
+| Case | Mode after `tile-` | Bits | Mapping |
+| --- | --- | --- | --- |
+| l | `base` | MMMNNN | Existing `guvec4` and `down_v4` with dynamic height |
+| p | `panel8` | MMMNNN | Same coordinates with fixed shifts and masks |
+| z | `mortonM` | MNMNMN | Morton order with the token coordinate first |
+| q | `row8` | NNNMMM | Move along channels first |
+| s | `mortonN` | NMNMNM | Morton order with the channel coordinate first |
+
+Comparing p with l isolates the address calculation. Comparing z with p isolates traversal at fixed height. Comparing z with l measures their combined effect. The block sweeps also include q and s. A host test checks all 121,856 assignments across the four fixed mappings and both grids by encoding the output coordinates back into linear IDs and checking for duplicates.
+
+All five modes use the same precompiled combo executable, W8A8 weights, grouped QKV, token-major BF16 SDPA, `out_v4`, H256, fused prefix and VAE. No weights are repacked for the new traversal. Measurements use Apple M5 Max, macOS 26.7.3, Tokyo seed 42, 1824×1216 and all eight steps with the latency trial enabled.
+
+### Block replays
+
+We sampled all 32 blocks twice, shifting each block by four denoising steps on the second sweep. Each sampled block used four rotations of the five modes plus a duplicate l. The 1,536 replays restored the original input. All BF16 Q, K, V, attention, SwiGLU and residual tensors matched byte for byte. Including the eight ordinary forwards, each sweep completed 512 MLP pairs with l and 128 with each alternative.
+
+Each cell gives the first and shifted sweeps. We added gate/up and down times within each replay before taking four-run medians. Each block's reference is the average of its two l medians. Gap is their absolute difference as a percentage of that average. The table gives medians across blocks. Positive savings favor the candidate throughout this experiment.
+
+| Metric | Control (ms) | Gap (%) | p (%) | z (%) | q (%) | s (%) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Gate/up | 21.953 / 24.215 | 1.63 / 0.90 | +1.18 / -0.10 | -0.15 / +0.09 | -0.46 / -0.26 | -0.38 / -0.41 |
+| Down | 11.472 / 12.519 | 1.38 / 0.55 | +0.39 / -0.53 | -0.29 / -0.15 | +0.04 / -0.60 | +0.16 / -0.21 |
+| MLP sum | 33.420 / 36.710 | 1.04 / 0.67 | +0.93 / -0.11 | -0.17 / -0.04 | +0.05 / -0.33 | -0.36 / -0.55 |
+| Block wall | 93.388 / 97.151 | 2.23 / 1.35 | +0.78 / -0.33 | -0.58 / -0.32 | -0.17 / -0.16 | -0.14 / -0.50 |
+
+At fixed height, z took 0.12% and 0.06% longer than p on the combined MLP projections, winning 16/32 and 14/32 blocks. Both N-first orders were also slower than p in the median paired comparison in each sweep.
+
+Counting two operations per logical INT8 multiply-add gives 2.616 trillion operations per MLP pair. Dividing by the two kernel times, including their epilogues, gives the following median effective rates. They exclude separate quantization and the rest of the block.
+
+| Sweep | l (TOPS) | p (TOPS) | z (TOPS) | q (TOPS) | s (TOPS) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original | 78.29 | 78.70 | 77.54 | 77.48 | 76.96 |
+| Shifted | 71.27 | 71.37 | 71.35 | 70.93 | 71.02 |
+
+### Matched trajectory
+
+The `tile-triplets` diagnostic warms each configuration once and rotates l, p and z three times per step, reversing direction on alternate steps. Only l advances the trajectory. All 554,496 FP32 velocity values matched at each step. Each setting completed 800 gate/up and down pairs over 25 forwards. The figures below sum the eight per-step means of the three timed passes per setting.
+
+Matched DiT totals were 27.3411 s for l, 27.0428 s for p, 27.2272 s for z. To check sensitivity to outlying passes we also recomputed each step with the median of the three passes.
+
+| Trial / control | Saved (ms/step) | Saved (%) | Wins / 8 | Median pass saving (%) | Active cycles saved (%) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| p / l | +37.28 | +1.09 | 8 | +0.75 | +0.36 |
+| z / p | -23.04 | -0.68 | 4 | -0.56 | -0.22 |
+| z / l | +14.23 | +0.42 | 6 | +0.19 | +0.14 |
+
+The first replay and all 18 launch measurements ran on external power. Dropping any one step from the initial replay still left p ahead of l by 0.88–1.23%. Estimated active cycles fell by only 0.36%.
+
+After observing eight wins we ran the same diagnostic again, about 5 h 41 min after the production checks. All 415 samples of this separate run indicated battery power. We kept the comparisons within each run and did not pool the timings. The second replay gave 19.9483 s for l, 19.9305 s for p and 19.9880 s for z. The saving for p fell to 0.09% (5/8 wins), ranging from −0.10% to +0.47% when omitting a step. The z variant took 0.20% longer than l. The original eight wins did not repeat.
+
+### Independent processes
+
+We ran all six permutations of l, p and z, pairing each order with its reverse. Every case occupied each position twice. The primary latency spans process launch to the saved PNG marker. Exit includes cleanup. System caches remained in place. A continuous macmon trace per group samples system-wide GPU activity every 500 ms. Cycle counts are estimates from active time and frequency.
+
+Each triple lists l / p / z regardless of execution order.
+
+| Order | PNG (s) | DiT (s) | Active MHz | DiT (10⁹ cycles) |
+| --- | ---: | ---: | ---: | ---: |
+| lpz | 33.993 / 32.367 / 30.064 | 25.716 / 27.144 / 25.598 | 916.0 / 855.2 / 896.6 | 23.351 / 23.075 / 22.827 |
+| zpl | 28.347 / 30.238 / 28.949 | 24.438 / 25.685 / 24.395 | 946.4 / 897.4 / 946.9 | 22.909 / 22.874 / 22.859 |
+| pzl | 25.438 / 26.880 / 25.634 | 21.727 / 22.991 / 21.921 | 1072.6 / 1010.3 / 1064.8 | 23.058 / 23.110 / 23.181 |
+| lzp | 25.299 / 24.843 / 24.702 | 21.593 / 21.182 / 21.072 | 1080.7 / 1103.5 / 1109.0 | 23.198 / 23.108 / 23.170 |
+| zlp | 24.388 / 24.505 / 24.898 | 20.741 / 20.807 / 21.250 | 1126.6 / 1122.9 / 1096.9 | 23.232 / 23.161 / 23.109 |
+| plz | 24.276 / 24.683 / 24.410 | 20.611 / 21.023 / 20.718 | 1132.6 / 1111.4 / 1128.2 | 23.078 / 23.210 / 23.130 |
+
+Means over six launches per case. Setup covers model loading and buffer preparation.
+
+| Case | Library + first pipeline (ms) | Setup (s) | DiT (s) | VAE (s) | PNG (s) | Exit (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| l | 1.288 | 1.526 | 22.471 | 2.634 | 26.957 | 26.997 |
+| p | 1.429 | 1.113 | 23.139 | 2.662 | 27.252 | 27.282 |
+| z | 1.304 | 0.969 | 22.492 | 2.646 | 26.443 | 26.473 |
+
+Savings subtract the trial from its control in each group. The percentage divides mean savings by the mean control. The last column gives the range of mean PNG savings when omitting each group in turn.
+
+| Trial / control | Mean PNG saved (s) | Median (s) | PNG saved (%) | Wins / 6 | DiT saved (%) | Cycles saved (%) | Omit one (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| p / l | -0.2956 | -0.2616 | -1.10 | 2 | -2.97 | +0.21 | -0.680 to +0.023 |
+| z / p | +0.8098 | +0.7594 | +2.97 | 5 | +2.79 | +0.19 | +0.511 to +1.050 |
+| z / l | +0.5142 | -0.1650 | +1.91 | 2 | -0.09 | +0.40 | -0.169 to +0.737 |
+
+The p launch took 0.296 s longer through PNG than l on average and won one of six DiT comparisons. The apparent 0.514 s mean PNG saving for z over l came with a 0.557 s saving in model loading and buffer preparation. Omitting the first group reverses the PNG result to a 0.169 s loss. Median PNG time differences and the win count also favor l.
+
+The z launch reached PNG in less time than p in five of six groups. Those were exactly the five groups in which z had the higher active GPU frequency. Estimated cycles fell only 0.19%, and the two synchronized MLP comparisons favored p by less than 0.2%. These data do not isolate a reproducible throughput improvement from Morton order.
+
+### Ten-second budget
+
+The fastest of the 18 trial launches was plz position 2 (l) at 24.276 s through PNG. Holding the other 3.665 s fixed leaves 6.335 s for DiT, down from 20.611 s. That requires 3.25× the throughput, or 24.75 ms per block across 256 blocks.
+
+The two MLP projections accounted for 37.40% of control block time, averaging the two sweep medians. Removing that entire share of DiT projects to 16.57 s through PNG. Halving SDPA and all four INT8 projections projects to 14.57 s. These estimates apply synchronized block shares to a separate unprofiled launch at a different GPU frequency.
+
+The two MLP products account for 669.81 trillion of the 967.50 trillion logical INT8 operations across the image blocks. Using the count from [experiment 8](#experiment-8--dit-throughput), the four dense projections alone would require 152.7 effective TOPS even if they had the entire 6.335 s DiT budget. This workload estimate excludes attention and other operators. It does not establish a hardware limit.
+
+### Verification and reproduction
+
+All 24 Tokyo PNGs in the accepted set matched the reference byte for byte. Production checks with Metal source and the precompiled library took 25.632 and 24.547 s through PNG respectively. The three primary configurations also matched the Kyoto reference with 157 prefix tokens under Metal API Validation. Both matched trajectories, all six launch groups and the production checks passed the original timing and telemetry checks on the first attempt.
+
+A clean build reproduced both production executables, Metal source and library from `cc5dbeb` byte for byte. The tile coordinate test, 53 offline tests and three Metal suites passed. The updated analyzer reproduced the complete reports for experiments 34–37 exactly.
+
+Use Bash, Python 3.11 or newer, macmon, the macOS 26 SDK and both prepared fixtures. Preserve a rejected timing or telemetry trace and repeat the entire order once with the same checks.
+
+```bash
+set -euo pipefail
+unset MTL_DEBUG_LAYER
+make -j4 build/test_dit_tiles build/bench_dit_combo_metallib build/qwen_image_native build/qwen_image_native_metallib
+./build/test_dit_tiles
+python3 -B -m unittest discover -s tools -p 'test_*.py'
+out=$(mktemp -d build/dit-combo.XXXXXX)
+args=(--mode generate --width 1824 --height 1216 --steps 8 --metal-latency-trial --dit-fused)
+for mode in mortonM panel8 base; do
+    MTL_DEBUG_LAYER=1 ./build/bench_dit_combo_metallib "${args[@]}" --pipeline-experiment "tile-$mode" \
+        --ref-dir build/kyoto-fox-wagasa-semi-realistic --out-png "$out/kyoto-$mode.png" \
+        --json-out "$out/kyoto-$mode.json" > "$out/kyoto-$mode.log" 2>&1
+    grep -F 'Kernel library=metallib,' "$out/kyoto-$mode.log"
+    cmp "$out/kyoto-$mode.png" build/kyoto-fox-wagasa-semi-realistic.png
+done
+for mode in sweep sweep-shift; do
+    ./build/bench_dit_combo_metallib "${args[@]}" --pipeline-experiment "tile-$mode" --ref-dir build/tokyo-1824 \
+        --out-png "$out/$mode.png" --json-out "$out/$mode.json" > "$out/$mode.log" 2>&1
+    python3 -B tools/analyze_dit_pipeline.py --combo --metallib "$out/$mode.log" --json-out "$out/$mode-summary.json"
+done
+MTL_DEBUG_LAYER=1 make test-metal
+python3 -B tools/bench_dit_combo.py "$out" --tiles --capture
+for order in lpz zpl pzl lzp zlp plz FM; do
+    python3 -B tools/bench_dit_sustained.py "$out/fresh/$order" --order "$order" --interval 500
+    python3 -B tools/analyze_dit_sustained.py "$out/fresh/$order" --json-out "$out/fresh/$order/summary.json"
+done
+python3 -B tools/bench_dit_combo.py "$out" --tiles --json-out "$out/trial.json"
+python3 -B tools/bench_dit_combo.py "$out/repeat" --tiles --capture
+python3 -B tools/analyze_dit_pipeline.py --combo --metallib "$out/repeat/matched/steps.log"
 ```

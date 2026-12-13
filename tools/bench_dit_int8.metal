@@ -1,7 +1,19 @@
 #ifdef QWEN_TENSOR_INT8
+// Group adjacent rows of token tiles before moving along the weight matrix.
+template<int panel>
+struct I8Panel {
+    static uint2 map(uint2 tile, uint cols, uint rows) {
+        const uint linear = tile.y * cols + tile.x;
+        const uint first = linear / (panel * cols) * panel;
+        const uint height = min(uint(panel), rows - first);
+        const uint i = linear % (panel * cols);
+        return uint2(i / height, first + i % height);
+    }
+};
+
 // Compare direct accumulator access with the existing threadgroup store.
 // Keep the right matrix in its original [output channel, depth] order.
-template<int BM, int BN, int SG, int panel, bool registers, int vec = 1>
+template<int BM, int BN, int SG, int panel, bool registers, int vec = 1, class Order = I8Panel<panel>>
 kernel void i8_residual(device int8_t* x BUF(0), device const float* xs BUF(1),
                         device int8_t* w BUF(2), device const float* ws BUF(3),
                         device ushort* dst BUF(4), device const float* gate BUF(5),
@@ -9,11 +21,8 @@ kernel void i8_residual(device int8_t* x BUF(0), device const float* xs BUF(1),
                         uint2 tile GROUP, uint tid LANE) {
     #pragma clang fp reassociate(off)
     constexpr uint width = 4096, cols = width / BN;
-    const uint linear = tile.y * cols + tile.x;
-    const uint first = linear / (panel * cols) * panel;
-    const uint height = min(uint(panel), (uint(rows)+BM-1)/BM - first);
-    const uint i = linear % (panel * cols);
-    int row = (first + i % height) * BM, col = (i / height) * BN;
+    tile = Order::map(tile, cols, (uint(rows)+BM-1)/BM);
+    int row = tile.y * BM, col = tile.x * BN;
     using Matrix = tensor<device int8_t, dextents<int, 2>, tensor_inline>;
     auto a = Matrix(x, dextents<int, 2>(depth, rows)).slice(0, row);
     auto b = Matrix(w, dextents<int, 2>(depth, width)).slice(0, col);
@@ -86,18 +95,15 @@ I8_LAYOUT("down",128);
 #ifdef QWEN_TENSOR_INT8
 // Use the same adjacent 64-channel panels as the paired gate control.
 // One 64x128 product still emits 64 complete SwiGLU channels per token.
-template<int SG, int panel, bool fixed_k, int vec>
+template<int SG, int panel, bool fixed_k, int vec, class Order = I8Panel<panel>>
 kernel void i8_gate(device int8_t* x BUF(0), device const float* xs BUF(1),
                     device int8_t* w BUF(2), device const float* ws BUF(3),
                     device ushort* dst BUF(4), constant int& rows BUF(5),
                     uint2 tile GROUP, uint tid LANE) {
     #pragma clang fp reassociate(off)
     constexpr int k = 4096, n = 12288, bm = 64, bn = 64, cols = n / bn;
-    uint linear = tile.y * cols + tile.x;
-    uint first = linear / (panel * cols) * panel;
-    uint height = min(uint(panel), (uint(rows)+bm-1)/bm - first);
-    uint id = linear % (panel * cols);
-    int row = (first + id % height) * bm, col = (id / height) * bn;
+    tile = Order::map(tile, cols, (uint(rows)+bm-1)/bm);
+    int row = tile.y * bm, col = tile.x * bn;
     using Matrix = tensor<device int8_t, dextents<int, 2>, tensor_inline>;
     auto a = Matrix(x, dextents<int, 2>(k, rows)).slice(0, row);
     auto b = Matrix(w, dextents<int, 2>(k, n*2)).slice(0, 2*col);

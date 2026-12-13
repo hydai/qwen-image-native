@@ -29,7 +29,7 @@ static const char* stride_name(Mode m, int i) {
 static int prefix_qkv, prefix_gate, vector_gate, vector_down, scalar_down;
 #ifdef QWEN_METAL_COMBO_BENCH
 static int token_sdpa, head_sdpa, token_rotate, head_rotate, vector_out;
-static int head_one, head_four;
+static int head_one, head_four, tile_pairs[Count];
 void record_sdpa(int rows, int keys, int heads, int batches, bool head_output) {
     if (!active || calls%4 != 1 || rows != 8664 || keys <= rows || heads != 32 ||
         head_output != head_major(current) || batches != graph_batches(current) ||
@@ -118,6 +118,9 @@ static Pipeline choose(const char* name, Pipeline original) {
     const bool gate = !strcmp(name,"guvec4"), down = !strcmp(name,"down_v4"), scalar = !strcmp(name,"tgwide");
 #ifdef QWEN_METAL_COMBO_BENCH
     const bool out4 = !strcmp(name,"out_v4");
+    const bool tile_mlp = modes == tile_modes &&
+        (!strcmp(name,gate_kernel(current)) || !strcmp(name,down_kernel(current)));
+    if (tile_mlp && !active) fail(@"Tile experiment outside image blocks");
     if (out4 && !active) fail(@"Vector output store outside image blocks");
     if (active && (!strcmp(name,"rotate_heads") || !strcmp(name,"rotate_out"))) {
         const bool head = !strcmp(name,"rotate_heads");
@@ -128,7 +131,7 @@ static Pipeline choose(const char* name, Pipeline original) {
     }
     vector_out += out4;
 #else
-    constexpr bool out4 = false;
+    constexpr bool out4 = false, tile_mlp = false;
 #endif
     if (!active) {
         if (gate || down || scalar) fail(@"Store experiment outside image blocks");
@@ -137,11 +140,15 @@ static Pipeline choose(const char* name, Pipeline original) {
         return original;
     }
     // Observe the actual encoder, including projection order and pipeline identity.
-    if (out4 || gate || down || scalar || !strcmp(name,functions[0]) || !strcmp(name,functions[1]) ||
+    if (out4 || gate || down || scalar || tile_mlp || !strcmp(name,functions[0]) || !strcmp(name,functions[1]) ||
         !strcmp(name,functions[2]) || !strcmp(name,functions[3])) {
         int i = calls++ % 4;
         if (strcmp(name,store_name(current,i)) || original != states[current][i])
             fail(@"Unexpected projection store dispatch");
+#ifdef QWEN_METAL_COMBO_BENCH
+        // Count a completed gate/down pair after validating both pipeline identities.
+        if (tile_mlp && i == 3) ++tile_pairs[current];
+#endif
         vector_gate += gate;
         vector_down += down;
         scalar_down += scalar;
@@ -204,6 +211,18 @@ void end_image() {
         (modes == token_modes && head_sdpa != 0) ||
         (modes == layout_modes && (vector_out != forwards*calls/4 || vector_down != vector_out)))
         fail(@"Incomplete fused layout coverage");
+    if (modes == tile_modes) {
+        int pairs = 0;
+        for (int n : tile_pairs) pairs += n;
+        if (head_sdpa || pairs != token_sdpa || pairs != vector_out ||
+            vector_gate != tile_pairs[Base] || vector_down != tile_pairs[Base])
+            fail(@"Incomplete MLP tile coverage");
+        if (step == 7 && forwards == (paired ? replay_passes : 8)) {
+            printf("[tiles]");
+            for (int i = 0; i < Count; ++i) printf(" %s=%d",mode_name(i),tile_pairs[i]);
+            putchar('\n');
+        }
+    }
     if (modes == layout_modes && step == 7 && forwards == (paired ? replay_passes : 8))
         printf("[layout] token1=%d head1=%d head4=%d\n",token_sdpa,head_one,head_four);
     if (step == 7 && forwards == (paired ? replay_passes : 8))

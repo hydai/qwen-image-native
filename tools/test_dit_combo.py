@@ -3,11 +3,11 @@ from itertools import permutations
 import unittest
 
 from analyze_dit_pipeline import (
-    COMBO_ARMS, GRAPH_ARMS, GRAPH_TRIPLET, TOKEN_ARMS, TOKEN_TRIPLET, TRIPLET,
-    blocks, check_pipelines, library_ms, matched_steps, summarize,
+    COMBO_ARMS, GRAPH_ARMS, GRAPH_TRIPLET, TILE_ARMS, TILE_TRIPLET, TOKEN_ARMS, TOKEN_TRIPLET, TRIPLET,
+    blocks, check_pipelines, library_ms, matched_steps, summarize, tiles_vs_panel,
 )
 from bench_dit_combo import (
-    COMPILED_ORDERS, GRAPH_ORDERS, ORDERS, TOKEN_ORDERS, compare, duplicate_effect, study,
+    COMPILED_ORDERS, GRAPH_ORDERS, ORDERS, TILE_ORDERS, TOKEN_ORDERS, compare, duplicate_effect, study,
 )
 from bench_dit_sustained import CASES, COMBOS
 from test_dit_pipeline import sweep_records
@@ -42,6 +42,21 @@ def graph_states(token, one, four, gate):
             f"rotate_heads={one+four} out_v4={total} guvec4={gate} down_v4={total}\n")
 
 
+def tile_states(counts):
+    lines = []
+    names = ("base", "row8", "mortonN", "panel8", "mortonM")
+    for name in names:
+        gate, down = ("guvec4", "down_v4") if name == "base" else ("gate_" + name, "down_" + name)
+        for i, kernel in enumerate(("qkv_local_grouped", "out_v4", gate, down)):
+            lines.append(f"[pipeline-state] mode={name} kernel={kernel} simd=32 max=1024 "
+                         f"required=0x0x0 bytes={16384 if i == 1 else 32768}")
+    lines.append("[tiles] " + " ".join(f"{k}={n}" for k, n in zip(names, counts)))
+    total = sum(counts)
+    lines.append(f"[combo] prefix_qkv=32 prefix_gate=31 token={total} heads=0 rotate_out={total} "
+                 f"rotate_heads=0 out_v4={total} guvec4={counts[0]} down_v4={counts[0]}")
+    return "\n".join(lines) + "\n"
+
+
 def steps():
     # Explicit Latin squares, including both directions and all initial positions.
     orders = ("acfcfafac", "caffcaafc", "facacfcfa", "afccaffca", "cfafacacf", "fcaafccaf")
@@ -74,6 +89,66 @@ class ComboTests(unittest.TestCase):
         self.assertAlmostEqual(pair["pct"], -600 / 74)
         self.assertEqual(pair["median_saved"], 2)
         self.assertEqual(pair["saved"], -2)
+
+    def test_tile_orders(self):
+        study_mode, triplet, orders, labels = study(False, False, tiles=True)
+        self.assertEqual(study_mode, "tile-triplets")
+        self.assertEqual(triplet, ("base", "panel8", "mortonM"))
+        self.assertEqual(orders, TILE_ORDERS)
+        self.assertEqual(tuple(labels[k] for k in "lpz"), triplet)
+        self.assertCountEqual(orders, ["".join(p) for p in permutations("lpz")])
+        for first, second in zip(orders[::2], orders[1::2]):
+            self.assertEqual(first, second[::-1])
+        for key in ("compiled", "layouts", "tokens"):
+            with self.assertRaises(ValueError):
+                study(**{"tokens": False, "layouts": False, "tiles": True, key: True})
+
+    def test_tile_launches(self):
+        for i, code in enumerate("lqspz"):
+            mode = "tile-" + ("base", "row8", "mortonN", "panel8", "mortonM")[i]
+            self.assertEqual(CASES[code], ("bench_dit_combo_metallib", "--dit-fused", "--pipeline-experiment", mode))
+            data = (tile_states([256 if j == i else 0 for j in range(5)]) +
+                    f"[pipeline] mode={mode} forwards=8 samples=0 projections=1024\n")
+            check_pipelines(data, mode, combo=True)
+            for marker in ("[tiles]", "base=", "mortonM=", "guvec4=", "down_v4=", "kernel=gate_panel8",
+                           "kernel=down_mortonN", "kernel=gate_row8", "rotate_out=", "prefix_gate="):
+                with self.assertRaises(ValueError):
+                    check_pipelines(data.replace(marker, marker + "1", 1), mode, combo=True)
+        with self.assertRaises(ValueError):
+            check_pipelines(data.replace("mortonM=256", "mortonM=0").replace("panel8=0", "panel8=256"),
+                            mode, combo=True)
+
+    def test_tile_replay(self):
+        log, elapsed = steps()
+        log = log.replace("combined", "panel8").replace("full4", "mortonM")
+        marker = (tile_states([800, 0, 0, 800, 800]) +
+                  "[pipeline] mode=tile-triplets forwards=75 samples=0 projections=9600\n")
+        check_pipelines(marker + log, "tile-triplets", combo=True)
+        r = matched_steps(log, "tile-triplets", elapsed)
+        for key, expected in zip(TILE_TRIPLET, (0.8, 0.72, 0.64)):
+            self.assertAlmostEqual(r["totals"][key], expected)
+        with self.assertRaises(ValueError):
+            matched_steps(log.replace("mortonM", "mortonN", 1), "tile-triplets", elapsed)
+
+    def test_tiles_vs_panel(self):
+        # A different dynamic base time must not affect this contrast.
+        rows = [{"ms": {name: dict.fromkeys(("gate", "down", "mlp", "wall"), value)
+                        for name, value in zip(TILE_ARMS, (4, 12, 10, 8, 6, 4))}}]
+        result = tiles_vs_panel(rows)
+        self.assertEqual(result["mortonM"]["mlp"], {"saving_pct": 25, "wins": 1})
+        self.assertEqual(result["row8"]["gate"], {"saving_pct": -50, "wins": 0})
+        self.assertEqual(result["mortonN"]["down"], {"saving_pct": -25, "wins": 0})
+
+    def test_tile_sweeps(self):
+        for shift, mode in ((0, "tile-sweep"), (4, "tile-sweep-shift")):
+            log = (tile_states([512, 128, 128, 128, 128]) +
+                   f"[pipeline] mode={mode} forwards=8 samples=32 projections=4096\n" +
+                   sweep_records(shift, TILE_ARMS).replace("wall=21", "wall=21 rotate=0.5"))
+            check_pipelines(log, mode, combo=True)
+            stats = summarize(blocks(log, shift, TILE_ARMS), TILE_ARMS)
+            self.assertEqual(stats["mlp"]["reference_ms"], 12)
+            with self.assertRaises(ValueError):
+                check_pipelines(log.replace("mortonN=128", "mortonN=0"), mode, combo=True)
 
     def test_compiled_orders(self):
         mode, triplet, orders, labels = study(False, False, compiled=True)

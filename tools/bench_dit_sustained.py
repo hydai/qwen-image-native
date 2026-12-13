@@ -34,7 +34,10 @@ TOKENS = {"b": "base", "o": "out4", "w": "down4", "r": "resid4", "v": "stores4"}
 GRAPHS = {"t": "base", "m": "tokenall", "n": "headall", "i": "head1", "j": "head4"}
 # u and e are the same invocation with separate output files.
 COMPILED = {"u": "base", "k": "head1", "e": "base"}
+TILES = {"l": "base", "q": "row8", "s": "mortonN", "p": "panel8", "z": "mortonM"}
 CASES = {
+    **{k: ("bench_dit_combo_metallib", "--dit-fused", "--pipeline-experiment", "tile-" + v)
+       for k, v in TILES.items()},
     **{k: ("bench_dit_combo_metallib", "--dit-fused", "--pipeline-experiment", "layout-" + v)
        for k, v in COMPILED.items()},
     **{k: ("bench_dit_combo", "--dit-fused", "--pipeline-experiment", "layout-" + v) for k, v in GRAPHS.items()},
@@ -252,7 +255,8 @@ def main():
         "b token-major control, o out4, w down4, r both residuals, v all three stores, "
         "t two residuals at token-major 1x32, i head-major 1x32, j head-major 4x8, "
         "m and n add four-channel gate/up to t and j, "
-        "u and e duplicate token-major controls with metallib, k head-major 1x32 with metallib",
+        "u and e duplicate token-major controls with metallib, k head-major 1x32 with metallib, "
+        "l original MLP panels, q row8, s mortonN, p fixed panel8, z mortonM (all with metallib)",
     )
     parser.add_argument("--fresh-te", action="store_true", help="Use a fresh APFS TE clone per launch")
     parser.add_argument("--blocks", type=int, default=1)
